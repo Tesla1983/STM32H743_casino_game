@@ -138,15 +138,15 @@ function t(name, ok, detail) {
     const txB = await wB.bet(500);
     const wD = new C5.Wallet("dice");
     assert(await wD.recover({ game: "dice" }) === 0, "dice recover 不得退 baccarat 的注");
-    const jB = JSON.parse(localStorage.getItem("slot_wallet_journal"));
+    const jB = JSON.parse(localStorage.getItem("slot_wallet_state")).journal;  /* legacy 权威：单键状态 */
     assert(jB.find(x => x.id === txB.id).status === "PENDING");
 
     const wD2 = new C5.Wallet("dice");
     const txD = await wD2.bet(100);
     assert(await new C5.Wallet("dice").recover({ game: "dice", minAgeMs: 60000 }) === 0, "租约内不误退");
-    const jD = JSON.parse(localStorage.getItem("slot_wallet_journal"));
-    jD.find(x => x.id === txD.id).t = Date.now() - 120000;
-    localStorage.setItem("slot_wallet_journal", JSON.stringify(jD));
+    const stD = JSON.parse(localStorage.getItem("slot_wallet_state"));        /* 权威键：旧三键已降级为镜像 */
+    stD.journal.find(x => x.id === txD.id).t = Date.now() - 120000;
+    localStorage.setItem("slot_wallet_state", JSON.stringify(stD));
     assert(await new C5.Wallet("dice").recover({ game: "dice", minAgeMs: 60000 }) === 1);
     assert(wD2.balance() === 9500);
 

@@ -2743,7 +2743,7 @@
       // 随机源不可用等异常：本轮全部注金流水一次性收口退回，清掉本手快照后恢复下注态
       credits = await wallet.closeRound(roundTxs, bet.main + insBet);
       bet.main = 0; insBet = 0;
-      try{ localStorage.removeItem(LS.hand); }catch(e2){}
+      roundClear("blackjack:hand", LS.hand);
       updateHUD();
       setHintKey("msg.norand");
       dealing = false; dealBtn.disabled = false;
@@ -3238,7 +3238,7 @@
     updateHUD();
     // 已结算：清掉进行中手的存档，刷新后从下注阶段重新开始（存 settle 快照会被
     // resumeHand 再结算一遍，等于同一手拿两次派彩）
-    try{ localStorage.removeItem(LS.hand); }catch(e){}
+    roundClear("blackjack:hand", LS.hand);
     if (credits < 1 && cardBalance < 1) checkBroke();
     // 局结束：立即清掉本局牌面（对下一局而言就是「旧牌」），避免与新局牌面混杂。
     // 点数球 / 裁决 / 派彩等本局结果保留在这里，等 startNewRound() 才清。
@@ -3263,15 +3263,39 @@
   /* ---------------- 进行中的一手落盘 ----------------
      发牌后、每张牌后都把「手牌 + 注额 + 阶段」写进存档：刷新后能接回同一手。
      结构不完整/牌码非法时直接丢弃（refundHand 兜底退注），绝不半结算。 */
+  /* ================= 牌局存档双写（IDB 权威备份） =================
+   * 镜像同步写仍是恢复主源（同步、必达）；IDB rounds 后台写是权威备份。
+   * doc.t 时间戳供启动合并：IDB 与镜像取更新者，镜像丢失/损坏可从 IDB 找回。 */
+  function roundPersist(game, key, doc){
+    doc.t = Date.now();
+    try{ localStorage.setItem(key, JSON.stringify(doc)); }catch(e){}
+    if (window.CasinoCore && CasinoCore.IdbStore)
+      CasinoCore.IdbStore.open().then(function(st){ return st.saveRound(game, doc); }).catch(function(){});
+  }
+  function roundClear(game, key){
+    try{ localStorage.removeItem(key); }catch(e){}
+    if (window.CasinoCore && CasinoCore.IdbStore)
+      CasinoCore.IdbStore.open().then(function(st){ return st.clearRound(game); }).catch(function(){});
+  }
+  function roundMerge(game, key){
+    if (!(window.CasinoCore && CasinoCore.IdbStore)) return Promise.resolve();
+    return CasinoCore.IdbStore.open().then(function(st){
+      return st.loadRound(game).then(function(idb){
+        var m = null;
+        try{ m = JSON.parse(lsLoadStr(key, "")); }catch(e){}
+        var mt = (m && m.t) || 0, it = (idb && idb.doc && idb.doc.t) || 0;
+        if (idb && idb.doc && it > mt){ try{ localStorage.setItem(key, JSON.stringify(idb.doc)); }catch(e){} }
+        else if (m && !idb){ st.saveRound(game, m).catch(function(){}); }   /* 首次升级：镜像迁入 IDB */
+      });
+    }).catch(function(){});
+  }
   function saveHand(){
-    try{
-      localStorage.setItem(LS.hand, JSON.stringify({
-        v:2, phase:phase, bet:bet.main, insBet:insBet,
-        playerHands:playerHands, activeHand:activeHand,
-        dealerCards:dealerCards, holeHidden:holeHidden,
-        txs:roundTxs, settled:roundSettled
-      }));
-    }catch(e){}
+    roundPersist("blackjack:hand", LS.hand, {
+      v:2, phase:phase, bet:bet.main, insBet:insBet,
+      playerHands:playerHands, activeHand:activeHand,
+      dealerCards:dealerCards, holeHidden:holeHidden,
+      txs:roundTxs, settled:roundSettled
+    });
   }
   function loadHand(){
     try{
@@ -3305,7 +3329,7 @@
   }
   async function resumeHand(){
     var raw = loadHand();
-    if (!raw){ try{ localStorage.removeItem(LS.hand); }catch(e){} return; }
+    if (!raw){ roundClear("blackjack:hand", LS.hand); return; }
     // 续局：恢复快照（不重放动画）。注额/保险注一并恢复——否则平局退不回本金、
     // 保险押入后刷新会白扣。
     playerHands = raw.playerHands;
@@ -3334,7 +3358,7 @@
       var back = bet.main + insBet;
       if (back > 0){ credits = await wallet.closeRound(roundTxs, back); }
       bet.main = 0; insBet = 0; updateHUD();
-      try{ localStorage.removeItem(LS.hand); }catch(e){}
+      roundClear("blackjack:hand", LS.hand);
     } else {
       // dealer/settle：直接按快照结算（已收口过则跳过，防重复派彩）
       if (!roundSettled) settleRound();
@@ -3740,10 +3764,12 @@
   probeSrcLine(useTrng ? "online" : "offline");
   // 首次打开（无牌靴存档）：先整靴洗好，别让余牌停在「– / 0%」
   if (!shoe.length) reshuffle();
-  // 刷新前若有一手没结算完，接回
-  resumeHand().then(function () {
-    if (credits < 1 && cardBalance < 1) checkBroke();
-  });
+  // 刷新前先做存档合并（IDB vs 镜像按 t 取新者），再把没结算完的一手接回
+  roundMerge("blackjack:hand", LS.hand)
+    .then(function () { return resumeHand(); })
+    .then(function () {
+      if (credits < 1 && cardBalance < 1) checkBroke();
+    });
   /* =====================================================================
    *  file:// + Firefox 内核 ⇒ 本页与老虎机页是**两个独立源**，积分不可能共通。
    *  这种情况必须明说，否则玩家只会看到"积分没同步"而不是"打开方式不对"。

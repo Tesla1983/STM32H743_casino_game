@@ -151,6 +151,41 @@ window.runIdbTests = async function () {
   var pendDice = txs.filter(function (x) { return x.game === "dice" && x.status === "PENDING"; }).length;
   t("9 dice 无遗留 PENDING", pendDice === 0, "pending=" + pendDice);
 
+  /* 12) rounds 牌局存档：保存/读取/清除/升级迁移 */
+  var stR = await CC.IdbStore.open();
+  var docA = { v: 1, phase: "deal", t: 111 };
+  await stR.saveRound("test:hand", docA);
+  var la = await stR.loadRound("test:hand");
+  t("12a saveRound/loadRound 往返", !!la && la.doc.phase === "deal" && la.t === 111, JSON.stringify(la && la.doc));
+  await stR.saveRound("test:hand", { v: 1, phase: "act", t: 222 });
+  var lb = await stR.loadRound("test:hand");
+  t("12b 覆盖保存取最新", lb.doc.phase === "act" && lb.t === 222, lb.doc.phase + "/" + lb.t);
+  await stR.clearRound("test:hand");
+  var lc = await stR.loadRound("test:hand");
+  t("12c clearRound 清除", lc === null, String(lc));
+  /* 升级迁移口径（与页面 roundMerge 同构）：镜像旧、IDB 新 → 取 IDB；IDB 无 → 镜像迁入 */
+  localStorage.setItem("merge_test", JSON.stringify({ v: 1, mark: "mirror", t: 100 }));
+  var doc2 = { v: 1, mark: "idb", t: 200 };
+  await stR.saveRound("merge_test", doc2);
+  var m1 = JSON.parse(localStorage.getItem("merge_test"));
+  var idb1 = await stR.loadRound("merge_test");
+  var mt1 = (m1 && m1.t) || 0, it1 = (idb1 && idb1.doc && idb1.doc.t) || 0;
+  if (idb1 && idb1.doc && it1 > mt1) localStorage.setItem("merge_test", JSON.stringify(idb1.doc));
+  t("12d 合并：IDB 更新者胜出", JSON.parse(localStorage.getItem("merge_test")).mark === "idb",
+    localStorage.getItem("merge_test"));
+  localStorage.removeItem("merge_test");
+  await stR.clearRound("merge_test");
+  localStorage.setItem("merge_test2", JSON.stringify({ v: 1, mark: "legacy", t: 50 }));
+  var idb2 = await stR.loadRound("merge_test2");
+  if (!idb2) {
+    var m2 = null; try { m2 = JSON.parse(localStorage.getItem("merge_test2")); } catch (e) {}
+    if (m2) await stR.saveRound("merge_test2", m2);
+  }
+  var back = await stR.loadRound("merge_test2");
+  t("12e 首次升级：镜像迁入 IDB", !!back && back.doc.mark === "legacy", back && back.doc.mark);
+  await stR.clearRound("merge_test2");
+  localStorage.removeItem("merge_test2");
+
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");
   return results;

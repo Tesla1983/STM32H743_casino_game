@@ -2121,7 +2121,7 @@
     G.phase = "showdown"; G.showdown = false; G.busy = false; G.started = false;
     G.dealErr = G.dealErr || (hintKey || "msg.srcFail");
     _lastResult = null; renderVerdict(null);
-    try{ localStorage.removeItem(LS.state); }catch(e){}     // 本手作废，不落存档
+    roundClear("holdem:state", LS.state);     // 本手作废，不落存档
     setHint(hintKey || "msg.srcFail", null, { warn:true, keep:true, kind:"cancel" });
     logEvent("cancel", hintKey || "msg.srcFail");
     renderAll();
@@ -2147,9 +2147,35 @@
       heroTxs:(G.heroTxs || []).slice()
     };
   }
+  /* ================= 牌局存档双写（IDB 权威备份） =================
+   * 镜像同步写仍是恢复主源（同步、必达）；IDB rounds 后台写是权威备份。
+   * doc.t 时间戳供启动合并：IDB 与镜像取更新者，镜像丢失/损坏可从 IDB 找回。 */
+  function roundPersist(game, key, doc){
+    doc.t = Date.now();
+    try{ localStorage.setItem(key, JSON.stringify(doc)); }catch(e){}
+    if (window.CasinoCore && CasinoCore.IdbStore)
+      CasinoCore.IdbStore.open().then(function(st){ return st.saveRound(game, doc); }).catch(function(){});
+  }
+  function roundClear(game, key){
+    try{ localStorage.removeItem(key); }catch(e){}
+    if (window.CasinoCore && CasinoCore.IdbStore)
+      CasinoCore.IdbStore.open().then(function(st){ return st.clearRound(game); }).catch(function(){});
+  }
+  function roundMerge(game, key){
+    if (!(window.CasinoCore && CasinoCore.IdbStore)) return Promise.resolve();
+    return CasinoCore.IdbStore.open().then(function(st){
+      return st.loadRound(game).then(function(idb){
+        var m = null;
+        try{ m = JSON.parse(lsRaw(key)); }catch(e){}
+        var mt = (m && m.t) || 0, it = (idb && idb.doc && idb.doc.t) || 0;
+        if (idb && idb.doc && it > mt){ try{ localStorage.setItem(key, JSON.stringify(idb.doc)); }catch(e){} }
+        else if (m && !idb){ st.saveRound(game, m).catch(function(){}); }   /* 首次升级：镜像迁入 IDB */
+      });
+    }).catch(function(){});
+  }
   function saveGame(){
     var snap = snapshotGame(); if (!snap) return;
-    try{ localStorage.setItem(LS.state, JSON.stringify(snap)); }catch(e){}
+    roundPersist("holdem:state", LS.state, snap);
   }
   /* 牌型对比结构校验：score 数组须非空、元素为 0–12 的合法牌力值，首元素（牌型类别）须在 0–8 */
   function saneCmp(c){
@@ -2247,7 +2273,8 @@
     logEvent("resume", "game.restored", { handNo:G.handNo, phase:G.phase });
     return true;
   }
-  function bootGame(){
+  async function bootGame(){
+    await roundMerge("holdem:state", LS.state);   // 存档合并先行（IDB vs 镜像按 t 取新者）
     if (restoreGame()) return;             // 有存档 → 接回，绝不重新发牌
     startHand();                           // 首次进入 → 发第一手
   }

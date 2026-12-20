@@ -2050,9 +2050,7 @@
     }
     return a;
   }
-  function saveShoe(){
-    try{ localStorage.setItem(LS.shoe, JSON.stringify({ v:1, cards:shoe })); }catch(e){}
-  }
+  function saveShoe(){ roundPersist("baccarat:shoe", LS.shoe, { v:1, cards:shoe }); }
 
   async function reshuffle(){
     playSfx("shuffle");   // 牌靴重洗音效（余量不足自动重洗时触发）
@@ -3019,10 +3017,34 @@
   var settleOf = CasinoCore.baccarat.settleOf;
 
   /* 「进行中的一手」存档：注额 + 牌 + 是否已结算。刷新后全靠它把这手补完。 */
-  function saveHand(h){
-    try{ localStorage.setItem(LS.hand, JSON.stringify({ v:1, h:h })); }catch(e){}
+  /* ================= 牌局存档双写（IDB 权威备份） =================
+   * 镜像同步写仍是恢复主源（同步、必达）；IDB rounds 后台写是权威备份。
+   * doc.t 时间戳供启动合并：IDB 与镜像取更新者，镜像丢失/损坏可从 IDB 找回。 */
+  function roundPersist(game, key, doc){
+    doc.t = Date.now();
+    try{ localStorage.setItem(key, JSON.stringify(doc)); }catch(e){}
+    if (window.CasinoCore && CasinoCore.IdbStore)
+      CasinoCore.IdbStore.open().then(function(st){ return st.saveRound(game, doc); }).catch(function(){});
   }
-  function clearHand(){ try{ localStorage.removeItem(LS.hand); }catch(e){} }
+  function roundClear(game, key){
+    try{ localStorage.removeItem(key); }catch(e){}
+    if (window.CasinoCore && CasinoCore.IdbStore)
+      CasinoCore.IdbStore.open().then(function(st){ return st.clearRound(game); }).catch(function(){});
+  }
+  function roundMerge(game, key){
+    if (!(window.CasinoCore && CasinoCore.IdbStore)) return Promise.resolve();
+    return CasinoCore.IdbStore.open().then(function(st){
+      return st.loadRound(game).then(function(idb){
+        var m = null;
+        try{ m = JSON.parse(lsLoadStr(key, "")); }catch(e){}
+        var mt = (m && m.t) || 0, it = (idb && idb.doc && idb.doc.t) || 0;
+        if (idb && idb.doc && it > mt){ try{ localStorage.setItem(key, JSON.stringify(idb.doc)); }catch(e){} }
+        else if (m && !idb){ st.saveRound(game, m).catch(function(){}); }   /* 首次升级：镜像迁入 IDB */
+      });
+    }).catch(function(){});
+  }
+  function saveHand(h){ roundPersist("baccarat:hand", LS.hand, { v:1, h:h }); }
+  function clearHand(){ roundClear("baccarat:hand", LS.hand); }
   function loadHand(){
     var raw;
     try{ raw = JSON.parse(lsLoadStr(LS.hand, "")); }catch(e){ return null; }
@@ -3775,10 +3797,15 @@
   // 首次静默探测一次随机源（不阻塞 UI），有桥就把熵源链路点亮
   // 首屏就把「随机源 + 端口 + 串口」写进状态行（以前这里只写一句「随机源就绪」，端口信息根本没有）
   probeSrcLine(useTrng ? "online" : "offline");
-  // 刷新前若有一手没结算完（牌已发、注已扣），在这里把它补完 —— 先恢复再判破产
-  resumeHand().then(function () {
-    if (credits < 1 && cardBalance < 1) showBankruptDialog();
-  });
+  // 刷新前先做存档合并（IDB vs 镜像按 t 取新者），再把没结算完的一手补完 —— 先恢复再判破产
+  Promise.all([roundMerge("baccarat:hand", LS.hand), roundMerge("baccarat:shoe", LS.shoe)])
+    .then(function () {
+      shoe = loadShoe() || shoe; shoeLeft = shoe.length;   /* 合并可能换回更新的牌靴 */
+      return resumeHand();
+    })
+    .then(function () {
+      if (credits < 1 && cardBalance < 1) showBankruptDialog();
+    });
 
 })();
 </script>

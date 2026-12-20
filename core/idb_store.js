@@ -10,8 +10,9 @@
  *      余额校验、流水状态校验都在事务内重读完成，天然消除 TOCTOU 与
  *      重复结算。
  *
- *  结构（DB `casino_wallet` v1）：
- *    accounts  out-of-line key：`"credits"` → 整数余额
+ *  结构（DB `casino_wallet` v2）：
+ *    accounts  out-of-line key：`"credits"`/`"card"` → 整数余额；`"seq"` → 全局序号
+ *    rounds    out-of-line key：`game` → {doc, t}（牌局存档：手局/牌靴/座位快照）
  *    txns      keyPath `id`：每笔交易当前状态
  *              { id, game, type:"BET", amount, before, after, status, t,
  *                payout?, note?, round? }
@@ -27,6 +28,7 @@
  *    recover(game, minAgeMs, skipIds) → {count, balance}
  *    getTxn(id)                      → txn | null
  *    snapshot()                      → {credits, txns, log}（建镜像用）
+    saveRound/loadRound/clearRound  → 牌局存档（手局/牌靴/座位快照）
  *    clearAll()                      → 清空（测试用）
  * ===================================================================== */
 window.CasinoCore = window.CasinoCore || {};
@@ -34,7 +36,7 @@ window.CasinoCore = window.CasinoCore || {};
   "use strict";
 
   var DB_NAME = "casino_wallet";
-  var DB_VER = 1;
+  var DB_VER = 2;
   var LOG_CAP = 200;
 
   function uid() {
@@ -52,6 +54,7 @@ window.CasinoCore = window.CasinoCore || {};
         if (!db.objectStoreNames.contains("accounts")) db.createObjectStore("accounts");
         if (!db.objectStoreNames.contains("txns")) db.createObjectStore("txns", { keyPath: "id" });
         if (!db.objectStoreNames.contains("log")) db.createObjectStore("log", { autoIncrement: true });
+        if (!db.objectStoreNames.contains("rounds")) db.createObjectStore("rounds");
       };
       req.onsuccess = function () { resolve(req.result); };
       req.onerror = function () { reject(req.error || new Error("idb open error")); };
@@ -409,14 +412,52 @@ window.CasinoCore = window.CasinoCore || {};
     });
   };
 
+  /* ================= 牌局存档（rounds store） =================
+   * 页面写路径「镜像同步写（恢复主源）+ IDB 后台写（权威备份）」；
+   * 启动恢复前用 doc.t 时间戳在两边取更新者——镜像丢失/损坏时可从 IDB 找回。 */
+
+  /* 保存牌局存档：put {doc, t}（t 由页面带上，取新者比较用） */
+  Store.prototype.saveRound = function (game, doc) {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["rounds"], "readwrite");
+      tx.objectStore("rounds").put({ doc: doc, t: (doc && doc.t) || Date.now() }, game);
+      tx.oncomplete = function () { resolve(true); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("saveRound failed")); };
+    });
+  };
+
+  /* 读牌局存档 → {doc, t} | null */
+  Store.prototype.loadRound = function (game) {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["rounds"], "readonly");
+      var req = tx.objectStore("rounds").get(game);
+      req.onsuccess = function () { resolve(req.result || null); };
+      req.onerror = function () { reject(req.error || new Error("loadRound error")); };
+    });
+  };
+
+  /* 清除牌局存档（手局结束） */
+  Store.prototype.clearRound = function (game) {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["rounds"], "readwrite");
+      tx.objectStore("rounds").delete(game);
+      tx.oncomplete = function () { resolve(true); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("clearRound failed")); };
+    });
+  };
+
   /* 清空账本（测试/重置用） */
   Store.prototype.clearAll = function () {
     var self = this;
     return new Promise(function (resolve, reject) {
-      var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
+      var tx = self.db.transaction(["accounts", "txns", "log", "rounds"], "readwrite");
       tx.objectStore("accounts").clear();
       tx.objectStore("txns").clear();
       tx.objectStore("log").clear();
+      tx.objectStore("rounds").clear();
       tx.oncomplete = function () { resolve(true); };
       tx.onerror = function () { reject(tx.error || new Error("clear error")); };
     });

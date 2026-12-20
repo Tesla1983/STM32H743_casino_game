@@ -33,7 +33,8 @@ window.CasinoCore = window.CasinoCore || {};
 
   var JKEY = "slot_wallet_journal";
   var JCAP = 200;
-  var SEQ_KEY = "slot_wallet_seq";       /* 镜像对应账本序号：防旧快照回写覆盖新镜像 */
+  var SEQ_KEY = "slot_wallet_seq";
+  var STATE_KEY = "slot_wallet_state";   /* legacy 单键原子状态 {v:2, credits, card, journal} */       /* 镜像对应账本序号：防旧快照回写覆盖新镜像 */
 
   /* 跨标签页通知：本页账本提交成功后广播，别的标签页收到后从权威账本 refresh()
      再刷新视图。storage 事件只是兜底（镜像写失败/冻结丢失时仍能靠广播补上）。 */
@@ -94,7 +95,8 @@ window.CasinoCore = window.CasinoCore || {};
     this.cardKey = opts.cardKey || "slot_card";
     this._seed = opts.seed;                /* 首次运行（IDB 无记录）时的播种值 */
     this._seedCard = opts.cardSeed;
-    this.journal = loadJournal();          /* legacy 后端的内存副本 */
+    this.journal = loadJournal();          /* legacy 后端的内存副本（与 _st.journal 同引用） */
+    this._st = null;                       /* legacy 内存状态 {credits, card, journal}，懒加载 */
     this.backend = "pending";              /* "idb" | "legacy" */
     this._store = null;
     var self = this;
@@ -120,7 +122,9 @@ window.CasinoCore = window.CasinoCore || {};
       });
   }
 
-  /* 当前余额（同步读镜像；页面内存余额由调用方维护为视图） */
+  /* 当前余额（同步读镜像；页面内存余额由调用方维护为视图）。
+     legacy 的内存态在 _commitLegacy 时同步落盘镜像，镜像即最新；别的实例
+     落盘后这里读镜像也能感知（本实例自己的内存态在下次操作前 _sync 重吸收）。 */
   Wallet.prototype.balance = function () {
     return Math.max(0, Math.floor(loadNum(this.creditsKey, 0)));
   };
@@ -200,7 +204,7 @@ window.CasinoCore = window.CasinoCore || {};
           return self._afterIdb(r).then(function () { return r.ok ? r.txn : null; });
         });
       }
-      var _r = self._legacyBet(amount); self._notifyLegacy(); return Promise.resolve(_r);
+      self._sync(); var _r = self._legacyBet(amount); self._notifyLegacy(); return Promise.resolve(_r);
     });
   };
 
@@ -214,7 +218,7 @@ window.CasinoCore = window.CasinoCore || {};
           return self._afterIdb(r).then(function () { return r.ok ? r.txn : null; });
         });
       }
-      var _r = self._legacyStake(amount); self._notifyLegacy(); return Promise.resolve(_r);
+      self._sync(); var _r = self._legacyStake(amount); self._notifyLegacy(); return Promise.resolve(_r);
     });
   };
 
@@ -232,7 +236,7 @@ window.CasinoCore = window.CasinoCore || {};
           });
         });
       }
-      var _r = self._legacySettle(tx, payout); self._notifyLegacy(); return Promise.resolve(_r);
+      self._sync(); var _r = self._legacySettle(tx, payout); self._notifyLegacy(); return Promise.resolve(_r);
     });
   };
 
@@ -253,7 +257,7 @@ window.CasinoCore = window.CasinoCore || {};
           });
         });
       }
-      var _r = self._legacyRefund(tx); self._notifyLegacy(); return Promise.resolve(_r);
+      self._sync(); var _r = self._legacyRefund(tx); self._notifyLegacy(); return Promise.resolve(_r);
     });
   };
 
@@ -271,7 +275,7 @@ window.CasinoCore = window.CasinoCore || {};
           return self._afterIdb(r).then(function () { return self.balance(); });
         });
       }
-      var _r = self._legacyCloseRound(ids, totalReturn); self._notifyLegacy(); return Promise.resolve(_r);
+      self._sync(); var _r = self._legacyCloseRound(ids, totalReturn); self._notifyLegacy(); return Promise.resolve(_r);
     });
   };
 
@@ -284,7 +288,7 @@ window.CasinoCore = window.CasinoCore || {};
           return self._afterIdb(r).then(function () { return r.count; });
         });
       }
-      var _r = self._legacyRecover(opt); self._notifyLegacy(); return Promise.resolve(_r);
+      self._sync(); var _r = self._legacyRecover(opt); self._notifyLegacy(); return Promise.resolve(_r);
     });
   };
 
@@ -308,7 +312,7 @@ window.CasinoCore = window.CasinoCore || {};
           return self._afterIdb(r).then(function () { return self.balance(); });
         });
       }
-      var _r = self._legacyAdjust(delta); self._notifyLegacy(); return Promise.resolve(_r);
+      self._sync(); var _r = self._legacyAdjust(delta); self._notifyLegacy(); return Promise.resolve(_r);
     });
   };
 
@@ -322,7 +326,7 @@ window.CasinoCore = window.CasinoCore || {};
           return self._afterIdb(r).then(function () { return self.balance(); });
         });
       }
-      var _r = self._legacySetTo(target); self._notifyLegacy(); return Promise.resolve(_r);
+      self._sync(); var _r = self._legacySetTo(target); self._notifyLegacy(); return Promise.resolve(_r);
     });
   };
 
@@ -338,17 +342,45 @@ window.CasinoCore = window.CasinoCore || {};
           });
         });
       }
-      var _r = self._legacyTransferCard(dir, amount); self._notifyLegacy(); return Promise.resolve(_r);
+      self._sync(); var _r = self._legacyTransferCard(dir, amount); self._notifyLegacy(); return Promise.resolve(_r);
     });
   };
 
   /* ================= legacy 回退后端（原 localStorage 同步实现） ================= */
 
-  Wallet.prototype._sync = function () { this.journal = loadJournal(); };
+  Wallet.prototype._sync = function () {
+    this._st = null;                       /* 丢弃内存态：下次操作从存储重读（兼容外部直改） */
+    this.journal = loadJournal();
+  };
+
+  /* legacy 内存状态懒加载：优先单键原子状态；缺失/损坏回退旧三键（升级兼容） */
+  Wallet.prototype._legacyEnsure = function () {
+    if (this._st) return this._st;
+    var raw = null;
+    try { raw = JSON.parse(localStorage.getItem(STATE_KEY)); } catch (e) {}
+    if (raw && raw.v === 2 && isFinite(raw.credits)) {
+      this.journal = Array.isArray(raw.journal) ? raw.journal : [];
+      this._st = { credits: Math.max(0, Math.floor(raw.credits)), card: Math.max(0, Math.floor(raw.card || 0)), journal: this.journal };
+    } else {
+      this.journal = loadJournal();
+      this._st = { credits: Math.max(0, Math.floor(loadNum(this.creditsKey, 0))),
+                   card: Math.max(0, Math.floor(loadNum(this.cardKey, 0))), journal: this.journal };
+    }
+    return this._st;
+  };
+
+  /* legacy 原子落盘：余额 + 卡 + 流水组装成单键一次 setItem
+     （消除「余额已写、流水没写」的半截状态），随后兼容回写旧三键镜像
+     （页面初始化 / 其它实现直接读 slot_credits 等键仍工作）。 */
+  Wallet.prototype._commitLegacy = function () {
+    var st = this._legacyEnsure();
+    try { localStorage.setItem(STATE_KEY, JSON.stringify({ v: 2, credits: st.credits, card: st.card, journal: st.journal.slice(-JCAP) })); } catch (e) {}
+    save(this.creditsKey, st.credits);
+    save(this.cardKey, st.card);
+    saveJournal(st.journal);
+  };
   Wallet.prototype._persist = function (txn) {
-    this._sync();
-    this.journal.push(txn);
-    saveJournal(this.journal);
+    this._legacyEnsure().journal.push(txn);
     return txn;
   };
   Wallet.prototype._lookup = function (id) {
@@ -360,72 +392,80 @@ window.CasinoCore = window.CasinoCore || {};
   };
   Wallet.prototype._fresh = function (tx) {
     if (!tx || !tx.id) return null;
-    this._sync();
+    this._legacyEnsure();                  /* 内存态为准：不中途 _sync 丢弃未提交状态 */
     return this._lookup(tx.id) || tx;
   };
 
   Wallet.prototype._legacyBet = function (amount) {
-    var before = this.balance();
-    if (before < amount) return null;
-    var after = before - amount;
-    save(this.creditsKey, after);
-    return this._persist({
+    var st = this._legacyEnsure();
+    if (st.credits < amount) return null;
+    var before = st.credits, after = before - amount;
+    st.credits = after;
+    var txn = {
       id: uid(), game: this.game, type: "BET",
       amount: amount, before: before, after: after,
       status: "PENDING", t: Date.now()
-    });
+    };
+    st.journal.push(txn);
+    this._commitLegacy();
+    return txn;
   };
 
   Wallet.prototype._legacyStake = function (amount) {
-    var bal = this.balance();
-    return this._persist({
+    var st = this._legacyEnsure();
+    var txn = {
       id: uid(), game: this.game, type: "BET",
-      amount: amount, before: bal, after: bal,
+      amount: amount, before: st.credits, after: st.credits,
       status: "PENDING", t: Date.now()
-    });
+    };
+    st.journal.push(txn);
+    this._commitLegacy();
+    return txn;
   };
 
   Wallet.prototype._legacySettle = function (tx, payout) {
-    if (typeof tx === "string") { this._sync(); tx = this._lookup(tx); }
+    if (typeof tx === "string") { this._legacyEnsure(); tx = this._lookup(tx); }
     var cur = this._fresh(tx);
     if (!cur || cur.status !== "PENDING") {
       if (cur && tx) tx.status = cur.status;
       return this.balance();
     }
     payout = Math.max(0, Math.floor(payout || 0));
-    var before = this.balance();
+    var st = this._legacyEnsure();
+    var before = st.credits;
     var after = before + payout;
-    save(this.creditsKey, after);
+    st.credits = after;
     cur.status = "SETTLED";
     cur.payout = payout;
     if (tx && tx !== cur) tx.status = "SETTLED";
-    this.journal.push({
+    st.journal.push({
       id: cur.id, game: this.game, type: "SETTLE",
       amount: payout, before: before, after: after,
       status: "SETTLED", t: Date.now()
     });
-    saveJournal(this.journal);
+    this._commitLegacy();
     return after;
   };
 
   Wallet.prototype._legacyRefund = function (tx) {
-    if (typeof tx === "string") { this._sync(); tx = this._lookup(tx); }
+    if (typeof tx === "string") { this._legacyEnsure(); tx = this._lookup(tx); }
     var cur = this._fresh(tx);
     if (!cur || cur.status !== "PENDING") {
       if (cur && tx) tx.status = cur.status;
       return this.balance();
     }
-    var before = this.balance();
+    var st = this._legacyEnsure();
+    var before = st.credits;
     var after = before + cur.amount;
-    save(this.creditsKey, after);
+    st.credits = after;
     cur.status = "REFUNDED";
     if (tx && tx !== cur) tx.status = "REFUNDED";
-    this.journal.push({
+    st.journal.push({
       id: cur.id, game: this.game, type: "REFUND",
       amount: cur.amount, before: before, after: after,
       status: "REFUNDED", t: Date.now()
     });
-    saveJournal(this.journal);
+    this._commitLegacy();
     return after;
   };
 
@@ -435,7 +475,7 @@ window.CasinoCore = window.CasinoCore || {};
     if (opt.skipIds) for (var s = 0; s < opt.skipIds.length; s++) skip[opt.skipIds[s]] = 1;
     var now = Date.now();
     var minAge = Math.max(0, +opt.minAgeMs || 0);
-    this._sync();
+    this._legacyEnsure();
     var n = 0;
     for (var i = 0; i < this.journal.length; i++) {
       var tx = this.journal[i];
@@ -447,55 +487,58 @@ window.CasinoCore = window.CasinoCore || {};
       if (cur) cur.note = "crash recovery";
       n++;
     }
-    if (n) saveJournal(this.journal);
+    if (n) this._commitLegacy();
     return n;
   };
 
   Wallet.prototype._legacyCloseRound = function (ids, totalReturn) {
     ids = ids || [];
-    this._sync();
+    var st = this._legacyEnsure();
     var anyPending = false;
     for (var i = 0; i < ids.length; i++) {
       var e = this._lookup(ids[i]);
       if (e && e.status === "PENDING") { e.status = "SETTLED"; anyPending = true; }
     }
-    if (ids.length && !anyPending) return this.balance();
-    saveJournal(this.journal);
-    var before = this.balance();
+    if (ids.length && !anyPending) return st.credits;
+    var before = st.credits;
     var after = before + totalReturn;
-    if (after !== before) save(this.creditsKey, after);
-    this.journal.push({
+    if (after !== before) st.credits = after;
+    st.journal.push({
       id: uid(), game: this.game, type: "SETTLE",
       amount: totalReturn, before: before, after: after,
       status: "SETTLED", t: Date.now()
     });
-    saveJournal(this.journal);
+    this._commitLegacy();
     return after;
   };
 
   Wallet.prototype._legacyById = function (id) {
-    this._sync();
+    this._legacyEnsure();
     return this._lookup(id);
   };
 
   Wallet.prototype._legacyAdjust = function (delta) {
-    var cur = this.balance();
-    var after = cur + delta;
-    if (after < 0) return cur;
-    save(this.creditsKey, after);
+    var st = this._legacyEnsure();
+    var after = st.credits + delta;
+    if (after < 0) return st.credits;
+    st.credits = after;
+    this._commitLegacy();
     return after;
   };
   Wallet.prototype._legacySetTo = function (target) {
-    save(this.creditsKey, target);
-    return target;
+    var st = this._legacyEnsure();
+    st.credits = Math.max(0, Math.floor(target));
+    this._commitLegacy();
+    return st.credits;
   };
   Wallet.prototype._legacyTransferCard = function (dir, amount) {
-    var cr = this.balance(), cd = this.cardBalance();
+    var st = this._legacyEnsure();
+    var cr = st.credits, cd = st.card;
     var amt = (amount == null || !isFinite(amount)) ? (dir === "out" ? cd : cr) : Math.max(0, Math.floor(amount));
     if (dir === "in") { if (cr < amt || amt <= 0) return { ok: false, credits: cr, card: cd }; cr -= amt; cd += amt; }
     else { if (cd < amt || amt <= 0) return { ok: false, credits: cr, card: cd }; cd -= amt; cr += amt; }
-    save(this.creditsKey, cr);
-    save(this.cardKey, cd);
+    st.credits = cr; st.card = cd;
+    this._commitLegacy();
     return { ok: true, credits: cr, card: cd, amount: amt };
   };
 
