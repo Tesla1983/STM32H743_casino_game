@@ -53,6 +53,9 @@ import random
 import statistics
 import struct
 import sys
+
+TOOL_VERSION = "2.0"    # 报告元数据用：审计工具版本（改行为口径时递增）
+
 from collections import Counter
 from dataclasses import dataclass
 
@@ -1095,8 +1098,13 @@ def build_report(data: bytes, meta: dict, findings: list[Finding], opts: dict) -
             break
     rep = {
         "tool": "rng_audit.py",
+        "tool_version": TOOL_VERSION,
         "generated_iso": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
         "data": meta,
+        "layer": opts.get("layer", "raw"),
+        "sha256": (hashlib.sha256(data).hexdigest() if data else meta.get("sha256", "")),
+        "params": {"alpha": opts.get("alpha"), "sim_rounds": opts.get("rounds", 0),
+                   "game_sim": bool(opts.get("game_sim"))},
         "sampled_bytes": meta.get("sampled_bytes", len(data)),
         "overall_risk": risk,
         "severity_counts": counts,
@@ -1110,12 +1118,15 @@ def build_report(data: bytes, meta: dict, findings: list[Finding], opts: dict) -
 def render_console(rep: dict, findings: list[Finding]) -> str:
     L = []
     L.append("=" * 78)
-    L.append(f"随机源公平性审计报告  ·  总体风险等级: [{rep['overall_risk']}]")
+    L.append(f"随机源公平性审计报告  ·  层: [{rep.get('layer','raw')}]  "
+             f"总体风险等级: [{rep['overall_risk']}]")
     L.append("=" * 78)
     d = rep["data"]
     L.append(f"数据来源 : {d.get('source_type')}  {d.get('path','')}")
     L.append(f"样本量   : {rep['sampled_bytes']:,} 字节"
              + (f"   (快照采集: {d.get('created_iso')} from {d.get('from_port')})" if d.get('created_iso') else ""))
+    L.append(f"SHA-256  : {rep.get('sha256','')[:16]}…   工具版本: {rep.get('tool_version')}"
+             f"   alpha={rep['params'].get('alpha')} 仿真={rep['params'].get('sim_rounds')}局")
     L.append(f"严重度计数: " + "  ".join(f"{s}={rep['severity_counts'][s]}" for s in SEV_ORDER))
     L.append("-" * 78)
     L.append(f"{'ID':<12}{'类别':<10}{'检验项':<30}{'结论':<7}{'严重度':<10}{'关键指标'}")
@@ -1143,10 +1154,11 @@ def render_markdown(rep: dict, findings: list[Finding]) -> str:
     L = []
     L.append("# 随机源公平性审计报告\n")
     L.append(f"- **生成时间**: {rep['generated_iso']}")
+    L.append(f"- **工具版本**: {rep.get('tool_version')}  ·  审计层: **{rep.get('layer','raw')}**")
     L.append(f"- **总体风险等级**: **{rep['overall_risk']}**")
     d = rep["data"]
     L.append(f"- **数据来源**: `{d.get('path','')}`（{d.get('source_type')}）")
-    L.append(f"- **审计样本量**: {rep['sampled_bytes']:,} 字节")
+    L.append(f"- **审计样本量**: {rep['sampled_bytes']:,} 字节  ·  SHA-256: `{(rep.get('sha256') or '')[:16]}…`")
     if d.get("created_iso"):
         L.append(f"- **快照采集**: {d.get('created_iso')} from {d.get('from_port')}")
     L.append(f"- **严重度计数**: " + " · ".join(f"{s}={rep['severity_counts'][s]}" for s in SEV_ORDER))
@@ -1228,6 +1240,9 @@ def main(argv=None) -> int:
     ap.add_argument("--source", choices=["auto", "raw", "snapshot", "game"], default="auto")
     ap.add_argument("--expand", type=int, default=0,
                     help="把输入经 ChaCha20 DRBG 扩展成 N 字节后再审计（默认 0=不扩展）")
+    ap.add_argument("--layer", choices=["raw", "drgb", "all"], default="raw",
+                    help="审计层：raw=原始流；drgb=ChaCha20 扩展流（DRBG 层）；all=两层各出一份报告。"
+                         "drgb/all 的 --expand 缺省取 1000000")
     ap.add_argument("--game", choices=["none", "dice"], default="none",
                     help="把随机流仿真成游戏结果（当前支持 dice 骰宝）")
     ap.add_argument("--sim-rounds", type=int, default=200000, help="公平性仿真局数")
@@ -1277,36 +1292,58 @@ def main(argv=None) -> int:
         else:
             data, meta = load_raw(a.input)
 
-    if a.expand and a.expand > 0:
-        seed = hashlib.sha256(data).digest()
-        data = chacha20_generate(seed, a.expand)
-        meta["expanded_bytes"] = a.expand
-        meta["source_type"] += "+DRBG"
+    if a.layer in ("drgb", "all") and a.expand <= 0:
+        a.expand = 1000000
 
     game_sim = (a.game == "dice") or (a.expand and a.game == "none" and meta.get("source_type", "").startswith("snapshot"))
     if a.game == "dice":
         game_sim = True
-    if a.game == "none" and not a.expand and meta.get("source_type") == "raw":
-        game_sim = False
 
-    findings = run_audit(data, meta, a.alpha, game_sim, a.sim_rounds)
-    rep = build_report(data, meta, findings, {"game_sim": game_sim, "rounds": a.sim_rounds})
+    def audit_one(data_x: bytes, meta_x: dict, layer: str):
+        findings_x = run_audit(data_x, meta_x, a.alpha, game_sim, a.sim_rounds)
+        rep_x = build_report(data_x, meta_x, findings_x,
+                             {"game_sim": game_sim, "rounds": a.sim_rounds,
+                              "alpha": a.alpha, "layer": layer})
+        return rep_x, findings_x
 
-    if not a.quiet:
-        print(render_console(rep, findings))
-    if a.json:
-        with open(a.json, "w", encoding="utf-8") as f:
-            json.dump(rep, f, ensure_ascii=False, indent=2)
+    def emit(rep_x, findings_x, suffix: str) -> int:
         if not a.quiet:
-            print(f"\n[json] 已写出: {a.json}")
-    if a.md:
-        with open(a.md, "w", encoding="utf-8") as f:
-            f.write(render_markdown(rep, findings))
-        if not a.quiet:
-            print(f"[md]   已写出: {a.md}")
+            print(render_console(rep_x, findings_x))
+        code = 1 if (rep_x["severity_counts"]["HIGH"] or rep_x["severity_counts"]["CRITICAL"]) else 0
+        if a.json:
+            p = a.json if not suffix else a.json[:-5] + f".{suffix}.json" if a.json.endswith(".json") else a.json + f".{suffix}.json"
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(rep_x, f, ensure_ascii=False, indent=2)
+            if not a.quiet:
+                print(f"\n[json] 已写出: {p}")
+        if a.md:
+            p = a.md if not suffix else (a.md[:-3] + f".{suffix}.md" if a.md.endswith(".md") else a.md + f".{suffix}.md")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(render_markdown(rep_x, findings_x))
+            if not a.quiet:
+                print(f"[md]   已写出: {p}")
+        return code
 
-    # 退出码：有 HIGH/CRITICAL 风险返回 1（便于 CI 门禁）
-    return 1 if (rep["severity_counts"]["HIGH"] or rep["severity_counts"]["CRITICAL"]) else 0
+    layers = []
+    if a.layer in ("raw", "all"):
+        layers.append(("raw", data, dict(meta)))
+    if a.layer in ("drgb", "all"):
+        seed = hashlib.sha256(data).digest()
+        d2 = chacha20_generate(seed, a.expand)
+        m2 = dict(meta)
+        m2["expanded_bytes"] = a.expand
+        m2["source_type"] = meta.get("source_type", "raw") + "+DRBG"
+        layers.append(("drgb", d2, m2))
+
+    exit_code = 0
+    for lname, ld, lm in layers:
+        rep_x, findings_x = audit_one(ld, lm, lname)
+        if not a.quiet and len(layers) > 1:
+            print(f"\n########## 审计层: {lname} ##########")
+        exit_code = max(exit_code, emit(rep_x, findings_x, "" if len(layers) == 1 else lname))
+
+    # 退出码：任一层有 HIGH/CRITICAL 风险返回 1（便于 CI 门禁）
+    return exit_code
 
 
 if __name__ == "__main__":
