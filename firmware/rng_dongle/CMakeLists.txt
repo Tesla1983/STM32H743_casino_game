@@ -53,7 +53,7 @@ endforeach()
 set(ROOT "${YMGUI_ROOT}")
 set(TP "${ROOT}/third_party")
 
-add_compile_options(-O2 -Wall -Wno-unused-parameter)
+add_compile_options(-O2 -Wall -Werror -Wno-unused-parameter)   # P1-8：告警即失败
 add_compile_definitions(USE_HAL_DRIVER STM32H743xx)
 
 option(RNG_FAULT_INJECTION "编译进 $?FI 故障注入钩子（仅测试构建，生产保持 OFF）" OFF)
@@ -72,6 +72,7 @@ include_directories(
 add_executable(rng_dongle.elf
 	src/main_dongle.c
 	${ROOT}/src/rng_service.c
+	${ROOT}/src/syscalls.c         # P1-8：显式 newlib stub，消除链接告警；被意外调用即 abort
 	${ROOT}/src/startup_gcc.s
 	${TP}/CMSIS/Device/ST/STM32H7xx/Source/Templates/system_stm32h7xx.c
 )
@@ -95,4 +96,14 @@ add_custom_command(TARGET rng_dongle.elf POST_BUILD
 	        ${CMAKE_CURRENT_BINARY_DIR}/rng_dongle.bin
 	COMMAND ${CMAKE_SIZE} $<TARGET_FILE:rng_dongle.elf>
 	COMMENT "生成 rng_dongle.bin"
+)
+
+# P1-8：固件尺寸预算门禁（当前 ~3.5KB；预算 16KB——异常膨胀即失败）
+set(FW_SIZE_LIMIT 16384)
+file(GENERATE
+	OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/size_check_$<CONFIG>.cmake
+	CONTENT "file(SIZE \"$<TARGET_FILE_DIR:rng_dongle.elf>/rng_dongle.bin\" _sz)\nif(_sz GREATER ${FW_SIZE_LIMIT})\n  message(FATAL_ERROR \"固件尺寸超预算: ${_sz} > ${FW_SIZE_LIMIT}\")\nendif()\n")
+add_custom_command(TARGET rng_dongle.elf POST_BUILD
+	COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_BINARY_DIR}/size_check_$<CONFIG>.cmake
+	COMMENT "检查 rng_dongle.bin 尺寸 <= ${FW_SIZE_LIMIT}"
 )
