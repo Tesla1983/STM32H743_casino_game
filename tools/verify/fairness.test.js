@@ -95,6 +95,25 @@ function lcg(seed) {
     t("slot 1c base RTP 稳定在 67.14%±2.9pp", rtp > 0.642 && rtp < 0.70, `RTP=${(rtp * 100).toFixed(2)}%`);
     t("slot 1d 命中频率合理（固定种子回归）", hit > 0.28 && hit < 0.37, `hit=${(hit * 100).toFixed(1)}%`);
 
+    /* 1d-2/1d-3) P2-7（R6）：页面结算口径 == 引擎 spinOnce 口径（同停位逐位一致）。
+       页面现已改为调 CasinoCore.slotRound.spinOnce 计算 normalWin/capped/scat，
+       这里验证「同一停位输入，base 派彩 = evaluate.total，free 派彩 = 线奖×3+scatter」。
+       注：spinOnce 内部已对缺省 cfg 补默认值（R6 修正脆弱 API）。 */
+    const rndC = lcg(99991);
+    let mismatch = 0, checked = 0;
+    for (let i = 0; i < 5000; i++) {
+      const pos = [0, 1, 2, 3, 4].map(j => Math.floor(rndC() * 64));
+      const res = C.slot.evaluate(pos, { betPerLine: 1, betVal: 9, activeLines: 9 });
+      const pageBase = res.total;
+      const engBase = C.slotRound.spinOnce(pos, { betPerLine: 1, activeLines: 9 }, false).win;
+      const pageFree = (res.total - res.scatWin) * 3 + res.scatWin;
+      const engFree = C.slotRound.spinOnce(pos, { betPerLine: 1, activeLines: 9 }, true).win;
+      checked += 2;
+      if (pageBase !== engBase || pageFree !== engFree) mismatch++;
+    }
+    t("slot 1d-2 页面口径与引擎 spinOnce 逐位一致（base+free，5000 停位）", mismatch === 0,
+      `mismatch=${mismatch}/${checked}`);
+
     /* 1e~1h) P2-7（R5）：完整免费转链 RTP 模型（此前只测 base 局） */
     const SR = C.slotRound;
     t("slot 1e slotRound 参数与页面口径一致", SR.FREE_TRIGGER === 15 && SR.FREE_MULT === 3 && SR.MAX_WIN_MULT === 5000,

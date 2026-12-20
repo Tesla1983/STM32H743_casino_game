@@ -474,7 +474,10 @@ window.CasinoCore = window.CasinoCore || {};
       if (self.backend === "idb") {
         return self._store.recover(opt.game, opt.minAgeMs, opt.skipIds, self._tabId,
                                    opt.activeWindowMs).then(function (r) {
-          return self._afterIdb(r).then(function () { return r.count; });
+          /* P1-1（R6）：把本次恢复的权威奖池值留存，供老虎机页据此刷新视图 */
+          self.lastRecover = r || null;
+          if (r && r.jackpot != null) self.lastRecoverJackpot = r.jackpot;
+          return self._afterIdb(r).then(function () { return (r && r.count) || 0; });
         });
       }
       return self._locked(function () { self._sync(); var _r = self._legacyRecover(opt); self._notifyLegacy(); return _r; })
@@ -681,6 +684,12 @@ window.CasinoCore = window.CasinoCore || {};
     var before = st.credits;
     var after = before + cur.amount;
     st.credits = after;
+    /* P1-1（R6）：崩溃恢复同 legacy 语义——若该注曾注入奖池（jpAdded>0），
+       退款时一并等额扣回，避免奖池白吃改注。 */
+    if (cur.jpAdded > 0 && st.jackpot != null) {
+      var jpBack = Math.floor(cur.jpAdded);
+      st.jackpot = Math.max(0, Math.floor(st.jackpot) - jpBack);
+    }
     cur.status = "REFUNDED";
     if (tx && tx !== cur) tx.status = "REFUNDED";
     st.journal.push({
@@ -787,7 +796,8 @@ window.CasinoCore = window.CasinoCore || {};
     var jpBase = Math.floor(opt.jpBase || 0), jpMax = Math.floor(opt.jpMax || 0), rate = +opt.rate || 0;
     if (st.credits < amount) return { ok: false, balance: st.credits };
     var jp0 = (st.jackpot === undefined || st.jackpot === null) ? jpBase : Math.max(jpBase, Math.floor(st.jackpot));
-    var jpAdded = Math.min(jpMax, jp0 + amount * rate) - jp0;
+    /* P2-7（R6）：注入额取整，与退款原值回滚等值 */
+    var jpAdded = Math.min(jpMax, jp0 + Math.floor(amount * rate)) - jp0;
     var jp1 = jp0 + jpAdded;
     var before = st.credits, after = before - amount, id = uid(), t = Date.now();
     st.credits = after; st.jackpot = jp1;

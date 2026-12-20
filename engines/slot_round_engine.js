@@ -42,8 +42,11 @@ window.CasinoCore = window.CasinoCore || {};
   }
   function totalBet(cfg) { return cfg.activeLines * cfg.betPerLine; }
 
-  /* 单次旋转的派彩（不含 JACKPOT）。isFree 决定线奖是否 ×FREE_MULT。 */
+  /* 单次旋转的派彩（不含 JACKPOT）。isFree 决定线奖是否 ×FREE_MULT。
+     内部补默认 cfg：直接调用时即便漏传 FREE_MULT/activeLines 也得到确定结果
+     （此前漏传会 0*undefined=NaN，属脆弱 API，R6 修正）。 */
   function spinOnce(pos, cfg, isFree) {
+    cfg = defaultCfg(cfg);
     var res = S.evaluate(pos, { betPerLine: cfg.betPerLine, betVal: totalBet(cfg), activeLines: cfg.activeLines });
     var lineWin = res.total - res.scatWin;
     if (isFree) lineWin *= cfg.FREE_MULT;

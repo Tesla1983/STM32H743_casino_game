@@ -56,44 +56,70 @@ window.CasinoCore = window.CasinoCore || {};
   }
 
   /* 保存牌局存档：doc 被打上 t 时间戳与单调 rev。IDB 写失败显式告警（不静默吞）。
-     返回 Promise（镜像写是同步的，Promise 主要表示 IDB 备份完成）——调用方按需 await。 */
+     返回 Promise（镜像写是同步的，Promise 主要表示 IDB 备份完成）——调用方按需 await。
+     P2-5（R6）：优先取 IDB 全局原子 rev（跨标签页严格单调）；IDB 不可用时回退本地 rev。 */
   function persist(game, key, doc) {
-    var rev = nextRev();
-    doc.t = Date.now();
-    doc.rev = rev;
-    lset(key, JSON.stringify(doc));
     var st = store();
-    if (!st) return Promise.resolve(true);
-    return st.then(function (s) { return s.saveRound(game, doc); })
-      .catch(function (e) {
-        if (console && console.warn) console.warn("[roundstore] IDB 存档写入失败:", e);
-        return false;
+    function localWrite(rev) {
+      doc.t = Date.now();
+      doc.rev = rev;
+      lset(key, JSON.stringify(doc));
+    }
+    if (!st) { localWrite(nextRev()); return Promise.resolve(true); }
+    return st.then(function (s) {
+      return s.nextRev().then(function (grev) {
+        /* 全局 rev 到手再写镜像，保证镜像与 IDB 同版 */
+        var rev = (typeof grev === "number" && grev > 0) ? grev : nextRev();
+        obsRev(rev);
+        localWrite(rev);
+        return s.saveRound(game, doc).then(function () { return true; })
+          .catch(function (e) {
+            if (console && console.warn) console.warn("[roundstore] IDB 存档写入失败:", e);
+            return false;
+          });
       });
+    }).catch(function (e) {
+      if (console && console.warn) console.warn("[roundstore] IDB 存档写入失败:", e);
+      localWrite(nextRev());
+      return false;
+    });
   }
 
   /* 清除牌局存档（手局结束/作废）——P1-4（R5）：严格先后提交。
      先写 IDB 墓碑并**等待事务 oncomplete**，成功后才删 localStorage 镜像。
-     崩溃窗口只剩「IDB 有墓碑、镜像残留」→ merge 识别 closed 清镜像；
+     P1-2（R6）：IDB 墓碑提交失败时**不删最后一份恢复记录**——改为把 closed 墓碑
+     同步写进 localStorage 保底；merge() 识别本地墓碑并在下次启动重试补齐 IDB。
      绝不会出现「镜像先删、IDB 旧档复活」。返回 Promise 供调用方 await。 */
   function clear(game, key) {
-    var tomb = { closed: true, t: Date.now(), rev: nextRev() };
     var st = store();
-    if (!st) { ldel(key); return Promise.resolve(true); }
+    function localTomb(rev) {
+      lset(key, JSON.stringify({ closed: true, t: Date.now(), rev: rev, local: true }));
+    }
+    if (!st) { localTomb(nextRev()); return Promise.resolve(true); }
     return st.then(function (s) {
-      return s.saveRound(game, tomb).then(function () {
-        ldel(key);                       /* 墓碑已提交，删镜像才安全 */
-        return true;
+      return s.nextRev().then(function (grev) {
+        var rev = (typeof grev === "number" && grev > 0) ? grev : nextRev();
+        obsRev(rev);
+        return s.saveRound(game, { closed: true, t: Date.now(), rev: rev }).then(function () {
+          ldel(key);                       /* 墓碑已提交，删镜像才安全 */
+          return true;
+        }).catch(function (e) {
+          /* 墓碑写失败：保留一份本地墓碑（不删），下次启动 merge 重试补齐 IDB */
+          if (console && console.warn) console.warn("[roundstore] 墓碑写入失败，保留本地墓碑:", e);
+          localTomb(rev);
+          return false;
+        });
       });
     }).catch(function (e) {
-      /* 墓碑写失败：保守起见仍清镜像（否则半截状态更糟），但显式告警 */
-      if (console && console.warn) console.warn("[roundstore] 墓碑写入失败:", e);
-      ldel(key);
+      if (console && console.warn) console.warn("[roundstore] 墓碑写入失败，保留本地墓碑:", e);
+      localTomb(nextRev());
       return false;
     });
   }
 
   /* 启动合并：IDB 与镜像按 rev（退化到 t）取更新者；closed 墓碑永远不复活旧牌局；
-     镜像比 IDB 新时反向回写 IDB（备份不落后）。 */
+     镜像比 IDB 新时反向回写 IDB（备份不落后）。
+     P1-2（R6）：镜像中的本地墓碑（m.closed）视为权威关闭信号——清镜像并重试补齐 IDB 墓碑。 */
   function merge(game, key) {
     var st = store();
     if (!st) return Promise.resolve(null);
@@ -106,12 +132,17 @@ window.CasinoCore = window.CasinoCore || {};
         obsRev(m && m.rev);
         var mv = verOf(m), iv = verOf(idbDoc);
         if (idbDoc && idbDoc.closed) {
-          ldel(key);                                 /* 已关闭的牌局：清镜像，不复活 */
+          ldel(key);                                 /* IDB 墓碑：清镜像，不复活 */
+        } else if (m && m.closed) {
+          /* 本地墓碑（IDB 墓碑曾写失败）：重试补齐 IDB，然后清镜像——旧档不复活 */
+          s.saveRound(game, { closed: true, t: m.t || Date.now(), rev: Math.max(nextRev(), mv) })
+            .catch(function () {});
+          ldel(key);
         } else if (idbDoc && iv > mv) {
           lset(key, JSON.stringify(idbDoc));         /* IDB 更新：镜像找回 */
         } else if (m && !idbDoc) {
           s.saveRound(game, m).catch(function () {}); /* 首次升级：镜像迁入 IDB */
-        } else if (m && idbDoc && mv > iv && !idbDoc.closed) {
+        } else if (m && idbDoc && mv > iv) {
           s.saveRound(game, m).catch(function () {}); /* 镜像更新：反向回写 IDB */
         }
         return null;

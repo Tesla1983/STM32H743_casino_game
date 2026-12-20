@@ -307,23 +307,36 @@ window.CasinoCore = window.CasinoCore || {};
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
       acc.get("credits").onsuccess = function (e) {
         var bal = Math.max(0, Math.floor(e.target.result || 0));
-        txns.getAll().onsuccess = function (e2) {
-          var all = e2.target.result || [];
-          var n = 0;
-          all.forEach(function (t) {
-            if (t.status !== "PENDING") return;
-            if (game && t.game !== game) return;                 /* 别的游戏：不碰 */
-            if (minAge && now - (+t.t || 0) < minAge) return;   /* 太新：可能进行中 */
-            if (skip[t.id]) return;
-            var before = bal;
-            bal += t.amount;
-            t.status = "REFUNDED"; t.note = "crash recovery"; t.closedAt = now;
-            txns.put(t);
-            log.add({ id: t.id, game: t.game, type: "REFUND", amount: t.amount, before: before, after: bal, status: "REFUNDED", t: now });
-            n++;
-          });
-          if (n) acc.put(bal, "credits");
-          result = { count: n, balance: bal };
+        /* P1-1（R6）：崩溃恢复也必须回滚老虎机投注注入的奖池份额——否则
+           「下注 → 崩溃 → recover 退余额」会让奖池白吃这一注（与 R5 幽灵投注同类）。
+           奖池回滚与余额退款必须同事务，**不得**在事务外调 slotRefund（会重开崩溃窗口）。 */
+        acc.get("jackpot").onsuccess = function (je) {
+          var jp = (je.target.result === undefined) ? null : Math.max(0, Math.floor(je.target.result));
+          txns.getAll().onsuccess = function (e2) {
+            var all = e2.target.result || [];
+            var n = 0, jpBack = 0, touchedJp = false;
+            all.forEach(function (t) {
+              if (t.status !== "PENDING") return;
+              if (game && t.game !== game) return;                 /* 别的游戏：不碰 */
+              if (minAge && now - (+t.t || 0) < minAge) return;   /* 太新：可能进行中 */
+              if (skip[t.id]) return;
+              var before = bal;
+              bal += t.amount;
+              t.status = "REFUNDED"; t.note = "crash recovery"; t.closedAt = now;
+              txns.put(t);
+              if (t.jpAdded > 0) { jpBack += Math.floor(t.jpAdded); touchedJp = true; }
+              log.add({ id: t.id, game: t.game, type: "REFUND", amount: t.amount, before: before, after: bal, status: "REFUNDED", t: now });
+              n++;
+            });
+            if (n) acc.put(bal, "credits");
+            var jpAfter = jp;
+            if (touchedJp && jp != null) {
+              jpAfter = Math.max(0, jp - jpBack);
+              acc.put(jpAfter, "jackpot");
+              log.add({ game: game, type: "JACKPOT_ROLLBACK", amount: -jpBack, before: jp, after: jpAfter, status: "REFUNDED", t: now });
+            }
+            result = { count: n, balance: bal, jackpot: jpAfter, jpRollback: jpBack };
+          };
         };
       };
     });
@@ -570,7 +583,8 @@ window.CasinoCore = window.CasinoCore || {};
         if (bal < amount) { result = { ok: false, balance: bal }; return; }
         acc.get("jackpot").onsuccess = function (je) {
           var jp0 = (je.target.result === undefined) ? jpBase : Math.max(jpBase, Math.floor(je.target.result));
-          var jpAdded = Math.min(jpMax, jp0 + amount * rate) - jp0;   /* 封顶后的实际注入量 */
+          /* P2-7（R6）：注入额取整，与 slotRefund「原值回滚」严格等值，杜绝小数残差 */
+          var jpAdded = Math.min(jpMax, jp0 + Math.floor(amount * rate)) - jp0;   /* 封顶后的实际注入量（整数） */
           var jp1 = jp0 + jpAdded;
           var after = bal - amount, id = uid(), t = Date.now();
           acc.put(after, "credits");
@@ -607,7 +621,7 @@ window.CasinoCore = window.CasinoCore || {};
           if (t.status !== "PENDING") { result = { ok: false, already: t.status, balance: bal }; return; }
           acc.get("jackpot").onsuccess = function (je) {
             var jp0 = (je.target.result === undefined) ? 0 : Math.max(0, Math.floor(je.target.result));
-            var back = Math.floor(t.jpAdded || 0);
+            var back = Math.floor(t.jpAdded || 0);   /* P2-7/R6：注入额已为整数，原值回滚（不再二次取整） */
             var jp1 = Math.max(0, jp0 - back);
             var after = bal + t.amount, now = Date.now();
             t.status = "REFUNDED"; t.closedAt = now;
@@ -765,6 +779,26 @@ window.CasinoCore = window.CasinoCore || {};
       var req = tx.objectStore("rounds").get(game);
       req.onsuccess = function () { resolve(req.result || null); };
       req.onerror = function () { reject(req.error || new Error("loadRound error")); };
+    });
+  };
+
+  /* P2-5（R6）：全局原子单调版本号——存在 accounts.rev 计数器。
+     多标签页并发保存/清除时，各自在同源 IDB 上原子自增，得到全局严格单调的版本，
+     杜绝「两页同一毫秒各自生成相同 rev、merge 无法定序」。 */
+  Store.prototype.nextRev = function () {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["accounts"], "readwrite");
+      var acc = tx.objectStore("accounts");
+      var result = null;
+      tx.oncomplete = function () { resolve(result); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("nextRev failed")); };
+      acc.get("rev").onsuccess = function (e) {
+        var cur = Math.max(0, Math.floor(e.target.result || 0));
+        var nxt = Math.max(cur + 1, Date.now() * 1000);   /* 与本地 rev 同量级，兼容旧档 t*1000 */
+        acc.put(nxt, "rev");
+        result = nxt;
+      };
     });
   };
 

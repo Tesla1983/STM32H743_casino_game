@@ -3284,16 +3284,16 @@
    * 已收敛到 core/round_store.js（CasinoCore.RoundStore）：
    * 镜像同步写仍是恢复主源（同步、必达）；IDB rounds 后台写是权威备份；
    * doc.t 时间戳供启动合并取更新者——镜像丢失/损坏可从 IDB 找回。 */
-  function roundPersist(game, key, doc){ CasinoCore.RoundStore.persist(game, key, doc); }
+  function roundPersist(game, key, doc){ return CasinoCore.RoundStore.persist(game, key, doc); }   /* P2-6/R6：返回 Promise */
   function roundClear(game, key){ return CasinoCore.RoundStore.clear(game, key); }   /* P1-4/R5：返回 Promise，调用方可 await */
   function roundMerge(game, key){ return CasinoCore.RoundStore.merge(game, key); }
   function saveHand(){
-    roundPersist("blackjack:hand", LS.hand, {
+    return roundPersist("blackjack:hand", LS.hand, {
       v:2, phase:phase, bet:bet.main, insBet:insBet,
       playerHands:playerHands, activeHand:activeHand,
       dealerCards:dealerCards, holeHidden:holeHidden,
       txs:roundTxs, settled:roundSettled, roundKey:roundKey
-    });
+    });   /* P2-6/R6：返回持久化 Promise，迁移关键路径需 await 落盘 */
   }
   function loadHand(){
     try{
@@ -3350,7 +3350,7 @@
     if (!roundKey){
       if (roundTxs.length && roundTxs[0]) roundKey = "rkt" + roundTxs[0];
       else roundKey = "rkm" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-      saveHand();   /* 立即持久化迁移 key，保证二次恢复稳定（不落盘就有重复窗口） */
+      await saveHand();   /* P2-6/R6：await 落盘后再结算，保证二次恢复读到同一 key */
     }
     if (phase === "player"){
       resumePlayer();

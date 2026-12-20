@@ -2000,8 +2000,23 @@
       }
       G.pot = 0;
     } else {
+      /* P2-4（R6）：摊牌前严格校验——任一未弃牌玩家的牌型评估为 null
+         （非法牌码 / 重复物理牌 / 张数不足），立即中止结算：
+         保留底池与牌局快照、不分配、报警。绝不用 || [0] 把非法牌降级成高牌继续分池。 */
+      var badSeat = null;
+      for (var _ci = 0; _ci < cont.length; _ci++){
+        if (!bestOf(cont[_ci].hole.concat(G.board))) { badSeat = cont[_ci]; break; }
+      }
+      if (badSeat){
+        logEvent("error", "msg.dataBad", { seat: badSeat.name, idx: badSeat.idx });
+        setHint("msg.dataBad", {}, { keep:true, warn:true, kind:"unavailable" });
+        G.busy = false; G.showdown = false; G.phase = "bet";
+        saveGame();                  /* 保留牌局快照与本手注金流水（不结算、不退款） */
+        renderAll();
+        return;
+      }
       var results = {};
-      cont.forEach(function(s){ results[s.idx] = bestOf(s.hole.concat(G.board)) || [0]; });
+      cont.forEach(function(s){ results[s.idx] = bestOf(s.hole.concat(G.board)); });
       awards = distributePots(cont, results);
       G.seats.forEach(function(s){ if (awards[s.idx] > 0){ s.stack += awards[s.idx]; if (s.hero){ _heroAward += awards[s.idx]; } } });
       G.pot = 0;
@@ -2121,7 +2136,7 @@
    * 已收敛到 core/round_store.js（CasinoCore.RoundStore）：
    * 镜像同步写仍是恢复主源（同步、必达）；IDB rounds 后台写是权威备份；
    * doc.t 时间戳供启动合并取更新者——镜像丢失/损坏可从 IDB 找回。 */
-  function roundPersist(game, key, doc){ CasinoCore.RoundStore.persist(game, key, doc); }
+  function roundPersist(game, key, doc){ return CasinoCore.RoundStore.persist(game, key, doc); }   /* P2-6/R6：返回 Promise */
   function roundClear(game, key){ return CasinoCore.RoundStore.clear(game, key); }   /* P1-4/R5：返回 Promise，调用方可 await */
   function roundMerge(game, key){ return CasinoCore.RoundStore.merge(game, key); }
   function saveGame(){

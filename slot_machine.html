@@ -1486,7 +1486,16 @@
     return wallet.recover({ game: "slot", minAgeMs: 8000 });
   }).then(function (rec) {
     if (rec){ credits = wallet.balance(); if (typeof updateHUD === "function") updateHUD(); }
+    /* P1-1（R6）：崩溃恢复若回滚了本局的奖池注入份额，视图必须同步权威值 */
+    if (wallet.lastRecoverJackpot != null){ jackpot = wallet.lastRecoverJackpot; renderJackpot(false); }
     wallet.heartbeat();   /* P2-5（R5）：活动期持续续期，别的标签页据此识别本游戏仍活跃 */
+    /* P2-3（R6）：恢复免费转链——刷新/崩溃前若整段未走完，据持久化状态续转 */
+    bonus = loadBonus();
+    if (bonus){
+      syncFreeFromBonus();
+      updateHUD();
+      setTimeout(function(){ if (freeSpinsLeft > 0 && !spinning) doSpin(); }, 600);
+    }
   });
   // 下注档位也持久化（越界/脏数据回落默认），刷新后保持上次的线数/币数/面额
   var coinIdx = (function(){
@@ -1512,6 +1521,27 @@
   var freeSpinsLeft = 0;
   // 免费转冻结：触发那一手锁定线数/每线注，期间所有派彩按快照值（真实机规则）
   var frozenLines = 0, frozenCoin = 0, frozenDenom = 0;
+
+  /* P2-3（R6）：免费转链持久化——把「剩余次数 / 冻结注额 / 序号 / 已结算序号 / 累计派彩」
+     落盘（slot_bonus）。刷新/崩溃后据此续转，且每转结算键 = bonusId#spinIndex
+     经账本幂等登记，绝不重复派彩。freeSpinsLeft 是内存镜像，始终与 bonus.left 同步。 */
+  var LS_BONUS = "slot_bonus";
+  var bonus = null;   /* {id,left,lines,coin,denom,idx,settledIdx,paid} | null */
+  function loadBonus(){
+    try {
+      var raw = JSON.parse(lsLoad(LS_BONUS, ""));
+      if (raw && raw.left > 0 && typeof raw.id === "string") return raw;
+    } catch(e){}
+    return null;
+  }
+  function saveBonus(){ if (bonus) lsSave(LS_BONUS, JSON.stringify(bonus)); }
+  function clearBonus(){ bonus = null; lsSave(LS_BONUS, ""); }
+  function syncFreeFromBonus(){
+    if (bonus && bonus.left > 0){
+      freeSpinsLeft = bonus.left;
+      frozenLines = bonus.lines; frozenCoin = bonus.coin; frozenDenom = bonus.denom;
+    } else { freeSpinsLeft = 0; }
+  }
 
   var strips = Array.prototype.slice.call(document.querySelectorAll(".strip"));
   var creditsEl = document.getElementById("credits");
@@ -2854,7 +2884,7 @@
   window.__slotReset = function(){
     try {
       [LS_CREDITS, LS_JACKPOT, LS_CARD, LS_PROFIT, LS_PEAK_OLD, "slot_granted", LS_BROKE,
-       LS_MAXWIN, LS_WON, LS_LOST, "slot_coinIdx", "slot_lineIdx",
+       LS_MAXWIN, LS_WON, LS_LOST, "slot_coinIdx", "slot_lineIdx", LS_BONUS,
        "bacc_won", "bacc_lost", "bacc_maxwin", "bacc_broke", "bacc_hands", "bacc_road", "bacc_chipIdx"]
         .forEach(function(k){ localStorage.removeItem(k); });
     } catch(e){}
@@ -3493,6 +3523,8 @@
       hasClick = true;
     } else {
       freeSpinsLeft--;
+      /* P2-3（R6）：每消耗一次免费转即刻落盘剩余次数，刷新/崩溃后据此续转 */
+      if (bonus){ bonus.left = freeSpinsLeft; saveBonus(); }
     }
     clearTimeout(_settleT);        // 上一局的落定定时器作废，避免它提前解除本局的 settling
     settling = false;
@@ -3566,26 +3598,26 @@
       if (isMaxBet() && hasSevenFive(expandWilds(rawGrid))) jpPaid = payoutJackpot();
       if (jpPaid === 0 && jackpot >= JACKPOT_MUSTHIT){ jpPaid = payoutJackpot(); mustHit = true; }
 
-      // 免费转期间线奖 ×FREE_MULT（scatter 派彩不参与乘数，与真机一致）
-      var lineWin = res.total - res.scatWin;
-      if (isFree) lineWin *= FREE_MULT;
-      var normalWin = lineWin + res.scatWin;
-      // 单局封顶（不含 JACKPOT，奖池全额另派）
-      var cap = MAX_WIN_MULT * betVal(), capped = false;
-      if (normalWin > cap){ normalWin = cap; capped = true; }
+      /* P2-7（R6）：正常派彩改由引擎 slotRound.spinOnce 统一口径计算——
+         线奖 ×FREE_MULT、scatter 派彩不乘、单局封顶全部取引擎结果，
+         页面只负责展示与账本。生产与测试模型共用同一套规则，杜绝规则漂移。 */
+      var _spinCfg = { betPerLine: betPerLine(), activeLines: activeLines(),
+                       FREE_TRIGGER: FREE_TRIGGER, FREE_MULT: FREE_MULT, MAX_WIN_MULT: MAX_WIN_MULT };
+      var _spin = CasinoCore.slotRound.spinOnce(pos, _spinCfg, isFree);
+      var normalWin = _spin.win, capped = _spin.capped, scatN = _spin.scat;   /* 口径统一取自引擎 */
 
       /* P1-3（R5）：单局结算 + 奖池派发并入一个账本事务（slotSettle）。
          故障 B（派发后崩溃）在账本里不可能发生——「玩家派彩入账 + 奖池重置回池底」
          同事务提交，崩溃则两者都不生效，恢复后仍可正常派发。
-         roundKey = 本局注金流水 id（唯一），免费转无注金则为 null。 */
+         roundKey = 本局注金流水 id（唯一）；免费转用 bonusId#spinIndex 作幂等键（P2-3/R6）。 */
       var totalWin = normalWin + jpPaid;
       if (!isFree){
         if (spinTx){
-          var _sr = await wallet.slotSettle(spinTx.id, totalWin, spinTx.id,
+          var _st1 = await wallet.slotSettle(spinTx.id, totalWin, spinTx.id,
                         { jpPay: jpPaid, jpBase: JACKPOT_BASE });
-          if (_sr){
-            credits = _sr.balance;
-            if (typeof _sr.jackpot === "number"){ jackpot = _sr.jackpot; renderJackpot(true); }
+          if (_st1){
+            credits = _st1.balance;
+            if (typeof _st1.jackpot === "number"){ jackpot = _st1.jackpot; renderJackpot(true); }
           } else {
             credits = await wallet.settleById(spinTx.id, totalWin);   // 兜底（理论不达）
           }
@@ -3593,14 +3625,23 @@
           credits = credits + totalWin;
         }
       } else if (totalWin > 0 || jpPaid > 0){
-        /* 免费转无注金：直接入账 + 奖池派发同事务（id=null，无 roundKey） */
-        var _sf = await wallet.slotSettle(null, totalWin, null, { jpPay: jpPaid, jpBase: JACKPOT_BASE });
+        /* P2-3（R6）：免费转无注金——结算键 = bonusId#spinIndex，账本幂等登记，
+           即便「派彩已入账、序号未落盘」后崩溃，恢复携带同一键重放也命中 no-op。 */
+        var _bkey = (bonus) ? (bonus.id + "#" + (bonus.idx || 0)) : null;
+        var _sf = await wallet.slotSettle(null, totalWin, _bkey, { jpPay: jpPaid, jpBase: JACKPOT_BASE });
         if (_sf){
           credits = _sf.balance;
           if (typeof _sf.jackpot === "number"){ jackpot = _sf.jackpot; renderJackpot(true); }
         } else {
           credits = await wallet.adjust(totalWin, "FREESPIN");
           if (jpPaid > 0){ jackpot = JACKPOT_BASE; renderJackpot(true); }
+        }
+        /* P2-3（R6）：本免费转已结算——推进序号、累计派彩并落盘（幂等键随之前进） */
+        if (bonus){
+          bonus.settledIdx = bonus.idx;
+          bonus.paid += totalWin;
+          bonus.idx = (bonus.idx || 0) + 1;
+          saveBonus();
         }
       }
       if (totalWin > 0){
@@ -3613,14 +3654,23 @@
         playSfx("win");
       } else { setWin(0); }
 
-      if (res.scat >= 3){
+      if (scatN >= 3){
         playSfx("free");
         // 锁定触发这一手的线数/币数/面额，作为整段免费转的冻结注额
         frozenLines = activeLines();
         frozenCoin = coinVal();
         frozenDenom = denomVal();
         freeSpinsLeft += FREE_TRIGGER;
-        setSrcMsg((isFree?"免费转中 ":"") + "★ " + res.scat + " scatter → +" + FREE_TRIGGER + " 免费转");
+        /* P2-3（R6）：免费转链持久化——首次触发建 bonus 记录（新链则新 id）；
+           续转（免费转中再触发）沿用同一 bonus，仅累加次数。 */
+        if (!bonus){
+          bonus = { id: "fb" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+                    left: 0, lines: frozenLines, coin: frozenCoin, denom: frozenDenom,
+                    idx: 0, settledIdx: 0, paid: 0 };
+        }
+        bonus.left = freeSpinsLeft;
+        saveBonus();
+        setSrcMsg((isFree?"免费转中 ":"") + "★ " + scatN + " scatter → +" + FREE_TRIGGER + " 免费转");
       }
       if (jpPaid > 0){
         setSrcMsg((mustHit ? "★★ 必出上限触发 · JACKPOT 派发 +" : "★★ JACKPOT 派发 +") + jpPaid.toLocaleString("en-US") + " ★★");
@@ -3630,7 +3680,7 @@
 
       // 猜大小：只有基础局（非免费转、未触发免费转）的非 JACKPOT 奖金可押注。
       // （自动转已按真机口径移除：每局都是玩家主动按下的一手，中奖即可押。）
-      pendingGamble = (!isFree && normalWin > 0 && res.scat < 3) ? normalWin : 0;
+      pendingGamble = (!isFree && normalWin > 0 && scatN < 3) ? normalWin : 0;
       gambleRound = 0;
 
       // === 结算顺序铁律 ===
@@ -3648,8 +3698,9 @@
         settling = false;
         updateHUD();               // 落定后才看积分：本局中奖了就不会误判破产
       }, hold);
-      // 免费转自动续转（不消耗下注）
+      // 免费转自动续转（不消耗下注）；整段走完则清链（P2-3/R6）
       if (freeSpinsLeft > 0){ setTimeout(function(){ doSpin(); }, Math.round(900 / spd)); }
+      else if (bonus){ clearBonus(); }
     }, maxDur + 140);
   }
 
