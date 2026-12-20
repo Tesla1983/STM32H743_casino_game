@@ -117,7 +117,7 @@ window.runFaultTests = async function () {
     var b1 = await w.slotBet(1000, BETOPT);          /* ep0 PENDING（一直不结算） */
     /* 派发整池（另一玩家视角）：世代 +1，池重置回池底 */
     var jpNow = await w.jackpot();
-    var f = await w.slotSettle(null, 100, "fi2-free", { jpPay: jpNow, jpBase: JP_BASE });
+    var f = await w.slotSettle(null, 100, "fi2-free", { jpPay: jpNow, jpBase: JP_BASE, expectedEpoch: (await w.jackpotState()).jpepoch });
     t("FI-2a 前置：整池派发成功、世代推进", f && f.ok === true && f.jpepoch >= 1 && (await w.jackpot()) === JP_BASE,
       JSON.stringify(f && { ok: f.ok, ep: f.jpepoch }));
     var rb = await reboot("slot");
@@ -233,7 +233,7 @@ window.runFaultTests = async function () {
     var wB = new CC.Wallet("slot"); await wB.ready;   /* 同源同页模拟第二标签页（账本共享） */
     var bA = await wA.slotBet(1000, BETOPT);
     var pool = 1500015;                               /* A、B 各自视图（含 A 注入） */
-    var a = await wA.slotSettle(bA.txn.id, 100 + pool, bA.txn.id, { jpPay: pool, jpBase: JP_BASE });
+    var a = await wA.slotSettle(bA.txn.id, 100 + pool, bA.txn.id, { jpPay: pool, jpBase: JP_BASE, expectedEpoch: bA.txn.jpepoch });
     t("FI-8a A 认领成功、池重置", a && a.ok === true && (await wA.jackpot()) === JP_BASE, "");
     var b = await wB.slotSettle(null, 100, "fbB", { jpPay: pool, jpBase: JP_BASE });  /* B 携旧池值 */
     t("FI-8b B 旧池值派发 → epoch_stale 拒绝、余额不变",
@@ -243,7 +243,7 @@ window.runFaultTests = async function () {
       JSON.stringify({ already: b && b.already, ok: b && b.ok,
                        bal: (await st8.balances()).credits, jp: await wB.jackpot(),
                        wBbal: wB.balance() }));
-    var b2 = await wB.slotSettle(null, 100, "fbB", { jpPay: JP_BASE, jpBase: JP_BASE });
+    var b2 = await wB.slotSettle(null, 100, "fbB", { jpPay: JP_BASE, jpBase: JP_BASE, expectedEpoch: (await wB.jackpotState()).jpepoch });
     t("FI-8c 新世代按当前池值正常派发", b2 && b2.ok === true && b2.jpepoch >= 2, "");
   }
 
@@ -274,7 +274,7 @@ window.runFaultTests = async function () {
     await w.slotRefund(b.txn.id);                             /* +1000, 池 -15 */
     var b2 = await w.slotBet(1000, BETOPT);                   /* -1000, 池 +15 */
     var jpNow = await w.jackpot();
-    var s = await w.slotSettle(b2.txn.id, 500 + jpNow, b2.txn.id, { jpPay: jpNow, jpBase: JP_BASE }); /* +500, 池重置 */
+    var s = await w.slotSettle(b2.txn.id, 500 + jpNow, b2.txn.id, { jpPay: jpNow, jpBase: JP_BASE, expectedEpoch: b2.txn.jpepoch }); /* +500, 池重置 */
     var fs = await w.slotSettle(null, 800, "fi10-free", { jpPay: 0, jpBase: JP_BASE });               /* +800 */
     var bal = w.balance(), jp = await w.jackpot();
     t("FI-10 全链守恒（余额/奖池）：bet+refund+bet+settle(含整池)+free",
@@ -482,6 +482,73 @@ window.runFaultTests = async function () {
     t("FI-18 缺世代旧交易 → 退余额但池不受影响（新世代贡献不被误扣）",
       rb.w.balance() === 100050 && (await rb.w.jackpot()) === JP_BASE && rb.rec >= 1,
       "bal=" + rb.w.balance() + " jp=" + (await rb.w.jackpot()));
+  }
+
+  /* ================= FI-19~21（R9）：世代不漂移 / fail-closed / legacy 完整校验 ================= */
+
+  /* FI-19 非奖池结算不推进世代：连续 10 次普通免费转结算（jpPay=0），世代必须纹丝不动；
+     随后一次有效认领只 +1。（修复前返回值虚报 ep0+1，页面 bonus.epoch 逐转漂移导致误拒） */
+  await reset();
+  {
+    var w = new CC.Wallet("slot"); await w.ready;
+    await w.setTo(50000, "TOPUP");
+    var st = await CC.IdbStore.open();
+    await st.setJackpot(JP_BASE);
+    var ep0 = (await w.jackpotState()).jpepoch;
+    var drift = 0;
+    for (var i = 0; i < 10; i++) {
+      var r = await w.slotSettle(null, 10, "fi19-spin#" + i, { jpPay: 0, jpBase: JP_BASE });
+      if (!r || r.ok !== true || r.jpepoch !== ep0) drift++;
+    }
+    t("FI-19a 连续 10 次普通结算世代不变（返回实际世代）", drift === 0 && (await w.jackpotState()).jpepoch === ep0,
+      "drift=" + drift + " ep=" + (await w.jackpotState()).jpepoch);
+    var jpNow = await w.jackpot();
+    var c = await w.slotSettle(null, 100, "fi19-claim", { jpPay: jpNow, jpBase: JP_BASE,
+                expectedEpoch: (await w.jackpotState()).jpepoch });
+    t("FI-19b 一次有效认领世代只 +1", c && c.ok === true && c.jpepoch === ep0 + 1, "ep=" + (c && c.jpepoch));
+  }
+
+  /* FI-20 fail-closed：jpPay>0 的认领缺 expectedEpoch 必须拒绝（旧版存档无法绕过世代保护） */
+  await reset();
+  {
+    var w = new CC.Wallet("slot"); await w.ready;
+    await w.setTo(50000, "TOPUP");
+    await (await CC.IdbStore.open()).setJackpot(JP_BASE);
+    var jpNow = await w.jackpot();
+    var r = await w.slotSettle(null, 100, "fi20-noepoch", { jpPay: jpNow, jpBase: JP_BASE });   /* 不带 expectedEpoch */
+    t("FI-20 缺 expectedEpoch 的认领 → epoch_stale 拒绝（fail-closed）",
+      r && r.ok === false && r.already === "epoch_stale" && (await w.jackpot()) === JP_BASE &&
+      w.balance() === 50000,
+      JSON.stringify(r && { already: r.already }));
+  }
+
+  /* FI-21 legacy 后端完整世代校验 + jpepoch 持久化（IDB 不可用时的降级安全） */
+  await reset();
+  {
+    var STATE_KEY = "slot_wallet_state";
+    localStorage.clear();
+    localStorage.setItem("slot_credits", "100000");
+    var wl = new CC.Wallet("slot"); await wl.ready;
+    /* 手工置为 legacy 状态（模拟 IDB 降级） */
+    wl.backend = "legacy";
+    wl._st = null;
+    wl._legacyEnsure();
+    wl._st.credits = 100000; wl._st.jackpot = JP_BASE; wl._st.jpepoch = 3;
+    wl._commitLegacy();
+    var epL = wl._legacyEnsure().jpepoch;
+    /* 21a 缺 expectedEpoch → 拒绝 */
+    var r1 = wl._legacySlotSettle(null, 100, "fi21-a", { jpPay: JP_BASE, jpBase: JP_BASE });
+    t("FI-21a legacy 缺 expectedEpoch → epoch_stale（fail-closed）",
+      r1 && r1.ok === false && r1.already === "epoch_stale", JSON.stringify(r1 && r1.already));
+    /* 21b 旧世代 → 拒绝 */
+    var r2 = wl._legacySlotSettle(null, 100, "fi21-b", { jpPay: JP_BASE, jpBase: JP_BASE, expectedEpoch: epL - 1 });
+    t("FI-21b legacy 旧世代 → epoch_stale", r2 && r2.ok === false && r2.already === "epoch_stale", "");
+    /* 21c 当前世代 + 当前池值 → 成功且世代持久化（重读 localStorage 验证） */
+    var r3 = wl._legacySlotSettle(null, 100, "fi21-c", { jpPay: JP_BASE, jpBase: JP_BASE, expectedEpoch: epL });
+    var persisted = JSON.parse(localStorage.getItem(STATE_KEY) || "{}");
+    t("FI-21c legacy 当前世代认领成功 + jpepoch 持久化",
+      r3 && r3.ok === true && r3.jpepoch === epL + 1 && persisted.jpepoch === epL + 1,
+      JSON.stringify({ ok: r3 && r3.ok, ep: r3 && r3.jpepoch, saved: persisted.jpepoch }));
   }
 
   unpatchAll();

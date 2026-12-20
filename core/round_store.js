@@ -74,10 +74,16 @@ window.CasinoCore = window.CasinoCore || {};
         localWrite(rev);
         return s.saveRoundCas(game, doc).then(function (r) {
           /* P2-D（R8）：CAS stale（IDB 已有更高版本）→ 镜像已被本页旧文档覆盖，
-             立即回读 IDB 权威版修复镜像，绝不把「调用成功」当「写入成功」。 */
+             立即回读 IDB 权威版修复镜像。
+             P2（R9）：修复写回前重验镜像——若等待期间另一页已写入更高版本镜像，
+             不得用本页回读的（可能已过期的）IDB 版本覆盖它。 */
           if (r && r.stale) {
             return s.loadRound(game).then(function (cur) {
-              if (cur && cur.doc) lset(key, JSON.stringify(cur.doc));
+              var curM = null;
+              try { curM = JSON.parse(lstr(key)); } catch (e2) {}
+              if (cur && cur.doc && (!curM || (curM.rev || 0) <= (doc.rev || 0))) {
+                lset(key, JSON.stringify(cur.doc));
+              }
               return false;
             });
           }
@@ -146,6 +152,7 @@ window.CasinoCore = window.CasinoCore || {};
         obsRev(idbDoc && idbDoc.rev);
         obsRev(m && m.rev);
         var mv = verOf(m), iv = verOf(idbDoc);
+        var op = null;   /* P2（R9）：异步补齐操作纳入外层 Promise——merge 完成即合并完成 */
         if (idbDoc && idbDoc.closed) {
           ldel(key);                                 /* IDB 墓碑：清镜像，不复活 */
         } else if (m && m.closed) {
@@ -155,7 +162,7 @@ window.CasinoCore = window.CasinoCore || {};
              写失败则保留本地墓碑，下次启动继续重试。
              P2-D（R8）：删镜像前重读 localStorage——若等待期间另一页已把该 key 更新成
              新牌局（非本墓碑），不得误删新镜像。 */
-          s.saveRoundCas(game, { closed: true, t: m.t || Date.now(), rev: mv })
+          op = s.saveRoundCas(game, { closed: true, t: m.t || Date.now(), rev: mv })
             .then(function () {
               var cur = null;
               try { cur = JSON.parse(lstr(key)); } catch (e2) {}
@@ -167,11 +174,11 @@ window.CasinoCore = window.CasinoCore || {};
         } else if (idbDoc && iv > mv) {
           lset(key, JSON.stringify(idbDoc));         /* IDB 更新：镜像找回 */
         } else if (m && !idbDoc) {
-          s.saveRoundCas(game, m).catch(function () {}); /* 首次升级：镜像迁入 IDB（CAS 防旧盖新） */
+          op = s.saveRoundCas(game, m).catch(function () {}); /* 首次升级：镜像迁入 IDB（CAS 防旧盖新） */
         } else if (m && idbDoc && mv > iv) {
-          s.saveRoundCas(game, m).catch(function () {}); /* 镜像更新：反向回写 IDB（CAS 防旧盖新） */
+          op = s.saveRoundCas(game, m).catch(function () {}); /* 镜像更新：反向回写 IDB（CAS 防旧盖新） */
         }
-        return null;
+        return Promise.resolve(op).then(function () { return null; });
       });
     }).catch(function () { return null; });
   }

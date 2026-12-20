@@ -62,8 +62,10 @@ window.CasinoCore = window.CasinoCore || {};
     var bc = ensureBC();
     if (!bc) return;
     try {
+      /* P2（R9）：广播统一携带奖池状态（广播只是刷新信号，IDB 仍是权威数据源） */
       bc.postMessage({ type: "wallet", game: game,
-                       credits: snap && snap.credits, card: snap && snap.card, seq: snap && snap.seq });
+                       credits: snap && snap.credits, card: snap && snap.card, seq: snap && snap.seq,
+                       jackpot: snap && snap.jackpot, jpepoch: snap && snap.jpepoch });
     } catch (e) {}
   }
 
@@ -242,10 +244,14 @@ window.CasinoCore = window.CasinoCore || {};
       if (self.backend === "idb" && self._store) {
         return self._store.balances().then(function (b) {
           self._mirrorFrom(b);
-          return { credits: self.balance(), card: self.cardBalance() };
+          /* P2（R9）：refresh 统一返回奖池状态，页面据此刷新视图 */
+          return { credits: self.balance(), card: self.cardBalance(),
+                   jackpot: b.jackpot, jpepoch: b.jpepoch };
         });
       }
-      return { credits: self.balance(), card: self.cardBalance() };
+      var st = self._legacyEnsure();
+      return { credits: self.balance(), card: self.cardBalance(),
+               jackpot: st.jackpot, jpepoch: Math.max(0, Math.floor(st.jpepoch || 0)) };
     }).catch(function () {
       return { credits: self.balance(), card: self.cardBalance() };
     });
@@ -418,9 +424,25 @@ window.CasinoCore = window.CasinoCore || {};
     });
   };
 
-  /* P1-A（R8）：奖池权威状态（值 + 世代）——页面派发认领需携带所观察的世代 */
-  Wallet.prototype.jackpotState = function () {
+  /* P2（R9）：公共设池接口（双后端）——页面不得直访内部 _store。
+     修改奖池 = 开新世代（与 IDB setJackpot 同语义），legacy 同步内存态并落盘。 */
+  Wallet.prototype.setJackpot = function (value) {
     var self = this;
+    value = Math.max(0, Math.floor(value || 0));
+    return this.ready.then(function () {
+      if (self.backend === "idb") return self._store.setJackpot(value);
+      return self._locked(function () {
+        var st = self._legacyEnsure();
+        st.jackpot = value;
+        st.jpepoch = Math.max(0, Math.floor(st.jpepoch || 0)) + 1;
+        self._notifyLegacy();
+        return value;
+      });
+    });
+  };
+
+  /* P1-A（R8）：奖池权威状态（值 + 世代）——页面派发认领需携带所观察的世代 */
+  Wallet.prototype.jackpotState = function () {    var self = this;
     return this.ready.then(function () {
       if (self.backend === "idb") {
         return self._store.balances().then(function (b) {
@@ -593,12 +615,14 @@ window.CasinoCore = window.CasinoCore || {};
       this._st = { credits: Math.max(0, Math.floor(raw.credits)), card: Math.max(0, Math.floor(raw.card || 0)), journal: this.journal,
                    settlements: (raw.settlements && typeof raw.settlements === "object") ? raw.settlements : {},
                    /* P1-3（R5）：奖池并入 legacy 单键状态（旧档无此键则为 null，由页面池底兜底） */
-                   jackpot: (raw.jackpot === undefined || raw.jackpot === null) ? null : Math.max(0, Math.floor(raw.jackpot)) };
+                   jackpot: (raw.jackpot === undefined || raw.jackpot === null) ? null : Math.max(0, Math.floor(raw.jackpot)),
+                   /* P1（R9）：世代随 legacy 状态持久化，刷新后认领校验可靠 */
+                   jpepoch: Math.max(0, Math.floor(raw.jpepoch || 0)) };
     } else {
       this.journal = loadJournal();
       this._st = { credits: Math.max(0, Math.floor(loadNum(this.creditsKey, 0))),
                    card: Math.max(0, Math.floor(loadNum(this.cardKey, 0))), journal: this.journal,
-                   settlements: {}, jackpot: null };
+                   settlements: {}, jackpot: null, jpepoch: 0 };
     }
     return this._st;
   };
@@ -608,7 +632,7 @@ window.CasinoCore = window.CasinoCore || {};
      （页面初始化 / 其它实现直接读 slot_credits 等键仍工作）。 */
   Wallet.prototype._commitLegacy = function () {
     var st = this._legacyEnsure();
-    try { localStorage.setItem(STATE_KEY, JSON.stringify({ v: 2, credits: st.credits, card: st.card, journal: st.journal.slice(-JCAP), settlements: st.settlements || {}, jackpot: st.jackpot })); } catch (e) {}
+    try { localStorage.setItem(STATE_KEY, JSON.stringify({ v: 2, credits: st.credits, card: st.card, journal: st.journal.slice(-JCAP), settlements: st.settlements || {}, jackpot: st.jackpot, jpepoch: Math.max(0, Math.floor(st.jpepoch || 0)) })); } catch (e) {}
     save(this.creditsKey, st.credits);
     save(this.cardKey, st.card);
     saveJournal(st.journal);
@@ -860,19 +884,28 @@ window.CasinoCore = window.CasinoCore || {};
       if (e.status !== "PENDING") return { ok: false, already: e.status, balance: st.credits };
     }
     var bal = st.credits, jp0 = Math.max(0, Math.floor(st.jackpot || 0)), jp1 = jp0;
-    /* P1-C（R7）原子认领：派发金额必须等于当前权威池值（双标签页只允许一次认领） */
-    if (opt.jpPay > 0 && Math.floor(opt.jpPay) !== jp0)
-      return { ok: false, already: "epoch_stale", balance: bal, jackpot: jp0 };
+    var ep0 = Math.max(0, Math.floor(st.jpepoch || 0));
+    /* P1（R9）：legacy 与 IDB 同一套认领校验——必须显式携带 expectedEpoch（fail-closed），
+       且注金交易所属世代必须等于当前世代；缺省/不一致一律 epoch_stale。 */
+    if (opt.jpPay > 0) {
+      if (opt.expectedEpoch == null || ep0 !== Math.floor(opt.expectedEpoch))
+        return { ok: false, already: "epoch_stale", balance: bal, jackpot: jp0 };
+      if (e && e.jpepoch != null && e.jpepoch !== ep0)
+        return { ok: false, already: "epoch_stale", balance: bal, jackpot: jp0 };
+      if (Math.floor(opt.jpPay) !== jp0)
+        return { ok: false, already: "epoch_stale", balance: bal, jackpot: jp0 };
+    }
     if (opt.jackpotTarget != null) jp1 = Math.max(0, Math.floor(opt.jackpotTarget));
     if (opt.jpPay > 0) jp1 = Math.max(0, Math.floor(opt.jpBase || 0));
     if (e) { e.status = "SETTLED"; e.payout = payout; e.closedAt = Date.now(); }
     st.credits = bal + payout; st.jackpot = jp1;
-    if (opt.jpPay > 0) st.jpepoch = Math.max(0, Math.floor(st.jpepoch || 0)) + 1;
+    if (opt.jpPay > 0) st.jpepoch = ep0 + 1;
     st.journal.push({ id: id || uid(), game: this.game, type: "SETTLE", amount: payout, before: bal,
                       after: st.credits, status: "SETTLED", t: Date.now(), round: roundKey || null });
     if (skey) st.settlements[skey] = { total: payout, t: Date.now(), jpPay: Math.floor(opt.jpPay || 0) };
     this._commitLegacy();
-    return { ok: true, balance: st.credits, jackpot: jp1 };
+    /* P1（R9）：返回实际世代（未认领不推进） */
+    return { ok: true, balance: st.credits, jackpot: jp1, jpepoch: (opt.jpPay > 0) ? ep0 + 1 : ep0 };
   };
 
   Wallet.prototype._legacySetTo = function (target) {

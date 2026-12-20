@@ -2597,7 +2597,9 @@
   }
   /* 视图收口：无论走 storage 兜底还是跨页广播，都先从权威账本 refresh() 再刷视图 */
   function refreshWalletView(){
-    return wallet.refresh().then(function () {
+    return wallet.refresh().then(function (snap) {
+      /* P2（R9）：跨标签页奖池视图同步——账本为权威，广播只是刷新信号 */
+      if (snap && typeof snap.jackpot === "number"){ jackpot = snap.jackpot; renderJackpot(true); }
       if (syncWalletFromStore()) updateHUD();
     }).catch(function () {
       if (syncWalletFromStore()) updateHUD();
@@ -2924,7 +2926,7 @@
       var target = Math.min(JACKPOT_MAX, jackpot + add);
       jackpot = target; renderJackpot(true);
       /* P1-C（R8）：走账本 setJackpot（同事务推世代），不再用 jackpotTarget 绕过世代 */
-      wallet._store.setJackpot(target).catch(function(){});
+      wallet.setJackpot(target).catch(function(){});   /* P2/R9：公共接口，兼容 legacy */
       return jackpot;
     },
     // 调试派发：与真实流程一致——整池（含底池）入账到 credits，池子重置回底池
@@ -2948,7 +2950,7 @@
       return paid;
     },
     /* P1-C（R8）：调试修改奖池统一走账本 setJackpot（同事务推世代），不绕过世代管理 */
-    reset: function(){ jackpot = JACKPOT_BASE; renderJackpot(true); return wallet._store.setJackpot(JACKPOT_BASE).then(function(){ return jackpot; }); }
+    reset: function(){ jackpot = JACKPOT_BASE; renderJackpot(true); return wallet.setJackpot(JACKPOT_BASE).then(function(){ return jackpot; }); }
   };
   // 清空存档（模拟"首次打开"，积分/奖池/统计/注档全部归位）
   window.__slotReset = function(){
@@ -3705,8 +3707,9 @@
             credits = wallet.balance();
             jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true);
           } else {
-            /* P1-B（R8）：拒绝（epoch_stale 等）绝不当成功——派彩未入账需兜底入账 */
-            credits = await wallet.settleById(spinTx.id, totalWin);   // 兜底（settleById 交易状态幂等）
+            /* P1（R9）：认领被拒（epoch_stale）→ 兜底只结算普通奖金 normalWin，
+               绝不能把未成功认领的奖池金额经 settleById 绕过世代校验发出去 */
+            credits = await wallet.settleById(spinTx.id, normalWin);
             if (jpPaid > 0){ jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true); }
           }
         } else {

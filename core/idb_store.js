@@ -690,7 +690,10 @@ window.CasinoCore = window.CasinoCore || {};
            必须等于当前世代（池被重新开始后旧注的派发资格失效）；③派发金额 = 当前池值。 */
         function claimCheck(jp0, txEpoch) {
           if (!(opt.jpPay > 0)) return null;
-          if (opt.expectedEpoch != null && ep0 !== Math.floor(opt.expectedEpoch)) return "epoch_stale";
+          /* P1（R9）：认领必须显式携带 expectedEpoch（fail-closed）——免费转无注金
+             没有交易世代可依赖，缺省放行会让旧版存档绕过世代保护。 */
+          if (opt.expectedEpoch == null) return "epoch_stale";
+          if (ep0 !== Math.floor(opt.expectedEpoch)) return "epoch_stale";
           if (txEpoch != null && txEpoch !== ep0) return "epoch_stale";
           if (Math.floor(opt.jpPay) !== jp0) return "epoch_stale";
           return null;
@@ -708,7 +711,9 @@ window.CasinoCore = window.CasinoCore || {};
             if (opt.jpPay > 0) acc.put(ep0 + 1, "jpepoch");                      /* 世代推进 */
             if (skey) settlements.put({ total: payout, t: now, jpPay: Math.floor(opt.jpPay || 0) }, skey);
             log.add({ id: id || uid(), game: game, type: "SETTLE", amount: payout, before: bal, after: after, status: "SETTLED", t: now, round: roundKey || null });
-            result = { ok: true, balance: after, jackpot: jp1, jpepoch: ep0 + 1 };
+            /* P1（R9）：返回**实际**世代——未认领奖池（jpPay=0）不推进，页面据此同步
+               bonus.epoch，杜绝普通免费转结算把世代虚增导致后续认领被误拒。 */
+            result = { ok: true, balance: after, jackpot: jp1, jpepoch: (opt.jpPay > 0) ? ep0 + 1 : ep0 };
           };
         }
         function afterNoKey() {
@@ -736,7 +741,7 @@ window.CasinoCore = window.CasinoCore || {};
               if (opt.jpPay > 0) acc.put(ep0 + 1, "jpepoch");
               if (skey) settlements.put({ total: payout, t: now, jpPay: Math.floor(opt.jpPay || 0) }, skey);
               log.add({ id: id, game: t.game, type: "SETTLE", amount: payout, before: bal, after: after, status: "SETTLED", t: now, round: roundKey || null });
-              result = { ok: true, balance: after, jackpot: jp1, jpepoch: ep0 + 1 };
+              result = { ok: true, balance: after, jackpot: jp1, jpepoch: (opt.jpPay > 0) ? ep0 + 1 : ep0 };   /* P1/R9：返回实际世代 */
             };
           };
         }
