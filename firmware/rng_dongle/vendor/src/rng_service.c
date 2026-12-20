@@ -68,36 +68,44 @@ static void uart1_send(const uint8_t *p, uint32_t len)
  * RNG 初始化：使能外设时钟 + HSI48 + 选源 + 使能 RNG + 丢弃初值。
  * 必须在 HAL/clocks 起来之后调用（main 里 usart_init 之后即可）。
  * ------------------------------------------------------------------------- */
-void rng_service_init(void)
+/* ---------------------------------------------------------------------------
+ * RNG 初始化：使能外设时钟 + HSI48 + 选源 + 使能 RNG + 丢弃初值。
+ * 返回 0=成功；-1=失败（HSI48 未就绪 / 时钟选择位异常 / 丢弃初值超时）。
+ * 失败时不读任何未确认就绪的 RNG_DR，门闩保持关闭。
+ * ------------------------------------------------------------------------- */
+static int rng_wait_data_ready(uint32_t timeout);   /* 前向声明 */
+
+int rng_service_init(void)
 {
     /* 1) RNG 外设总线时钟 */
     __HAL_RCC_RNG_CLK_ENABLE();
 
     /* 2) RNG 时钟源选 HSI48：H743 的 RNGSEL 在 RCC->D2CCIP2R（非 RNGCFGR），
-     *    用 HAL 宏配置 RNGCLK = HSI48（H7 RNG 官方推荐时钟，远高于 CECS 阈值）。 */
+     *    用 HAL 宏配置 RNGCLK = HSI48（H7 RNG 官方推荐时钟，远高于 CECS 阈值）。
+     *    配置后立即复核选择位：时钟振荡器在跑 ≠ 外设一定选了它。 */
     __HAL_RCC_RNG_CONFIG(RCC_RNGCLKSOURCE_HSI48);
+    if ((RCC->D2CCIP2R & RCC_D2CCIP2R_RNGSEL) != RCC_RNGCLKSOURCE_HSI48)
+        return -1;
 
-    /* 3) 使能 HSI48 并等待就绪 */
+    /* 3) 使能 HSI48 并等待就绪；超时 = 初始化失败（绝不继续读 DR） */
     SET_BIT(RCC->CR, RCC_CR_HSI48ON);
     uint32_t t = 0;
     while ((RCC->CR & RCC_CR_HSI48RDY) == 0U)
     {
-        if (++t > 1000000u) break;   /* 防呆：永不死等 */
+        if (++t > RNG_CLK_TIMEOUT) return -1;
     }
 
     /* 4) 使能 RNG */
     RNG->CR |= RNG_CR_RNGEN;
 
-    /* 5) 丢弃上电后前几字（H7 勘误：使能后首字可能非随机） */
+    /* 5) 丢弃上电后前几字（H7 勘误：使能后首字可能非随机）。
+     *    等待超时直接判失败返回，不再执行读取。 */
     for (int i = 0; i < 4; i++)
     {
-        uint32_t w = 0;
-        while (!(RNG->SR & RNG_SR_DRDY))
-        {
-            if (++w > 1000000u) break;
-        }
+        if (rng_wait_data_ready(RNG_DRDY_TIMEOUT) != 0) return -1;
         (void)RNG->DR;
     }
+    return 0;
 }
 
 /* ---------------------------------------------------------------------------
@@ -139,6 +147,14 @@ static int rng_recover_seed_error(void)
  * ------------------------------------------------------------------------- */
 static int rng_recover_clock_error(void)
 {
+    /* 先确认 RNG 外设实际选的就是 HSI48：振荡器在跑 ≠ 外设选了它。
+       选择位不对时先尝试改回 HSI48，改不回来就判恢复失败。 */
+    if ((RCC->D2CCIP2R & RCC_D2CCIP2R_RNGSEL) != RCC_RNGCLKSOURCE_HSI48)
+    {
+        __HAL_RCC_RNG_CONFIG(RCC_RNGCLKSOURCE_HSI48);
+        if ((RCC->D2CCIP2R & RCC_D2CCIP2R_RNGSEL) != RCC_RNGCLKSOURCE_HSI48)
+            return -1;
+    }
     uint32_t t = 0;
     while ((RCC->CR & RCC_CR_HSI48RDY) == 0U)
     {
@@ -180,6 +196,24 @@ static int rng_bytes_raw(uint8_t *out, uint32_t n)
         if (rng_wait_data_ready(RNG_DRDY_TIMEOUT) != 0) return -1;
 
         uint32_t word = RNG->DR;
+
+        /* 读后竞态复检（RM0433 提醒）：错误标志可能恰好在状态检查之后、
+           数据读取之前置位。此时本字不可信——整批已取字节全部作废，走恢复。 */
+        uint32_t sr2 = RNG->SR;
+        if (sr2 & (RNG_SR_SECS | RNG_SR_CECS))
+        {
+            g_rng_err++;
+            int ok2;
+            if (sr2 & RNG_SR_SECS) ok2 = rng_recover_seed_error();
+            else                   ok2 = rng_recover_clock_error();
+            if (ok2 != 0) return -1;
+            if (++recoveries > 4u) return -1;
+            produced = 0;                         /* 丢弃当前批次，从零重取 */
+            continue;
+        }
+        /* 注：word==0 且无错误标志时是合法的 32bit 零（概率 2^-32），不单凭零值拒收；
+           硬件错误由 SECS/CECS 标志权威指示，已在上方判掉。 */
+
         uint8_t *b = (uint8_t *)&word;
         for (int i = 0; i < 4 && produced < n; i++)
         {

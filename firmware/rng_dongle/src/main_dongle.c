@@ -193,8 +193,10 @@ static void send_stat(void)
 int main(void)
 {
     uart1_hw_init();
-    rng_service_init();          /* RNG 时钟 = HSI48，丢前 4 字（H7 勘误） */
-    rng_service_selfcheck();     /* 512B 自检：全同/频数/游程；失败则门闩保持 0，$?RND 回 $!ERR */
+    /* 初始化失败（HSI48 未就绪 / 时钟选择位异常 / 丢弃初值超时）：
+       门闩保持 0，不自检、不读 DR；仍正常应答 PING/VER/STAT（板子在线≠熵源健康） */
+    if (rng_service_init() == 0)
+        rng_service_selfcheck(); /* 512B 启动筛查：全同/频数/游程；失败则门闩保持 0，$?RND 回 $!ERR */
 
     for (;;)
     {
