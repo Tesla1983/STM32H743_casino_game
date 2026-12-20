@@ -1737,6 +1737,7 @@
 <script src="core/byte_queue.js"></script>
 <script src="core/random.js"></script>
 <script src="core/wallet.js"></script>
+<script src="engines/baccarat_engine.js"></script>
 <script>
 (function(){
   "use strict";
@@ -1752,12 +1753,13 @@
   var CHIP_TIERS = [5, 25, 100, 500, 1000];
   var START_CREDITS = 20000;
   var MAX_SPOT = 100000;         // 单个注位上限
-  var PAY_B = 95;                // 有佣台：庄赢按 95% 派彩（5% 佣金），整数百分比避免浮点误差
-  var PAY_CF_B6 = 50;            // 免佣台：庄以 6 点赢只赔 50%（0.5 : 1），其余庄赢满赔
-  var PAY_T = 8;                 // 和 8:1
-  var PAY_PAIR = 11;             // 对子 11:1（闲对 / 庄对）
-  var PAY_L6_2 = 12;             // 幸运六：庄以 6 点赢且只用两张牌 12:1
-  var PAY_L6_3 = 20;             // 幸运六：庄以 6 点赢且补了第三张 20:1
+  /* 赔付表收敛到 engines/baccarat_engine.js（规则纯函数，可 Node 单测） */
+  var PAY_B = CasinoCore.baccarat.PAY.B;
+  var PAY_CF_B6 = CasinoCore.baccarat.PAY.CF_B6;
+  var PAY_T = CasinoCore.baccarat.PAY.T;
+  var PAY_PAIR = CasinoCore.baccarat.PAY.PAIR;
+  var PAY_L6_2 = CasinoCore.baccarat.PAY.L6_2;
+  var PAY_L6_3 = CasinoCore.baccarat.PAY.L6_3;
 
   var RANKS = ["A","2","3","4","5","6","7","8","9","10","J","Q","K"];
   var SUITS = ["S","H","C","D"];
@@ -2060,17 +2062,8 @@
     updateHUD();
   }
 
-  function cardVal(c){
-    var r = c.slice(0, -1);
-    if (r === "A") return 1;
-    if (r === "10" || r === "J" || r === "Q" || r === "K") return 0;
-    return parseInt(r, 10);
-  }
-  function handTotal(cs){
-    var s = 0;
-    for (var i = 0; i < cs.length; i++) s += cardVal(cs[i]);
-    return s % 10;
-  }
+  var cardVal = CasinoCore.baccarat.cardVal;
+  var handTotal = CasinoCore.baccarat.handTotal;
   function cardLabel(c){
     var r = c.slice(0, -1), s = c.slice(-1);
     var sm = { S:"\u2660", H:"\u2665", C:"\u2663", D:"\u2666" }[s];
@@ -2982,15 +2975,7 @@
     void el.offsetWidth;
     el.classList.add("pop");
   }
-  function needBankerDraw(bt, p3){
-    if (p3 == null) return bt <= 5;
-    if (bt <= 2) return true;
-    if (bt === 3) return p3 !== 8;
-    if (bt === 4) return p3 >= 2 && p3 <= 7;
-    if (bt === 5) return p3 >= 4 && p3 <= 7;
-    if (bt === 6) return p3 === 6 || p3 === 7;
-    return false;
-  }
+  var needBankerDraw = CasinoCore.baccarat.needBankerDraw;
 
   /* =====================================================================
    *  发牌主流程
@@ -3021,46 +3006,11 @@
     return { plays:plays, p:p, b:b, pt:handTotal(p), bt:handTotal(b) };
   }
 
-  /* 对子 = 头两张牌【点数相同】（10/J/Q/K 都算 0 点，但按牌面点数判对：
-     10♦ + Q♠ 不算对子；对子看的是牌面大小，不是 0 点的牌值） */
-  function pairOf(cs){
-    if (!cs || cs.length < 2) return false;
-    return cs[0].slice(0, -1) === cs[1].slice(0, -1);
-  }
+  var pairOf = CasinoCore.baccarat.pairOf;
 
-  /* 结算 = 纯函数：只依赖牌面、注额与「发牌那一刻的台面模式快照 h.cf」。
-     所以「刷新后补结算」与「当场结算」必然得到同一个数，可以放心分开执行。 */
-  function settleOf(h, bs){
-    var pp = bs.pp || 0, bp = bs.bp || 0, l6 = bs.l6 || 0;
-    var total = bs.p + bs.b + bs.t + pp + bp + l6;
-    // 注额在发牌前已整笔扣掉，所以 credit = 「本金退还 + 净赢」：
-    //   闲赢 → 注 ×2（1:1 派彩 + 退回本金）
-    //   庄赢 → 注 + 利润；有佣台利润 = 注×95%（取最近整数），免佣台满赔、但庄以 6 点赢只有 注×50%（取最近整数）
-    //   和局 → 闲/庄注原额退回 + 和注 ×9（8:1 派彩 + 退回本金）
-    var res = (h.pt > h.bt) ? "p" : (h.bt > h.pt) ? "b" : "t";
-    var cf = (h.cf === 1) ? 1 : 0;
-    var credit = 0, bProfit = 0;
-    if (res === "p"){
-      credit = bs.p * 2;
-    } else if (res === "b"){
-      // 积分只能为整数：按比例派彩取最近整数。原来一律向下取整会让 5/25 这类小额注
-      // 被系统性少赔（注 5 的 5% 佣金变成 20%、0.5:1 变成 0.4:1）；100 及以上注额结果不变。
-      bProfit = cf ? (h.bt === 6 ? Math.round(bs.b * PAY_CF_B6 / 100) : bs.b)
-                   : Math.round(bs.b * PAY_B / 100);
-      credit = bs.b + bProfit;
-    } else {
-      credit = bs.p + bs.b + bs.t * (PAY_T + 1);
-    }
-    // 附加注：对子看头两张、幸运六看「庄赢且庄最终 6 点」（两张牌 12:1 / 三张牌 20:1）
-    var ppWin = (pp > 0) && pairOf(h.p);
-    if (ppWin) credit += pp * (PAY_PAIR + 1);
-    var bpWin = (bp > 0) && pairOf(h.b);
-    if (bpWin) credit += bp * (PAY_PAIR + 1);
-    var l6Rate = (l6 > 0 && res === "b" && h.bt === 6) ? (h.b.length === 2 ? PAY_L6_2 : PAY_L6_3) : 0;
-    if (l6Rate) credit += l6 * (l6Rate + 1);
-    return { res:res, credit:credit, net:credit - total, total:total, cf:cf,
-             bProfit:bProfit, ppWin:ppWin, bpWin:bpWin, l6Rate:l6Rate };
-  }
+  /* 结算引擎收敛到 engines/baccarat_engine.js：纯函数只依赖牌面点数、注额与
+     台面快照 h.cf，「刷新后补结算」与「当场结算」必然同一个数。 */
+  var settleOf = CasinoCore.baccarat.settleOf;
 
   /* 「进行中的一手」存档：注额 + 牌 + 是否已结算。刷新后全靠它把这手补完。 */
   function saveHand(h){
