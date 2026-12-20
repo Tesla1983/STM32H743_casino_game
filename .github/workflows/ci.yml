@@ -7,7 +7,7 @@ on:
 
 jobs:
   js-tests:
-    name: JS 单测与语法（core / 引擎 / 页面）
+    name: JS 单测 / 五页语法 / 浏览器冒烟
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,8 +20,23 @@ jobs:
         run: node tools/verify/bj_engine.test.js
       - name: 百家乐引擎单测
         run: node tools/verify/baccarat_engine.test.js
-      - name: 四游戏页面 JS 语法
+      - name: 五页面 JS 语法（含老虎机）
         run: python3 tools/verify/js_syntax_check.py
+      - name: 浏览器冒烟（五页加载 + 骰宝钱包闭环，Chrome headless）
+        run: |
+          python3 -m http.server 8790 --bind 127.0.0.1 >/dev/null 2>&1 &
+          sleep 1
+          BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)"
+          if [ -z "$BIN" ]; then
+            for p in /usr/bin/google-chrome /opt/google/chrome/google-chrome /usr/bin/chromium-browser; do
+              [ -x "$p" ] && BIN="$p" && break
+            done
+          fi
+          echo "BROWSER_BIN=$BIN"
+          test -n "$BIN"
+          export BROWSER_BIN="$BIN"
+          node tools/verify/pages_load_smoke.mjs
+          node tools/verify/dice_browser_smoke.mjs
 
   python-tests:
     name: Python 语法与审计自证
@@ -35,10 +50,18 @@ jobs:
         run: |
           python -m py_compile rng_audit.py trng_server.py start_casino.py \
             slot/entropy.py slot/drbg_py.py slot/seedpool.py slot/analyze.py
-      - name: 审计工具自证（偏置流必须被拦下，退出码=1）
+      - name: 审计工具自证（偏置流必须被拦下，退出码必须 == 1）
         run: |
-          python rng_audit.py --demo >/dev/null 2>&1 && { echo "偏置流未被拦截"; exit 1; } || exit 0
-      - name: 重播种层自证（世代链独立性）
+          set +e
+          python rng_audit.py --demo >/dev/null 2>&1
+          rc=$?
+          set -e
+          if [ "$rc" -ne 1 ]; then
+            echo "偏置流未被拦截（退出码=$rc，期望 1）"
+            exit 1
+          fi
+          echo "偏置流已拦截（退出码=1）"
+      - name: 重播种层自证（世代链独立性 + 生产 DRBG 真实 reseed）
         run: python rng_audit.py --demo --layer reseed --quiet
       - name: 游戏映射层自证（均匀流 → 映射/赔付检验）
         run: |
@@ -48,7 +71,7 @@ jobs:
         run: python tools/verify/reseed_audit_test.py
 
   firmware:
-    name: 固件交叉编译（STM32H743 RNG dongle）
+    name: 固件交叉编译（STM32H743 RNG dongle）+ 预编译镜像校验
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -62,7 +85,14 @@ jobs:
         run: |
           cmake -S firmware/rng_dongle -B build-dongle -G Ninja
           cmake --build build-dongle
-      - name: 产物摘要
+      - name: 构建产物与预编译镜像 SHA-256 一致性
         run: |
-          ls -l build-dongle/rng_dongle.bin build-dongle/rng_dongle.elf
-          sha256sum build-dongle/rng_dongle.bin
+          ACTUAL=$(sha256sum build-dongle/rng_dongle.bin | awk '{print $1}')
+          EXPECTED=$(grep 'rng_dongle-1\.0\.bin' firmware/prebuilt/SHA256SUMS.txt | awk '{print $1}')
+          echo "actual  =$ACTUAL"
+          echo "expected=$EXPECTED"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "固件构建产物与预编译镜像不一致（源码或工具链漂移）"
+            exit 1
+          fi
+          echo "固件镜像与预编译一致"
