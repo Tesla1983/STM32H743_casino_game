@@ -327,7 +327,9 @@ window.CasinoCore = window.CasinoCore || {};
               t.status = "REFUNDED"; t.note = "crash recovery"; t.closedAt = now;
               txns.put(t);
               /* P1-C（R7）：仅同世代注金才回滚池份额——旧世代池已随重新开始终结 */
-              if (t.jpAdded > 0 && (t.jpepoch === undefined || t.jpepoch === ep)) { jpBack += Math.floor(t.jpAdded); touchedJp = true; }
+              /* P1-C（R8）：缺失世代字段的旧交易**不等同**当前世代——无法验证归属
+                 就不扣当前池（正常退余额，池份额记待核对），防旧注误扣新世代贡献。 */
+              if (t.jpAdded > 0 && t.jpepoch === ep) { jpBack += Math.floor(t.jpAdded); touchedJp = true; }
               log.add({ id: t.id, game: t.game, type: "REFUND", amount: t.amount, before: before, after: bal, status: "REFUNDED", t: now });
               n++;
             });
@@ -406,7 +408,7 @@ window.CasinoCore = window.CasinoCore || {};
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts"], "readonly");
       var acc = tx.objectStore("accounts");
-      var out = { credits: 0, card: 0, jackpot: 0, seq: 0 };
+      var out = { credits: 0, card: 0, jackpot: 0, jpepoch: 0, seq: 0 };
       acc.get("credits").onsuccess = function (e) {
         out.credits = Math.max(0, Math.floor(e.target.result || 0));
       };
@@ -415,6 +417,9 @@ window.CasinoCore = window.CasinoCore || {};
       };
       acc.get("jackpot").onsuccess = function (e) {
         out.jackpot = (e.target.result === undefined) ? null : Math.max(0, Math.floor(e.target.result));
+      };
+      acc.get("jpepoch").onsuccess = function (e) {
+        out.jpepoch = Math.max(0, Math.floor(e.target.result || 0));   /* P1-A（R8）：权威世代 */
       };
       acc.get("seq").onsuccess = function (e) {
         out.seq = Math.max(0, Math.floor(e.target.result || 0));
@@ -442,8 +447,15 @@ window.CasinoCore = window.CasinoCore || {};
     var self = this;
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts"], "readwrite");
-      nextSeq(tx.objectStore("accounts"), tx);
-      tx.objectStore("accounts").put(value, "jackpot");
+      var acc = tx.objectStore("accounts");
+      nextSeq(acc, tx);
+      /* P1-C（R8）：修改奖池 = 开启新世代（旧世代派发/回滚资格全部失效），
+         调试/管理入口不得绕过世代管理。 */
+      acc.get("jpepoch").onsuccess = function (pe) {
+        var ep = Math.max(0, Math.floor(pe.target.result || 0));
+        acc.put(value, "jackpot");
+        acc.put(ep + 1, "jpepoch");
+      };
       tx.oncomplete = function () { resolve(value); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("setJackpot failed")); };
     });
@@ -633,7 +645,8 @@ window.CasinoCore = window.CasinoCore || {};
               var ep = Math.max(0, Math.floor(pe.target.result || 0));
               /* P1-C（R7）：仅同世代才扣池——旧世代注金的池份额早已随「重新开始」终结，
                  误扣会吃掉新世代其他玩家的贡献。 */
-              var back = (t.jpepoch === undefined || t.jpepoch === ep) ? Math.floor(t.jpAdded || 0) : 0;
+              /* P1-C（R8）：仅同世代扣池——缺失世代字段的旧交易不扣（待核对） */
+              var back = (t.jpepoch === ep) ? Math.floor(t.jpAdded || 0) : 0;
               var jp1 = Math.max(0, jp0 - back);
               var after = bal + t.amount, now = Date.now();
               t.status = "REFUNDED"; t.closedAt = now;
@@ -672,14 +685,21 @@ window.CasinoCore = window.CasinoCore || {};
         /* P1-C（R7）：奖池世代读取——派发资格与派发后世代递增都要用它 */
         acc.get("jpepoch").onsuccess = function (pe0) {
         var ep0 = Math.max(0, Math.floor(pe0.target.result || 0));
+        /* P1-A（R8）：派发认领统一校验——①调用方观察的 expectedEpoch 必须等于当前世代
+           （修复「池底值 == 重置值」时仅比金额可重复认领的漏洞）；②注金交易所属世代
+           必须等于当前世代（池被重新开始后旧注的派发资格失效）；③派发金额 = 当前池值。 */
+        function claimCheck(jp0, txEpoch) {
+          if (!(opt.jpPay > 0)) return null;
+          if (opt.expectedEpoch != null && ep0 !== Math.floor(opt.expectedEpoch)) return "epoch_stale";
+          if (txEpoch != null && txEpoch !== ep0) return "epoch_stale";
+          if (Math.floor(opt.jpPay) !== jp0) return "epoch_stale";
+          return null;
+        }
         function doSettle() {
           acc.get("jackpot").onsuccess = function (je) {
             var jp0 = (je.target.result === undefined) ? 0 : Math.max(0, Math.floor(je.target.result));
-            /* P1-C（R7）原子认领：派发金额必须等于**当前权威池值**。另一标签页
-               已派发并重置后，本页所报的旧池值 ≠ jp0 → 拒绝（一个世代只认领一次）。 */
-            if (opt.jpPay > 0 && Math.floor(opt.jpPay) !== jp0) {
-              result = { ok: false, already: "epoch_stale", balance: bal, jackpot: jp0 }; return;
-            }
+            var _ck = claimCheck(jp0, null);
+            if (_ck) { result = { ok: false, already: _ck, balance: bal, jackpot: jp0 }; return; }
             var jp1 = (opt.jackpotTarget != null) ? Math.max(0, Math.floor(opt.jackpotTarget)) : jp0;
             if (opt.jpPay > 0) jp1 = Math.max(0, Math.floor(opt.jpBase || 0));   /* 整池派发 → 重置池底 */
             var after = bal + payout, now = Date.now();
@@ -703,10 +723,9 @@ window.CasinoCore = window.CasinoCore || {};
                否则 epoch_stale 拒绝会把交易置成 SETTLED 而派彩没入账（资金丢失）。 */
             acc.get("jackpot").onsuccess = function (je) {
               var jp0 = (je.target.result === undefined) ? 0 : Math.max(0, Math.floor(je.target.result));
-              /* P1-C（R7）原子认领（有注金流水分支同口径） */
-              if (opt.jpPay > 0 && Math.floor(opt.jpPay) !== jp0) {
-                result = { ok: false, already: "epoch_stale", balance: bal, jackpot: jp0 }; return;
-              }
+              /* P1-A（R8）：有注金流水分支同口径 + 校验交易所属世代 */
+              var _ck = claimCheck(jp0, t.jpepoch);
+              if (_ck) { result = { ok: false, already: _ck, balance: bal, jackpot: jp0 }; return; }
               t.status = "SETTLED"; t.payout = payout; t.closedAt = now;
               txns.put(t);
               var jp1 = (opt.jackpotTarget != null) ? Math.max(0, Math.floor(opt.jackpotTarget)) : jp0;

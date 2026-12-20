@@ -396,6 +396,94 @@ window.runFaultTests = async function () {
       "bal=" + rb.w.balance());
   }
 
+  /* ================= FI-15~18（R8）：expectedEpoch 认领 / 交易世代 / 零派彩 / 旧交易兼容 ================= */
+
+  /* FI-15 池底金额 == 重置值的双认领：仅凭金额校验拦不住，必须靠 expectedEpoch。
+     池保持池底 1,250,000 不动，A、B 都以相同金额认领——只有持当前世代者成功。 */
+  await reset();
+  {
+    var wA = new CC.Wallet("slot"); await wA.ready;
+    await wA.setTo(100000, "TOPUP");
+    var st = await CC.IdbStore.open();
+    await st.setJackpot(JP_BASE);                     /* setJackpot 推世代，池=池底 */
+    var epNow = (await wA.jackpotState()).jpepoch;
+    var bA = await wA.slotBet(1000, BETOPT);          /* 注入 15 → 池 1,250,015 */
+    /* A 认领整池（含注入）→ 池回池底 1,250,000，世代推进 */
+    var a1 = await wA.slotSettle(bA.txn.id, 100 + (JP_BASE + 15), bA.txn.id,
+                { jpPay: JP_BASE + 15, jpBase: JP_BASE, expectedEpoch: epNow });
+    t("FI-15a A 第一次认领成功（池回池底、世代推进）",
+      a1 && a1.ok === true && (await wA.jackpot()) === JP_BASE && a1.jpepoch === epNow + 1,
+      JSON.stringify(a1 && { ok: a1.ok, ep: a1.jpepoch }));
+    /* B 携**相同金额**（池底值）与**旧世代**认领 → 世代校验拦截 */
+    var b1 = await wA.slotSettle(null, 100, "fi15-b", { jpPay: JP_BASE, jpBase: JP_BASE, expectedEpoch: epNow });
+    t("FI-15b 池底金额相同 + 旧世代 → epoch_stale 拒绝（无双认领）",
+      b1 && b1.ok === false && b1.already === "epoch_stale" && (await wA.jackpot()) === JP_BASE,
+      JSON.stringify(b1 && { already: b1.already }));
+    /* B 用当前世代 + 当前池值 → 正常认领 */
+    var b2 = await wA.slotSettle(null, 100, "fi15-b2", { jpPay: JP_BASE, jpBase: JP_BASE,
+                expectedEpoch: (await wA.jackpotState()).jpepoch });
+    t("FI-15c 当前世代 + 当前池值 → 正常认领", b2 && b2.ok === true && b2.jpepoch === epNow + 2, "");
+  }
+
+  /* FI-16 交易世代校验：旧世代注金的派发请求（未传 expectedEpoch）→ 靠 t.jpepoch 拦截 */
+  await reset();
+  {
+    var w = new CC.Wallet("slot"); await w.ready;
+    await w.setTo(100000, "TOPUP");
+    await (await CC.IdbStore.open()).setJackpot(JP_BASE);
+    var b = await w.slotBet(1000, BETOPT);            /* 交易 jpepoch = 当前世代 */
+    /* 推进世代（另一免费转派发）：池重置 */
+    var jpNow = await w.jackpot();
+    await w.slotSettle(null, 50, "fi16-free", { jpPay: jpNow, jpBase: JP_BASE,
+                expectedEpoch: (await w.jackpotState()).jpepoch });
+    /* 旧世代注携 jpPay=当前池值派发（不带 expectedEpoch）→ 交易世代校验拦截 */
+    var s1 = await w.slotSettle(b.txn.id, 300, b.txn.id, { jpPay: JP_BASE, jpBase: JP_BASE });
+    t("FI-16 旧世代交易派发 → epoch_stale（t.jpepoch ≠ 当前）",
+      s1 && s1.ok === false && s1.already === "epoch_stale" && (await w.byId(b.txn.id)).status === "PENDING",
+      JSON.stringify(s1 && { already: s1.already }));
+    /* 普通派彩（jpPay=0）不受世代限制——该注正常入账结算 */
+    var s2 = await w.slotSettle(b.txn.id, 300, b.txn.id, { jpPay: 0, jpBase: JP_BASE });
+    t("FI-16b 普通派彩不受世代限制（正常入账）", s2 && s2.ok === true && w.balance() === 99350,
+      "bal=" + w.balance());
+  }
+
+  /* FI-17 零派彩结算：免费转零中奖也登记（幂等键占用 + 0 入账），重放 no-op */
+  await reset();
+  {
+    var w = new CC.Wallet("slot"); await w.ready;
+    await w.setTo(50000, "TOPUP");
+    var r0 = await w.slotSettle(null, 0, "fi17-zero", { jpPay: 0, jpBase: JP_BASE });
+    t("FI-17a 零派彩结算 ok（0 入账）", r0 && r0.ok === true && w.balance() === 50000, "bal=" + w.balance());
+    var r0b = await w.slotSettle(null, 0, "fi17-zero", { jpPay: 0, jpBase: JP_BASE });
+    t("FI-17b 同键零派彩重放 no-op", r0b && r0b.ok === false && r0b.already === "settled", "");
+  }
+
+  /* FI-18 旧交易缺 jpepoch：recover 退余额但**不扣**当前池（待核对语义） */
+  await reset();
+  {
+    var w = new CC.Wallet("slot"); await w.ready;
+    await w.setTo(100000, "TOPUP");
+    var st = await CC.IdbStore.open();
+    await st.setJackpot(JP_BASE);
+    var b = await w.slotBet(1000, BETOPT);            /* 有 jpepoch */
+    /* 手工抹掉世代字段，模拟旧版本交易 */
+    var txOld = await w.byId(b.txn.id);
+    await new Promise(function (res) {
+      var tx = st.db.transaction(["txns"], "readwrite");
+      delete txOld.jpepoch;
+      tx.objectStore("txns").put(txOld).onsuccess = function () { res(); };
+    });
+    /* 推进世代 */
+    var jpNow = await w.jackpot();
+    await w.slotSettle(null, 50, "fi18-free", { jpPay: jpNow, jpBase: JP_BASE,
+                expectedEpoch: (await w.jackpotState()).jpepoch });
+    localStorage.removeItem("slot_hb_slot");
+    var rb = await reboot("slot");
+    t("FI-18 缺世代旧交易 → 退余额但池不受影响（新世代贡献不被误扣）",
+      rb.w.balance() === 100050 && (await rb.w.jackpot()) === JP_BASE && rb.rec >= 1,
+      "bal=" + rb.w.balance() + " jp=" + (await rb.w.jackpot()));
+  }
+
   unpatchAll();
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");

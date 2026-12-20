@@ -180,7 +180,9 @@ window.CasinoCore = window.CasinoCore || {};
       if (res.card != null) m.card = res.card;
       self._mirrorFrom(m);
       self._touchHb();
-      notifyOthers(self.game, { credits: m.credits, card: (m.card != null) ? m.card : self.cardBalance(), seq: m.seq });
+      /* P2-D（R8）：广播统一携带奖池状态（广播只是刷新信号，IDB 是权威数据源） */
+      notifyOthers(self.game, { credits: m.credits, card: (m.card != null) ? m.card : self.cardBalance(), seq: m.seq,
+                                jackpot: res.jackpot, jpepoch: res.jpepoch });
       return Promise.resolve(res);
     }
     return this._store.snapshot().then(function (snap) {
@@ -413,6 +415,20 @@ window.CasinoCore = window.CasinoCore || {};
     return this.ready.then(function () {
       if (self.backend === "idb") return self._store.getJackpot();
       return Promise.resolve(self._legacyEnsure().jackpot != null ? self._legacyEnsure().jackpot : null);
+    });
+  };
+
+  /* P1-A（R8）：奖池权威状态（值 + 世代）——页面派发认领需携带所观察的世代 */
+  Wallet.prototype.jackpotState = function () {
+    var self = this;
+    return this.ready.then(function () {
+      if (self.backend === "idb") {
+        return self._store.balances().then(function (b) {
+          return { jackpot: b.jackpot, jpepoch: b.jpepoch };
+        });
+      }
+      var st = self._legacyEnsure();
+      return { jackpot: (st.jackpot != null) ? st.jackpot : null, jpepoch: Math.max(0, Math.floor(st.jpepoch || 0)) };
     });
   };
 
@@ -819,7 +835,8 @@ window.CasinoCore = window.CasinoCore || {};
     var bal = st.credits, jp0 = Math.max(0, Math.floor(st.jackpot || 0));
     /* P1-C（R7）：仅同世代扣池 */
     var ep = Math.max(0, Math.floor(st.jpepoch || 0));
-    var back = (e.jpepoch === undefined || e.jpepoch === ep) ? Math.floor(e.jpAdded || 0) : 0;
+    /* P1-C（R8）：缺失世代字段的旧交易不扣当前池（待核对） */
+    var back = (e.jpepoch === ep) ? Math.floor(e.jpAdded || 0) : 0;
     var jp1 = Math.max(0, jp0 - back);
     e.status = "REFUNDED"; e.closedAt = Date.now();
     st.credits = bal + e.amount; st.jackpot = jp1;

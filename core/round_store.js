@@ -72,8 +72,17 @@ window.CasinoCore = window.CasinoCore || {};
         var rev = (typeof grev === "number" && grev > 0) ? grev : nextRev();
         obsRev(rev);
         localWrite(rev);
-        return s.saveRoundCas(game, doc).then(function () { return true; })
-          .catch(function (e) {
+        return s.saveRoundCas(game, doc).then(function (r) {
+          /* P2-D（R8）：CAS stale（IDB 已有更高版本）→ 镜像已被本页旧文档覆盖，
+             立即回读 IDB 权威版修复镜像，绝不把「调用成功」当「写入成功」。 */
+          if (r && r.stale) {
+            return s.loadRound(game).then(function (cur) {
+              if (cur && cur.doc) lset(key, JSON.stringify(cur.doc));
+              return false;
+            });
+          }
+          return true;
+        }).catch(function (e) {
             if (console && console.warn) console.warn("[roundstore] IDB 存档写入失败:", e);
             return false;
           });
@@ -143,9 +152,15 @@ window.CasinoCore = window.CasinoCore || {};
           /* 本地墓碑（IDB 墓碑曾写失败）：**等待** IDB 墓碑提交成功后才清镜像（P1-B/R7）。
              墓碑只用自身 rev 做 CAS——绝不能用 nextRev() 抬版本，否则会覆盖另一页
              刚开的更高版本新牌局。CAS stale（IDB 已有更新记录）→ 本地墓碑过期，直接丢弃；
-             写失败则保留本地墓碑，下次启动继续重试。 */
+             写失败则保留本地墓碑，下次启动继续重试。
+             P2-D（R8）：删镜像前重读 localStorage——若等待期间另一页已把该 key 更新成
+             新牌局（非本墓碑），不得误删新镜像。 */
           s.saveRoundCas(game, { closed: true, t: m.t || Date.now(), rev: mv })
-            .then(function (r) { ldel(key); })   /* 写成功或 stale 都说明本地记录可弃 */
+            .then(function () {
+              var cur = null;
+              try { cur = JSON.parse(lstr(key)); } catch (e2) {}
+              if (cur && cur.closed && cur.rev === mv) ldel(key);   /* 仍是本墓碑才删 */
+            })
             .catch(function (e) {
               if (console && console.warn) console.warn("[roundstore] 墓碑补齐仍失败，保留本地墓碑:", e);
             });

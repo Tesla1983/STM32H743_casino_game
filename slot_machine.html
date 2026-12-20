@@ -1493,19 +1493,50 @@
        win 已算出 → 直接走账本幂等入账（不重转）；win 未算出 → 归还该转次数重转。 */
     bonus = loadBonus();
     if (bonus){
+      /* P1-C（R8）：在途转已有停位（SPINNING 后崩溃）——按停位**固定结果**继续计算，
+         不重抽（同一转序号只产生一个最终结果）。JACKPOT 部分仅在 pending 已记录时计入
+         （复合概率极低；普通派彩正确性不受影响）。 */
+      if (bonus.pending && bonus.pending.win == null && bonus.pending.pos){
+        var _cfgR = { betPerLine: bonus.coin, activeLines: bonus.lines,
+                      FREE_TRIGGER: FREE_TRIGGER, FREE_MULT: FREE_MULT, MAX_WIN_MULT: MAX_WIN_MULT };
+        bonus.pending.win = CasinoCore.slotRound.spinOnce(bonus.pending.pos, _cfgR, true).win;
+        bonus.pending.jp = bonus.pending.jp || 0;
+        saveBonus();
+      }
       if (bonus.pending && typeof bonus.pending.win === "number"){
         var _pw = bonus.pending, _pk = bonus.id + "#" + _pw.idx;
         var _pr = await wallet.slotSettle(null, _pw.win, _pk,
-                        { jpPay: _pw.jp || 0, jpBase: JACKPOT_BASE });
-        bonus.pending = null;
-        bonus.settledIdx = _pw.idx; bonus.paid += _pw.win; bonus.idx = _pw.idx + 1;
-        bonus.left = Math.max(0, bonus.left);   /* 该转已在减后计数中，不再归还 */
-        saveBonus();
-        if (_pr){
-          credits = _pr.balance;
-          if (typeof _pr.jackpot === "number"){ jackpot = _pr.jackpot; }
+                        { jpPay: _pw.jp || 0, jpBase: JACKPOT_BASE,
+                          expectedEpoch: (_pw.epoch != null) ? _pw.epoch : undefined });
+        /* P1-B（R8）：三态判定——拒绝（epoch_stale）绝不清 pending 当成功 */
+        if (_pr && (_pr.ok === true || _pr.already === "settled")){
+          bonus.pending = null;
+          bonus.settledIdx = _pw.idx; bonus.idx = _pw.idx + 1;
+          if (_pr.ok === true){ bonus.paid += _pw.win; }
+          bonus.left = Math.max(0, bonus.left);   /* 该转已在减后计数中，不再归还 */
+          if (_pr.ok === true){
+            credits = _pr.balance;
+            if (typeof _pr.jackpot === "number"){ jackpot = _pr.jackpot; }
+            if (typeof _pr.jpepoch === "number"){ bonus.epoch = _pr.jpepoch; }
+          } else {
+            credits = wallet.balance();
+            jackpot = (await wallet.jackpot()) || jackpot;
+          }
+          saveBonus();
         } else {
-          credits = await wallet.adjust(_pw.win, "FREESPIN_RECOVER");   /* legacy 兜底 */
+          /* epoch_stale：先同步权威池，再用原键只结算普通中奖部分（奖池金额不计入） */
+          if ((_pw.jp || 0) > 0){ jackpot = (await wallet.jackpot()) || jackpot; }
+          var _nw = _pw.win - (_pw.jp || 0);
+          if (_nw > 0){
+            var _r2 = await wallet.slotSettle(null, _nw, _pk + "#n", { jpPay: 0, jpBase: JACKPOT_BASE });
+            if (_r2 && _r2.ok === true){ credits = _r2.balance; if (typeof _r2.jpepoch === "number") bonus.epoch = _r2.jpepoch; }
+            else if (_r2 && _r2.already === "settled"){ credits = wallet.balance(); }
+            else { credits = await wallet.adjust(_nw, "FREESPIN_RECOVER"); }
+          }
+          bonus.pending = null;
+          bonus.settledIdx = _pw.idx; bonus.idx = _pw.idx + 1;
+          bonus.left = Math.max(0, bonus.left);
+          saveBonus();
         }
         if (typeof updateHUD === "function") updateHUD();
       } else if (bonus.pending){
@@ -2892,21 +2923,32 @@
       var add = Math.max(0, Math.floor(v || 10000));
       var target = Math.min(JACKPOT_MAX, jackpot + add);
       jackpot = target; renderJackpot(true);
-      wallet.slotSettle(null, 0, null, { jackpotTarget: target }).catch(function(){});
+      /* P1-C（R8）：走账本 setJackpot（同事务推世代），不再用 jackpotTarget 绕过世代 */
+      wallet._store.setJackpot(target).catch(function(){});
       return jackpot;
     },
     // 调试派发：与真实流程一致——整池（含底池）入账到 credits，池子重置回底池
     payout: async function(){
       var paid = payoutJackpot();
-      /* P1-3（R5）：派彩入账 + 奖池重置同事务（id=null 无注金） */
-      var _r = await wallet.slotSettle(null, paid, null, { jpPay: paid, jpBase: JACKPOT_BASE });
-      if (_r){ credits = _r.balance; if (typeof _r.jackpot === "number"){ jackpot = _r.jackpot; renderJackpot(true); } }
-      else { credits = await wallet.adjust(paid, "JACKPOT"); jackpot = JACKPOT_BASE; renderJackpot(true); }
+      /* P1-A（R8）：调试派发与真实认领同口径——携带所观察世代，被他人抢先则拒绝 */
+      var _ep = (await wallet.jackpotState()).jpepoch;
+      var _r = await wallet.slotSettle(null, paid, null, { jpPay: paid, jpBase: JACKPOT_BASE, expectedEpoch: _ep });
+      if (_r && _r.ok === true){
+        credits = _r.balance;
+        if (typeof _r.jackpot === "number"){ jackpot = _r.jackpot; renderJackpot(true); }
+      } else if (_r && _r.already === "settled"){
+        credits = wallet.balance(); jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true);
+      } else {
+        /* epoch_stale：同步权威池，派彩按普通入账（不重复派发整池） */
+        jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true);
+        credits = await wallet.adjust(paid, "JACKPOT");
+      }
       updateHUD();
       setSrcMsg("调试派发 +" + paid.toLocaleString("en-US") + "（奖池已重置回底池）");
       return paid;
     },
-    reset: function(){ jackpot = JACKPOT_BASE; renderJackpot(true); return wallet.slotSettle(null, 0, null, { jackpotTarget: JACKPOT_BASE }).then(function(){ return jackpot; }); }
+    /* P1-C（R8）：调试修改奖池统一走账本 setJackpot（同事务推世代），不绕过世代管理 */
+    reset: function(){ jackpot = JACKPOT_BASE; renderJackpot(true); return wallet._store.setJackpot(JACKPOT_BASE).then(function(){ return jackpot; }); }
   };
   // 清空存档（模拟"首次打开"，积分/奖池/统计/注档全部归位）
   window.__slotReset = function(){
@@ -3553,7 +3595,7 @@
       freeSpinsLeft--;
       /* P1-A（R7）：每消耗一次免费转即刻落盘剩余次数 + 在途标记（pending，未结算的
          该转序号）。崩溃/掉线后恢复据此归还或直接入账，不丢转、不重复派彩。 */
-      if (bonus){ bonus.left = freeSpinsLeft; bonus.pending = { idx: bonus.idx }; saveBonus(); }
+      if (bonus){ bonus.left = freeSpinsLeft; bonus.pending = { idx: bonus.idx, epoch: bonus.epoch }; saveBonus(); }
     }
     clearTimeout(_settleT);        // 上一局的落定定时器作废，避免它提前解除本局的 settling
     settling = false;
@@ -3651,37 +3693,59 @@
       }
       if (!isFree){
         if (spinTx){
+          /* P1-A（R8）：派发携带本注所属世代（slotBet 事务内记录），账本同事务校验 */
           var _st1 = await wallet.slotSettle(spinTx.id, totalWin, spinTx.id,
-                        { jpPay: jpPaid, jpBase: JACKPOT_BASE });
-          if (_st1){
+                        { jpPay: jpPaid, jpBase: JACKPOT_BASE,
+                          expectedEpoch: (jpPaid > 0) ? spinTx.jpepoch : undefined });
+          if (_st1 && _st1.ok === true){
             credits = _st1.balance;
             if (typeof _st1.jackpot === "number"){ jackpot = _st1.jackpot; renderJackpot(true); }
+          } else if (_st1 && _st1.already === "settled"){
+            /* 幂等命中：本局此前已入账 */
+            credits = wallet.balance();
+            jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true);
           } else {
-            credits = await wallet.settleById(spinTx.id, totalWin);   // 兜底（理论不达）
-            /* P1-C（R7）：结算被拒/兜底时奖池视图取权威值（可能已被另一标签页派发） */
+            /* P1-B（R8）：拒绝（epoch_stale 等）绝不当成功——派彩未入账需兜底入账 */
+            credits = await wallet.settleById(spinTx.id, totalWin);   // 兜底（settleById 交易状态幂等）
             if (jpPaid > 0){ jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true); }
           }
         } else {
           credits = credits + totalWin;
         }
-      } else if (totalWin > 0 || jpPaid > 0){
-        /* P2-3（R6）：免费转无注金——结算键 = bonusId#spinIndex，账本幂等登记，
-           即便「派彩已入账、序号未落盘」后崩溃，恢复携带同一键重放也命中 no-op。 */
+      } else {
+        /* P2-3（R6）/P1-C（R8）：免费转无论中奖与否**都必须完成本转结算推进**——
+           零派彩也登记（幂等键），杜绝「零中奖 pending 残留 → 刷新退还已完成转次」。
+           P1-B（R8）：三态判定，绝不能把 ok:false 的拒绝对象当成功清 pending。 */
         var _bkey = (bonus) ? (bonus.id + "#" + (bonus.idx || 0)) : null;
-        var _sf = await wallet.slotSettle(null, totalWin, _bkey, { jpPay: jpPaid, jpBase: JACKPOT_BASE });
-        if (_sf){
+        var _sf = await wallet.slotSettle(null, totalWin, _bkey,
+                      { jpPay: jpPaid, jpBase: JACKPOT_BASE,
+                        expectedEpoch: (bonus && bonus.pending && bonus.pending.epoch != null) ? bonus.pending.epoch : undefined });
+        var _so = (_sf && _sf.ok === true) ? "ok"
+                : (_sf && _sf.already === "settled") ? "settled"
+                : "rejected";
+        if (_so === "ok"){
           credits = _sf.balance;
           if (typeof _sf.jackpot === "number"){ jackpot = _sf.jackpot; renderJackpot(true); }
+          if (bonus && typeof _sf.jpepoch === "number") bonus.epoch = _sf.jpepoch;   /* 世代同步 */
+        } else if (_so === "settled"){
+          /* 幂等命中：此前已入账过——只同步权威视图，不再累计派彩 */
+          credits = wallet.balance();
+          jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true);
         } else {
-          credits = await wallet.adjust(totalWin, "FREESPIN");
-          /* P1-C（R7）：派发被拒（epoch_stale，另一标签页已认领）→ 视图取权威池值，
-             绝不能按本页旧值手动重置（那会把池子覆盖成池底而真实池未派）。 */
+          /* epoch_stale（另一标签页已认领同一世代）：同步权威池后，用**原结算键**只结算
+             普通中奖部分——未成功认领的奖池金额不计入普通派彩。 */
           if (jpPaid > 0){ jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true); }
+          if (normalWin > 0){
+            var _r2 = await wallet.slotSettle(null, normalWin, _bkey, { jpPay: 0, jpBase: JACKPOT_BASE });
+            if (_r2 && _r2.ok === true){ credits = _r2.balance; if (typeof _r2.jpepoch === "number" && bonus) bonus.epoch = _r2.jpepoch; }
+            else if (_r2 && _r2.already === "settled"){ credits = wallet.balance(); }
+            else { credits = await wallet.adjust(normalWin, "FREESPIN"); }
+          }
         }
-        /* P2-3（R6）：本免费转已结算——推进序号、累计派彩、清在途标记并落盘（幂等键随之前进） */
+        /* 本转已完成（或已幂等入账/已降级结算）——推进序号、清在途、落盘 */
         if (bonus){
           bonus.settledIdx = bonus.idx;
-          bonus.paid += totalWin;
+          if (_so === "ok") bonus.paid += totalWin;
           bonus.idx = (bonus.idx || 0) + 1;
           bonus.pending = null;
           saveBonus();
@@ -3705,12 +3769,15 @@
         frozenDenom = denomVal();
         freeSpinsLeft += FREE_TRIGGER;
         /* P2-3（R6）：免费转链持久化——首次触发建 bonus 记录（新链则新 id）；
-           续转（免费转中再触发）沿用同一 bonus，仅累加次数。 */
+           续转（免费转中再触发）沿用同一 bonus，仅累加次数。
+           P1-A（R8）：bonus.epoch 记录当前权威世代——派发认领须携带它。 */
         if (!bonus){
+          var _epNow = await wallet.jackpotState();
           bonus = { v: BONUS_VER,
                     id: "fb" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
                     left: 0, lines: frozenLines, coin: frozenCoin, denom: frozenDenom,
-                    idx: 0, settledIdx: 0, paid: 0, pending: null };
+                    idx: 0, settledIdx: 0, paid: 0, pending: null,
+                    epoch: _epNow.jpepoch };
         }
         bonus.left = freeSpinsLeft;
         saveBonus();
