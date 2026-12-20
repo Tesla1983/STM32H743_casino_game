@@ -97,6 +97,7 @@ def _rnd_inflight_leave():
 
 _board = {"ser": None}          # 当前串口句柄（由 _reader 线程维护，重连时替换）
 _state = {"ok": False, "port": "", "err": "", "reconnects": 0, "last_data_age": None}
+_strict = {"on": False}      # P0-4：strict（真实开奖）模式——只接受在线 H743 健康直供，绝不静默降级
 _stop = threading.Event()       # 退出信号（Event.wait 可被 finally 及时唤醒）
 
 # 离线种子池模式：不连板子，用种子池的一段喂 ChaCha20 DRBG 产随机
@@ -367,6 +368,7 @@ class Handler(BaseHTTPRequestHandler):
                 # buffered/reconnects 在离线模式下无意义，但保留为 0，
                 # 让前端 probeBridge 与 _is_ours 的字段判定对两种模式都成立
                 payload = {"ok": True, "mode": "offline", "buffered": 0, "reconnects": 0,
+                           "strict": bool(_strict["on"]),
                            "last_data_age": None, "err": _offline.get("err", ""),
                            "generated": _offline.get("generated", 0),
                            "seedpool": {"table": st.get("table"), "seg": _offline["seg"],
@@ -391,6 +393,7 @@ class Handler(BaseHTTPRequestHandler):
             with _board_lock:
                 payload = dict(_state)
             payload["mode"] = "online"
+            payload["strict"] = bool(_strict["on"])
             payload["source"] = _source
             payload["buffered"] = n
             payload["entropy"] = ent
@@ -411,6 +414,11 @@ class Handler(BaseHTTPRequestHandler):
                     n = 5
                 n = max(1, min(n, 4096))
                 if _offline["on"]:
+                    if _strict["on"]:
+                        # P0-4：离线快照/DRBG 可复现即可预测，strict 下拒绝供数
+                        self._send(503, json.dumps({"err": "strict: offline snapshot mode not allowed"}).encode(),
+                                   "application/json")
+                        return
                     with _drbg_lock:
                         out = _offline["drbg"].generate(n)
                         _offline["generated"] += n
@@ -424,6 +432,17 @@ class Handler(BaseHTTPRequestHandler):
                     board_ok = _state["ok"]
                 with _lock:
                     have = len(_buf)
+                if _strict["on"]:
+                    # P0-4：strict 只允许「板子在线且健康」的直供；缓冲兜底也拒绝——
+                    # 缓冲里的字节可能是断链前拉的，无法证明来自当前健康熵源
+                    if not board_ok:
+                        self._send(503, json.dumps({"err": "strict: H743 board not connected/healthy"}).encode(),
+                                   "application/json")
+                        return
+                    if have < n:
+                        self._send(503, json.dumps({"err": "strict: entropy buffer below request"}).encode(),
+                                   "application/json")
+                        return
                 if not board_ok and have < n:
                     self._send(503, json.dumps({"err": "board not connected"}).encode(),
                                "application/json")
@@ -526,6 +545,9 @@ def main():
     ap = argparse.ArgumentParser(description="STM32H743 RNG HTTP bridge")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--strict", action="store_true",
+                    help="P0-4 strict（真实开奖）模式：只接受在线 H743 健康直供；"
+                         "离线快照/缓冲兜底一律 503，绝不静默降级")
     ap.add_argument("--offline", action="store_true",
                     help="离线模式：不连板子，用种子池 + ChaCha20 DRBG 产随机")
     ap.add_argument("--table", default=None,
@@ -545,6 +567,7 @@ def main():
     ap.add_argument("--h743-port", default=None,
                     help="指定 H743 串口（默认按 CH340 VID:PID + $?PING 行为识别）")
     a = ap.parse_args()
+    _strict["on"] = bool(a.strict)
 
     if a.entropy == "os" and not a.offline:
         print("[启动失败] --entropy os 只用于离线桥（在线桥的随机来自板子）。")

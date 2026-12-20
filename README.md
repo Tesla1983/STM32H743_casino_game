@@ -82,3 +82,16 @@ py start_casino.py
 ```
 
 > 系统 Python 3.12 已装 pyserial（默认 `python` 是 3.13、**无** pyserial），用 3.12 跑。
+
+## 四、随机源运行模式矩阵
+
+| 模式 | 启动方式 | 随机来源 | 降级行为 | 适用 |
+|---|---|---|---|---|
+| 演示（默认） | `py trng_server.py` / `--offline --entropy ...` | 在线 H743 直供；缓冲兜底；离线快照+DRBG | 允许 degraded，取数失败走退款 | 演示、开发 |
+| **strict（真实开奖）** | `py trng_server.py --strict` | **仅**在线 H743 健康直供 | 板子不在线/不健康、缓冲不足、离线模式 → **503 拒绝**，绝不静默降级 | 真实开奖、受监管场景 |
+| 离线复算 | `--offline --entropy file` | H743 快照 + ChaCha20 DRBG（可复现=可预测） | strict 下被拒绝 | 离线演示、审计复算 |
+
+strict 下桥 `/status` 返回 `"strict": true`；游戏侧取数被拒时走既有退款路径
+（`DATA:entropy bias` → 整手退款），不会回退 `Math.random()`。
+
+> 本项目为硬件熵源工程演示，不构成任何博彩监管认证、SP 800-90B 认证或第三方安全认证。
