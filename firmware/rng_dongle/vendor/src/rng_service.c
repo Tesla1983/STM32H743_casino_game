@@ -39,6 +39,7 @@
 /* 诊断量（SWD 可直读，验收用） */
 uint64_t g_rng_bytes = 0;
 uint32_t g_rng_err   = 0;
+uint32_t g_rng_bad   = 0;     /* P1-2/P1-3：协议错误计数（malformed / 超长帧） */
 
 /* 健康门闩：0=FAULT（默认，自检未通过），1=可供数。
  * 只有自检通过才置 1；任何不可恢复的 RNG 错误立刻清 0。 */
@@ -363,18 +364,26 @@ void rng_service_poll(void)
 
     g_usart_rx_sta = 0;   /* 消费：允许 ISR 接收下一行 */
 
-    /* ---- $?RND,<n> ---- */
+    /* ---- $?RND,<n> ---- P1-2：严格解析——数字必须完整到行尾、n∈[1,RNG_MAX_REQ]，
+     * 空数字 / 非数字 / 尾随字符 / 溢出超上限一律 $!ERR + 计数，绝不静默修正。 */
     if (len >= 6 && strncmp(line, "$?RND,", 6) == 0)
     {
         uint32_t n = 0;
         int i = 6;
+        int digits = 0;
         while (i < (int)len && line[i] >= '0' && line[i] <= '9')
         {
+            if (n > 429496729u) { digits = -1; break; }   /* 10 位溢出防包 */
             n = n * 10u + (uint32_t)(line[i] - '0');
+            digits++;
             i++;
         }
-        if (n < 1u) n = 1u;
-        if (n > RNG_MAX_REQ) n = RNG_MAX_REQ;
+        if (digits <= 0 || i != (int)len || n < 1u || n > RNG_MAX_REQ)
+        {
+            g_rng_bad++;
+            uart1_send((const uint8_t *)"$!ERR\r\n", 7);
+            return;
+        }
 
         if (rng_service_bytes(s_obuf, n) == 0)
         {
@@ -405,5 +414,6 @@ void rng_service_poll(void)
     {
         uart1_send((const uint8_t *)"$!PONG\r\n", 8);
     }
-    /* 未知命令：忽略（不回显，避免干扰主机解析） */
+    /* 未知命令：计数（P1-2 错误可观测），仍不回显避免干扰主机解析 */
+    g_rng_bad++;
 }

@@ -57,5 +57,6 @@ void rng_service_poll(void);
 /* 诊断量：SWD 可直接读取（验收用）。 */
 extern uint64_t g_rng_bytes;   /* 累计产出字节数 */
 extern uint32_t g_rng_err;     /* 累计 RNG 错误（SECS/CECS）次数 */
+extern uint32_t g_rng_bad;     /* 累计协议错误（malformed 请求 / RX 超长帧），STAT 第 4 字段 */
 
 #endif /* __RNG_SERVICE_H */

@@ -1,2 +1,2 @@
-dfbf1b5e98251e2d5c1bc243d8abb635ae8c322fff87d76405ac666d375a918f *rng_dongle-1.0.bin
-f443c7bc09e54e74a158e7177f8ae3221b1cdf0cde8aa8192037f90fcdb597a5 *rng_dongle-1.0.elf
+c619d060fd1d0df04e1c3f1e3144da681e53ff70e1c1dfcea95b42e6cfe0ea83 *rng_dongle-1.0.bin
+f358db9b1df9ae438a9399ac285aec0081912cacf0f196efd9a1d4ac9d9129fa *rng_dongle-1.0.elf

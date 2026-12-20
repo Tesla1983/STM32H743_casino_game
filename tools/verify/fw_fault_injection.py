@@ -169,12 +169,19 @@ def matrix_a(link):
 # ---------------- B 矩阵：RNG 故障注入（FI 测试构建） ----------------
 def matrix_b(link):
     print("\n===== B 矩阵：RNG 故障注入（$?FI 测试构建） =====")
-    # B0 确认 FI 命令存在（生产固件对 $?FI 无应答）
-    r = cmd(link, "$?FI,0", wait=0.5)
+    # B0 确认 FI 命令存在（用合法注入码 2；P2-2 严格解析后 $?FI,0 属负例无应答）
+    r = cmd(link, "$?FI,2", wait=0.5)
     if b"$!FI," not in r:
         print("固件不含 FI 钩子（生产构建），B 矩阵跳过")
         return False
     record("B0 FI 钩子在位", True)
+    # P2-2 负例：非法注入码不得执行（无应答）
+    r = cmd(link, "$?FI,0", wait=0.4)
+    record("B0c 非法注入码 $?FI,0 被拒绝（无应答）", b"$!FI," not in r)
+    r = cmd(link, "$?FI,9", wait=0.4)
+    record("B0d 非法注入码 $?FI,9 被拒绝（无应答）", b"$!FI," not in r)
+    r = cmd(link, "$?FI,22", wait=0.4)
+    record("B0e 多字符注入码被拒绝（无应答）", b"$!FI," not in r)
 
     # 基线
     st = stat_fields(link)

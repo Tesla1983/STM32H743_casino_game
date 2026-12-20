@@ -37,6 +37,8 @@
 #define PCLK2_HZ      64000000u       /* 复位默认：HSI 64 MHz，APB2 分频 /1 */
 #define UART_BAUD     115200u
 
+extern uint32_t g_rng_bad;     /* 协议错误计数（rng_service.c 定义） */
+
 /* rng_service.c 依赖的两个符号（语义见 include/SYSTEM/usart/usart.h） */
 volatile uint8_t  g_usart_rx_buf[USART_REC_LEN];
 volatile uint16_t g_usart_rx_sta = 0;
@@ -103,7 +105,13 @@ void USART1_IRQHandler(void)
         {
             if (r == '\r' || r == '\n')
             {
-                if ((g_usart_rx_sta & 0x3FFFu) != 0u)
+                if (g_usart_rx_sta & 0x4000u)
+                {                                       /* P1-3：超长帧——整行丢弃 + 计数，
+                                                           绝不让半截行冒充合法命令 */
+                    g_rng_bad++;
+                    g_usart_rx_sta = 0u;
+                }
+                else if ((g_usart_rx_sta & 0x3FFFu) != 0u)
                 {
                     g_usart_rx_sta |= 0x8000u;         /* 标记成行 */
                 }
@@ -116,7 +124,10 @@ void USART1_IRQHandler(void)
                     g_usart_rx_buf[len] = r;
                     g_usart_rx_sta = (uint16_t)(len + 1u);
                 }
-                /* 超长：丢弃多余字节（保持行内前 199 B），不置错误位——协议层会拒 */
+                else
+                {
+                    g_usart_rx_sta |= 0x4000u;         /* P1-3：行内超 199B，置超长标志 */
+                }
             }
         }
     }
@@ -184,6 +195,8 @@ static void send_stat(void)
     at = u32_ascii(g_rng_err, buf, at);
     buf[at++] = ',';
     at = u32_ascii((uint32_t)rng_service_healthy(), buf, at);
+    buf[at++] = ',';
+    at = u32_ascii(g_rng_bad, buf, at);        /* P1-2/P1-3：协议错误计数（可观测） */
     buf[at++] = '\r';
     buf[at++] = '\n';
     uart1_send((const uint8_t *)buf, (uint32_t)at);
@@ -218,7 +231,8 @@ int main(void)
             send_stat();
         }
 #ifdef RNG_FAULT_INJECTION
-        else if (len >= 6 && strncmp(line, "$?FI,", 5) == 0)
+        else if (len == 6 && strncmp(line, "$?FI,", 5) == 0
+                 && line[5] >= '1' && line[5] <= '4')     /* P2-2：严格单数字 1-4，负例不执行 */
         {
             g_usart_rx_sta = 0;
             uint8_t code = (uint8_t)(line[5] - '0');
