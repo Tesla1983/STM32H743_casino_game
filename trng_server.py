@@ -101,6 +101,9 @@ _stop = threading.Event()       # 退出信号（Event.wait 可被 finally 及�
 # 离线种子池模式：不连板子，用种子池的一段喂 ChaCha20 DRBG 产随机
 _offline = {"on": False, "drbg": None, "pool": None, "seg": None, "err": "",
             "generated": 0, "reseeds": 0, "reseed_misses": 0, "reseed_bytes": 0,
+            # 单调累计计数器（永不清零，审计直接求差；generated/reseeds 是锯齿/分段值）
+            "generated_total": 0, "reseeds_total": 0, "reseed_misses_total": 0,
+            "reseed_generation": 0,
             "entropy_mode": "off", "certified_only": False, "seeded_with_h743": False}
 
 # 在线源固定为 STM32H743（本工程只服务这一块板子）
@@ -191,6 +194,8 @@ def _offline_init(pool_dir, table, seg_bytes, reseed_bytes):
         drbg = ChaCha20DRBG(extra)
         _offline.update(on=True, drbg=drbg, pool=None, seg=None, err="",
                         generated=0, reseeds=0, reseed_misses=0, reseed_bytes=reseed_bytes,
+                        generated_total=0, reseeds_total=0, reseed_misses_total=0,
+                        reseed_generation=0,
                         entropy_mode=mode, certified_only=True,
                         seeded_with_h743=(mode != "os"))
         if mode == "file":
@@ -210,6 +215,8 @@ def _offline_init(pool_dir, table, seg_bytes, reseed_bytes):
     st = pool.status()
     _offline.update(on=True, drbg=drbg, pool=pool, seg=seg, err="",
                     generated=0, reseeds=0, reseed_misses=0, reseed_bytes=reseed_bytes,
+                    generated_total=0, reseeds_total=0, reseed_misses_total=0,
+                    reseed_generation=0,
                     entropy_mode=mode, certified_only=False, seeded_with_h743=bool(extra))
     print(f"[offline] 表 {st.get('table')} 段 #{seg}（剩余 {st.get('remaining')} 段），"
           f"指纹 {(st.get('sha256') or '')[:16]}…"
@@ -244,9 +251,12 @@ def _maybe_reseed():
             # 熵没攒够：保持原状态继续出数（DRBG 本身安全），但必须留下痕迹——
             # 否则"每 8192 字节重播种"悄悄变成"只播了一次"也看不出来。
             o["reseed_misses"] += 1
+            o["reseed_misses_total"] += 1
             return
         o["drbg"].reseed(extra)
         o["reseeds"] += 1
+        o["reseeds_total"] += 1
+        o["reseed_generation"] += 1
         o["generated"] = 0
 
 
@@ -366,6 +376,10 @@ class Handler(BaseHTTPRequestHandler):
                                     "reseeds": _offline["reseeds"],
                                     "reseed_misses": _offline["reseed_misses"],
                                     "reseed_bytes": _offline["reseed_bytes"],
+                                    "generated_total": _offline.get("generated_total", 0),
+                                    "reseeds_total": _offline.get("reseeds_total", 0),
+                                    "reseed_misses_total": _offline.get("reseed_misses_total", 0),
+                                    "reseed_generation": _offline.get("reseed_generation", 0),
                                     "certified_only": _offline["certified_only"],
                                     "seed_from": _offline["entropy_mode"]},
                            "entropy": ent}
@@ -399,6 +413,7 @@ class Handler(BaseHTTPRequestHandler):
                     with _drbg_lock:
                         out = _offline["drbg"].generate(n)
                         _offline["generated"] += n
+                        _offline["generated_total"] += n
                     _maybe_reseed()
                     self._send(200, out, "application/octet-stream")
                     return

@@ -71,6 +71,10 @@ def sample():
                                "reseed_misses": int(d.get("reseed_misses", 0)),
                                "reseed_bytes": int(d.get("reseed_bytes", 0) or 0),
                                "generated": int(j.get("generated", 0) or 0),
+                               "generated_total": int(d.get("generated_total", 0) or 0),
+                               "reseeds_total": int(d.get("reseeds_total", 0) or 0),
+                               "reseed_misses_total": int(d.get("reseed_misses_total", 0) or 0),
+                               "reseed_generation": int(d.get("reseed_generation", 0) or 0),
                                "seed_from": d.get("seed_from")}
     return rec
 

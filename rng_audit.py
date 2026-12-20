@@ -334,11 +334,19 @@ def run_audit_reseedlog(entries: list[dict], meta: dict) -> list[Finding]:
     def counters(e):
         od = e.get("offline_drbg")
         if od:
+            # 单调累计计数器优先（generated_total/reseeds_total/reseed_misses_total
+            # 永不清零，审计直接求差；旧日志没有这些字段时回退锯齿/分段值）
+            if "generated_total" in od:
+                return {"reseeds": int(od.get("reseeds_total", 0)),
+                        "misses": int(od.get("reseed_misses_total", 0)),
+                        "bytes": int(od.get("generated_total", 0)),
+                        "threshold": int(od.get("reseed_bytes", 0) or RESEED_BYTES_DEFAULT),
+                        "kind": "offline-drbg", "mono": True}
             return {"reseeds": int(od.get("reseeds", 0)),
                     "misses": int(od.get("reseed_misses", 0)),
                     "bytes": int(od.get("generated", 0)),
                     "threshold": int(od.get("reseed_bytes", 0) or RESEED_BYTES_DEFAULT),
-                    "kind": "offline-drbg"}
+                    "kind": "offline-drbg", "mono": False}
         w = e.get("whiten")
         if w:
             return {"reseeds": int(w.get("reseeds", 0)),
@@ -409,20 +417,27 @@ def run_audit_reseedlog(entries: list[dict], meta: dict) -> list[Finding]:
         # 每次重播种清零——所以用采样序列重建窗口内总产出：
         #   相邻样本 bytes 递增 → 正常累加；bytes 回落 → 之间发生过重播种，
         #   该段产出 = (threshold - 前值) + 后值）
-        total_est = 0
-        prev_bytes = None
-        for e in ups:
-            cc = counters(e)
-            if cc is None:
-                continue
-            b = cc["bytes"]
-            if prev_bytes is not None:
-                d = b - prev_bytes
-                if d >= 0:
-                    total_est += d
-                else:
-                    total_est += (thr - prev_bytes) + b
-            prev_bytes = b
+        if c0 is not None and c1 is not None and c0.get("mono") and c1.get("mono"):
+            # 单调累计：直接求差，不再猜测两次采样间发生了几次清零
+            total_est = max(0, c1["bytes"] - c0["bytes"])
+            src_desc = "单调累计差"
+        else:
+            # 旧日志回退：锯齿序列重建（generated 每次重播种清零）
+            total_est = 0
+            prev_bytes = None
+            for e in ups:
+                cc = counters(e)
+                if cc is None:
+                    continue
+                b = cc["bytes"]
+                if prev_bytes is not None:
+                    d = b - prev_bytes
+                    if d >= 0:
+                        total_est += d
+                    else:
+                        total_est += (thr - prev_bytes) + b
+                prev_bytes = b
+            src_desc = "锯齿重建"
         crossings = int(total_est // thr) if thr else 0
         ok = abs((d_reseeds + d_misses) - crossings) <= 1
         findings.append(_reseedlog_finding(
@@ -432,7 +447,7 @@ def run_audit_reseedlog(entries: list[dict], meta: dict) -> list[Finding]:
             f"穿越≈{crossings}, reseeds={d_reseeds}, misses={d_misses}",
             "|差|≤1 合格", ok,
             "MEDIUM" if not ok else "INFO",
-            f"估算产出 {total_est} 字节 / 阈值 {thr}"))
+            f"{src_desc}产出 {total_est} 字节 / 阈值 {thr}"))
 
         # RT-ENT：熵源侧拉取一致性（混流每次重播种 ≤44 字节熵；离线重播种每次 32 字节）
         if d_reseeds > 0:
@@ -1458,7 +1473,78 @@ def run_audit_reseed(data: bytes, meta: dict, alpha: float,
         f"{n_seg} 个世代 × {seg_bytes:,} 字节/段",
         "若不合格：世代号未参与种子派生，重启会重放同一条随机流。" if dup else ""))
     findings.extend(_reseed_segment_checks(segs, alpha))
+    findings.extend(_reseed_real_drbg_checks(data))
     return findings
+
+
+def _reseed_real_drbg_checks(data: bytes) -> list[Finding]:
+    """生产 DRBG 真实 reseed() 状态转移测试（不是统计模拟）。
+
+    直接实例化 slot/drbg_py.py 的 ChaCha20DRBG——在线混流（WhiteningStage）
+    与离线桥共用的**唯一**生产 DRBG 实现，跑真实「初始 → 生成 → reseed(新熵)
+    → 继续生成」序列。检验：
+      RS-REAL-DET   同输入确定性复算逐字节一致（可复现性）
+      RS-REAL-TRANS 重播种后状态 ≠ 不重播种继续（状态真的转移了）
+      RS-REAL-EXTRA 换一路新熵 → 产出不同（新熵真正进入 KDF）
+      RS-REAL-CTR   reseeds 计数 +1、内部 block counter 复位为 1
+    说明：固件只提供熵（无 DRBG），因此「Python↔固件逐字节交叉」不适用；
+    本项校验的是 PC 端唯一 DRBG 实现的确定性状态转移。"""
+    try:
+        from slot.drbg_py import ChaCha20DRBG
+    except Exception as e:                                    # 模块不可用：显式降级
+        return [Finding(
+            "RS-REAL", "重播种链", "生产 DRBG 真实 reseed 测试",
+            "实例化 slot.drbg_py.ChaCha20DRBG 跑真实 reseed 状态转移。",
+            "skip", f"import failed: {e}", "—", "WARN", "LOW",
+            "rng_audit 需在仓库根目录运行才能 import slot.drbg_py")]
+    out = []
+    seed_base = hashlib.sha256(b"reseed-layer-seed|" + data).digest()
+    seed = seed_base + hashlib.sha256(b"reseed-layer-nonce|" + data).digest()[:12]
+    e1 = hashlib.sha256(b"reseed-layer-extra1|" + data).digest()[:32]
+    e2 = hashlib.sha256(b"reseed-layer-extra2|" + data).digest()[:32]
+
+    d1 = ChaCha20DRBG(seed)
+    pre1 = d1.generate(48)
+    d1.reseed(e1)
+    ctr_after = d1.counter
+    n_reseeds = d1.reseeds
+    post1 = d1.generate(96)
+
+    ref = ChaCha20DRBG(seed)
+    ref.generate(48)
+    ref.reseed(e1)
+    post_ref = ref.generate(96)
+
+    cont = ChaCha20DRBG(seed)
+    cont.generate(48)
+    post_cont = cont.generate(96)
+
+    d2 = ChaCha20DRBG(seed)
+    d2.generate(48)
+    d2.reseed(e2)
+    post2 = d2.generate(96)
+
+    def mk(fid, name, ok, metric, rec):
+        return Finding(fid, "重播种链", name,
+                       "生产 ChaCha20DRBG 真实 reseed 序列的状态转移检验。",
+                       metric, "一致/不同 判定", "符合预期", "PASS" if ok else "FAIL",
+                       "HIGH" if not ok else "INFO", rec,
+                       "若不合格：生产 DRBG 的 reseed 状态转移实现有缺陷。" if not ok else "")
+
+    out.append(mk("RS-REAL-DET", "真实 reseed 确定性复算",
+                  post1 == post_ref, "逐字节一致" if post1 == post_ref else "不一致",
+                  "同种子+同操作序列的新实例产出必须逐字节复现"))
+    ok_trans = (post1 != post_cont) and (post1 != pre1)
+    out.append(mk("RS-REAL-TRANS", "重播种后状态转移",
+                  ok_trans, "已分离" if ok_trans else "未分离",
+                  "reseed 后输出必须不同于不重播种继续的输出"))
+    out.append(mk("RS-REAL-EXTRA", "新熵进入 KDF",
+                  post1 != post2, "e1/e2 产出不同" if post1 != post2 else "产出相同",
+                  "换一路外部熵重播种，后续输出必须不同"))
+    out.append(mk("RS-REAL-CTR", "reseed 计数与 counter 复位",
+                  n_reseeds == 1 and ctr_after == 1, f"reseeds={n_reseeds}, counter={ctr_after}",
+                  "reseed 后 reseeds 计数 +1，内部 block counter 复位为 1"))
+    return out
 
 
 def _reseed_segment_checks(segs: list[bytes], alpha: float) -> list[Finding]:
