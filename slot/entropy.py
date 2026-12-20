@@ -131,6 +131,31 @@ class H743Link:
             time.sleep(0.15)
         return False
 
+    def _stat_health(self, ser) -> tuple[bool, str]:
+        """读 $?STAT 判定健康门闩。返回 (是否健康, 描述)。
+
+        固件约定：PING 只表示"板子在线"；健康门闩=1 才表示自检通过且
+        运行期无不可恢复故障（门闩关闭时 $?RND 一律回 $!ERR）。
+        因此连接期必须读 STAT，做到 fail-closed：读不到 / 格式异常 /
+        门闩为 0，一律视为不健康，不向游戏提供随机字节。
+        """
+        try:
+            ser.reset_input_buffer()
+            ser.write(b"$?STAT\r\n")
+            line = ser.read_until(b"\r\n")
+        except Exception as e:
+            return False, f"$?STAT 读取出错: {e}"
+        if line.startswith(b"$!STAT,"):
+            parts = line.strip().split(b",")
+            if len(parts) >= 4 and parts[3].strip() == b"1":
+                return True, (f"自检 {parts[1].decode(errors='replace')}B / "
+                              f"错误 {parts[2].decode(errors='replace')} / 门闩开")
+            if len(parts) >= 4:
+                return False, (f"健康门闩关闭（自检失败或运行期故障，"
+                               f"STAT 应答 {line!r}）")
+            return False, f"STAT 应答格式异常: {line!r}"
+        return False, f"无 $!STAT 应答（固件过旧或异常）: {line!r}"
+
     def open(self) -> bool:
         """探测并打开；成功返回 True。失败不抛异常（由调用方退避重试）。
 
@@ -160,11 +185,17 @@ class H743Link:
                 continue
             try:
                 if self._ping(ser, self.ping_wait):
-                    self.ser, self.port = ser, dev
-                    self.last_error = ""
-                    self.log(f"[entropy] H743 RNG 就绪：{dev}（$!PONG 应答）")
-                    return True
-                self.last_error = f"{dev} 无 $!PONG 应答（不是 RNG 狗 / 未跑固件 / 在 bootloader）"
+                    healthy, why = self._stat_health(ser)
+                    if healthy:
+                        self.ser, self.port = ser, dev
+                        self.last_error = ""
+                        self.log(f"[entropy] H743 RNG 就绪：{dev}（$!PONG 应答，{why}）")
+                        return True
+                    # 板子在线但熵源不健康：绝不当作可用随机源
+                    self.last_error = f"{dev} 在线但不健康：{why}"
+                    self.log(f"[entropy] {self.last_error}")
+                else:
+                    self.last_error = f"{dev} 无 $!PONG 应答（不是 RNG 狗 / 未跑固件 / 在 bootloader）"
             except Exception as e:
                 self.last_error = f"{dev} 探测异常: {e}"
                 self.log(f"[entropy] {dev} 探测异常: {e}")
