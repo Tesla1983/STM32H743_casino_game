@@ -104,6 +104,48 @@ window.runIdbTests = async function () {
   var jMirror = JSON.parse(localStorage.getItem("slot_wallet_journal") || "[]");
   t("8c 镜像流水随事务更新", Array.isArray(jMirror) && jMirror.length > 0, "len=" + jMirror.length);
 
+  /* 10) 视图/镜像收口：seq 单调、旧快照不回退镜像、refresh 以权威账本为准 */
+  var snapA = await CC.IdbStore.open().then(function (s) { return s.snapshot(); });
+  t("10a 写事务递增 seq 且镜像 seq 同步",
+    snapA.seq > 0 && Number(localStorage.getItem("slot_wallet_seq")) === snapA.seq,
+    "idb=" + snapA.seq + " mirror=" + localStorage.getItem("slot_wallet_seq"));
+  await w.adjust(10, "TEST");                    /* 新事务：seq+1，镜像前进 */
+  w._mirrorFrom(snapA);                          /* 拿旧快照回写：必须被 seq 守卫拦下 */
+  t("10b 旧快照不回退镜像", w.balance() === 1760 && Number(localStorage.getItem("slot_wallet_seq")) > snapA.seq,
+    "bal=" + w.balance() + " seq=" + localStorage.getItem("slot_wallet_seq"));
+  localStorage.setItem("slot_credits", "1");     /* 模拟镜像落后/被篡改 */
+  localStorage.setItem("slot_wallet_seq", "0");
+  var rb = await w.refresh();                    /* 从权威账本恢复镜像 */
+  t("10c refresh 以 IDB 权威为准恢复镜像", rb.credits === 1760 && w.balance() === 1760, rb.credits + "/" + w.balance());
+
+  /* 11) 跨标签页：另一个标签页改账本 → 本页 subscribe 收到广播并 refresh 到权威余额 */
+  if (typeof BroadcastChannel === "undefined") {
+    t("11 跨标签页广播（无 BroadcastChannel，跳过）", true, "skip");
+  } else {
+    localStorage.setItem("peer_seen", "");
+    var peer = window.open("wallet_idb_peer.html", "_blank");
+    var peerReady = false;
+    for (var k = 0; k < 50 && !peerReady; k++) {
+      await new Promise(function (r) { setTimeout(r, 100); });
+      try { peerReady = !!(peer && peer.__peerReady); } catch (e) {}
+    }
+    t("11a 第二个标签页就绪", peerReady, "");
+    var beforePeer = localStorage.getItem("peer_seen") || "";
+    await w.adjust(5, "TEST");                   /* 本页提交 → 广播给 peer */
+    var seen = "";
+    for (var j = 0; j < 50; j++) {
+      await new Promise(function (r) { setTimeout(r, 100); });
+      seen = localStorage.getItem("peer_seen") || "";
+      if (seen && seen !== beforePeer) break;
+    }
+    var parsed = [];
+    try { parsed = JSON.parse(seen || "[]"); } catch (e) {}
+    var last = parsed.length ? parsed[parsed.length - 1] : null;
+    t("11b 跨标签页广播后 peer 刷新到权威余额", !!last && last.credits === w.balance(),
+      JSON.stringify(last) + " local=" + w.balance());
+    try { peer && peer.close(); } catch (e) {}
+  }
+
   /* 9) 全输后无遗留 PENDING（属于 dice 的） */
   var txs = (await CC.IdbStore.open().then(function (s) { return s.snapshot(); })).txns;
   var pendDice = txs.filter(function (x) { return x.game === "dice" && x.status === "PENDING"; }).length;

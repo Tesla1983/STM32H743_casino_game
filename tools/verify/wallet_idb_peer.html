@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="zh">
+<meta charset="utf-8">
+<title>casino wallet — 跨标签页广播对端</title>
+<body>
+<script src="../../core/idb_store.js"></script>
+<script src="../../core/wallet.js"></script>
+<script>
+/* 由 wallet_idb_test.html 用 window.open 打开：只订阅广播，收到后把权威余额写到
+   localStorage["peer_seen"] 供对端断言（验证 BroadcastChannel → refresh 链路）。 */
+window.__seen = [];
+var w = new CasinoCore.Wallet("peer");
+w.ready.then(function () {
+  if (w.subscribe) {
+    w.subscribe(function (b, m) {
+      window.__seen.push({ credits: b.credits, seq: m && m.seq });
+      try { localStorage.setItem("peer_seen", JSON.stringify(window.__seen)); } catch (e) {}
+    });
+  }
+  window.__peerReady = true;
+});
+</script>
+</body>
+</html>

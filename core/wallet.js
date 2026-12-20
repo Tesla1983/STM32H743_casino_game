@@ -33,6 +33,35 @@ window.CasinoCore = window.CasinoCore || {};
 
   var JKEY = "slot_wallet_journal";
   var JCAP = 200;
+  var SEQ_KEY = "slot_wallet_seq";       /* 镜像对应账本序号：防旧快照回写覆盖新镜像 */
+
+  /* 跨标签页通知：本页账本提交成功后广播，别的标签页收到后从权威账本 refresh()
+     再刷新视图。storage 事件只是兜底（镜像写失败/冻结丢失时仍能靠广播补上）。 */
+  var _bc = null, _subs = [];
+  function ensureBC() {
+    if (_bc) return _bc;
+    if (typeof window === "undefined" || typeof window.document === "undefined") return null;
+    if (typeof BroadcastChannel === "undefined") return null;
+    try {
+      _bc = new BroadcastChannel("casino_wallet");
+      _bc.onmessage = function (ev) {
+        var m = ev.data || {};
+        if (m.type !== "wallet") return;
+        _subs.slice().forEach(function (s) {
+          s.w.refresh().then(function (b) { try { s.fn(b, m); } catch (e) {} });
+        });
+      };
+    } catch (e) { _bc = null; }
+    return _bc;
+  }
+  function notifyOthers(game, snap) {
+    var bc = ensureBC();
+    if (!bc) return;
+    try {
+      bc.postMessage({ type: "wallet", game: game,
+                       credits: snap && snap.credits, card: snap && snap.card, seq: snap && snap.seq });
+    } catch (e) {}
+  }
 
   function uid() {
     return "w" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -97,9 +126,16 @@ window.CasinoCore = window.CasinoCore || {};
   };
 
   Wallet.prototype._mirrorFrom = function (snap) {
-    save(this.creditsKey, snap.credits);
-    if (snap.card !== undefined) save(this.cardKey, snap.card);
-    try { localStorage.setItem(JKEY, JSON.stringify((snap.log || []).slice(-JCAP))); } catch (e) {}
+    if (snap.seq != null) {
+      var curSeq = loadNum(SEQ_KEY, 0);
+      if (snap.seq < curSeq) return;          /* 旧快照：不得回退镜像 */
+      save(SEQ_KEY, snap.seq);
+    }
+    save(this.creditsKey, Math.max(0, Math.floor(snap.credits || 0)));
+    if (snap.card !== undefined) save(this.cardKey, Math.max(0, Math.floor(snap.card || 0)));
+    if (Array.isArray(snap.log)) {
+      try { localStorage.setItem(JKEY, JSON.stringify(snap.log.slice(-JCAP))); } catch (e) {}
+    }
   };
 
   /* 银行卡余额（同步读镜像） */
@@ -107,13 +143,44 @@ window.CasinoCore = window.CasinoCore || {};
     return Math.max(0, Math.floor(loadNum(this.cardKey, 0)));
   };
 
-  /* IDB 事务成功后刷新镜像，再解析出操作结果 */
+  /* IDB 事务成功后刷新镜像并广播给别的标签页，再解析出操作结果 */
   Wallet.prototype._afterIdb = function (res) {
     var self = this;
     return this._store.snapshot().then(function (snap) {
       self._mirrorFrom(snap);
+      notifyOthers(self.game, snap);
       return res;
     });
+  };
+
+  Wallet.prototype._notifyLegacy = function () {
+    notifyOthers(this.game, { credits: this.balance(), card: this.cardBalance() });
+  };
+
+  /* 从权威账本刷新镜像与余额视图（视图刷新统一入口；不会回退镜像） */
+  Wallet.prototype.refresh = function () {
+    var self = this;
+    return this.ready.then(function () {
+      if (self.backend === "idb" && self._store) {
+        return self._store.balances().then(function (b) {
+          self._mirrorFrom(b);
+          return { credits: self.balance(), card: self.cardBalance() };
+        });
+      }
+      return { credits: self.balance(), card: self.cardBalance() };
+    }).catch(function () {
+      return { credits: self.balance(), card: self.cardBalance() };
+    });
+  };
+
+  /* 订阅「别的标签页改了账本」：fn(balances, msg)；本页自身提交不会回调本页 */
+  Wallet.prototype.subscribe = function (fn) {
+    if (typeof fn !== "function") return;
+    if (!ensureBC()) return;
+    for (var i = 0; i < _subs.length; i++) {
+      if (_subs[i].w === this && _subs[i].fn === fn) return;
+    }
+    _subs.push({ w: this, fn: fn });
   };
 
   function idOf(tx) {
@@ -133,7 +200,7 @@ window.CasinoCore = window.CasinoCore || {};
           return self._afterIdb(r).then(function () { return r.ok ? r.txn : null; });
         });
       }
-      return Promise.resolve(self._legacyBet(amount));
+      var _r = self._legacyBet(amount); self._notifyLegacy(); return Promise.resolve(_r);
     });
   };
 
@@ -147,7 +214,7 @@ window.CasinoCore = window.CasinoCore || {};
           return self._afterIdb(r).then(function () { return r.ok ? r.txn : null; });
         });
       }
-      return Promise.resolve(self._legacyStake(amount));
+      var _r = self._legacyStake(amount); self._notifyLegacy(); return Promise.resolve(_r);
     });
   };
 
@@ -165,7 +232,7 @@ window.CasinoCore = window.CasinoCore || {};
           });
         });
       }
-      return Promise.resolve(self._legacySettle(tx, payout));
+      var _r = self._legacySettle(tx, payout); self._notifyLegacy(); return Promise.resolve(_r);
     });
   };
 
@@ -186,7 +253,7 @@ window.CasinoCore = window.CasinoCore || {};
           });
         });
       }
-      return Promise.resolve(self._legacyRefund(tx));
+      var _r = self._legacyRefund(tx); self._notifyLegacy(); return Promise.resolve(_r);
     });
   };
 
@@ -204,7 +271,7 @@ window.CasinoCore = window.CasinoCore || {};
           return self._afterIdb(r).then(function () { return self.balance(); });
         });
       }
-      return Promise.resolve(self._legacyCloseRound(ids, totalReturn));
+      var _r = self._legacyCloseRound(ids, totalReturn); self._notifyLegacy(); return Promise.resolve(_r);
     });
   };
 
@@ -217,7 +284,7 @@ window.CasinoCore = window.CasinoCore || {};
           return self._afterIdb(r).then(function () { return r.count; });
         });
       }
-      return Promise.resolve(self._legacyRecover(opt));
+      var _r = self._legacyRecover(opt); self._notifyLegacy(); return Promise.resolve(_r);
     });
   };
 
@@ -241,7 +308,7 @@ window.CasinoCore = window.CasinoCore || {};
           return self._afterIdb(r).then(function () { return self.balance(); });
         });
       }
-      return Promise.resolve(self._legacyAdjust(delta));
+      var _r = self._legacyAdjust(delta); self._notifyLegacy(); return Promise.resolve(_r);
     });
   };
 
@@ -255,7 +322,7 @@ window.CasinoCore = window.CasinoCore || {};
           return self._afterIdb(r).then(function () { return self.balance(); });
         });
       }
-      return Promise.resolve(self._legacySetTo(target));
+      var _r = self._legacySetTo(target); self._notifyLegacy(); return Promise.resolve(_r);
     });
   };
 
@@ -271,7 +338,7 @@ window.CasinoCore = window.CasinoCore || {};
           });
         });
       }
-      return Promise.resolve(self._legacyTransferCard(dir, amount));
+      var _r = self._legacyTransferCard(dir, amount); self._notifyLegacy(); return Promise.resolve(_r);
     });
   };
 

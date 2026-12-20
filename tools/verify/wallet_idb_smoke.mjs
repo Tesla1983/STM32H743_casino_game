@@ -12,7 +12,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const profile = mkdtempSync(join(tmpdir(), "idb-smoke-"));
 const edge = spawn(EDGE, [
   "--headless", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
-  "--disable-dev-shm-usage", "--no-first-run", "--disable-extensions",
+  "--disable-dev-shm-usage", "--no-first-run", "--disable-extensions", "--disable-popup-blocking",
   `--remote-debugging-port=${DBG}`, `--user-data-dir=${profile}`,
   "--window-size=1200,900", "about:blank",
 ], { stdio: ["ignore", "ignore", "pipe"] });

@@ -2515,16 +2515,25 @@
     }
     return changed;
   }
+  /* 视图收口：无论走 storage 兜底还是跨页广播，都先从权威账本 refresh() 再刷视图 */
+  function refreshWalletView(){
+    return wallet.refresh().then(function () {
+      if (syncWalletFromStore()) updateHUD();
+    }).catch(function () {
+      if (syncWalletFromStore()) updateHUD();
+    });
+  }
   window.addEventListener("storage", function(ev){
     if (!ev || !ev.key) return;
     if (ev.key !== LS_CREDITS && ev.key !== LS_CARD && ev.key !== LS_PROFIT && ev.key !== LS_BROKE) return;
-    if (syncWalletFromStore()) updateHUD();
+    refreshWalletView();
   });
   // 切回本标签页时补一次（storage 事件偶尔会丢，比如标签页被冻结期间）
   document.addEventListener("visibilitychange", function(){
     if (document.visibilityState !== "visible") return;
-    if (syncWalletFromStore()) updateHUD();
+    refreshWalletView();
   });
+  if (wallet.subscribe) wallet.subscribe(function () { refreshWalletView(); });
   var jackpotValEl = document.getElementById("jackpotVal");
   var jackpotCardEl = document.getElementById("jackpotCard");
   var jpReels = [];

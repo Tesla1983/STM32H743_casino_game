@@ -3699,19 +3699,31 @@
     }
     return changed;
   }
+  /* 视图收口：无论走 storage 兜底还是跨页广播，都先从权威账本 refresh() 再刷视图 */
+  function refreshWalletView(){
+    return wallet.refresh().then(function () {
+      if (syncWalletFromStore()){
+        updateHUD();
+        if (!dealing) checkBroke();
+      }
+    }).catch(function () {
+      if (syncWalletFromStore()){
+        updateHUD();
+        if (!dealing) checkBroke();
+      }
+    });
+  }
   window.addEventListener("storage", function(ev){
     if (!ev || !ev.key) return;
     if (ev.key !== LS.credits && ev.key !== LS.card && ev.key !== LS.peak && ev.key !== LS.broke) return;
-    if (syncWalletFromStore()){
-      updateHUD();
-      if (!dealing) checkBroke();
-    }
+    refreshWalletView();
   });
   // 切回本标签页时补一次（storage 事件偶尔会丢，比如标签页被冻结期间）
   document.addEventListener("visibilitychange", function(){
     if (document.visibilityState !== "visible" || dealing) return;
-    if (syncWalletFromStore()) updateHUD();
+    refreshWalletView();
   });
+  if (wallet.subscribe) wallet.subscribe(function () { refreshWalletView(); });
 
   /* =====================================================================
    *  初始化

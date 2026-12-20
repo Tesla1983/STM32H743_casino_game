@@ -1308,6 +1308,24 @@
   }).then(function (rec) {
     if (rec){ credits = wallet.balance(); if (typeof updateHUD === "function") updateHUD(); }
   });
+  /* 视图收口：别的标签页改了账本 → 先从权威账本 refresh() 再刷视图。
+     storage 事件是镜像回写兜底；BroadcastChannel 广播即时到达（丢事件也能补上）。 */
+  function refreshWalletView(){
+    return wallet.refresh().then(function () {
+      var c = wallet.balance();
+      if (c !== credits){ credits = c; if (typeof updateHUD === "function" && !rolling) updateHUD(); }
+    }).catch(function () {});
+  }
+  window.addEventListener("storage", function (ev) {
+    if (!ev || !ev.key) return;
+    if (ev.key !== LS.credits && ev.key !== LS.card) return;
+    refreshWalletView();
+  });
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState !== "visible") return;
+    refreshWalletView();
+  });
+  if (wallet.subscribe) wallet.subscribe(function () { refreshWalletView(); });
   var bet = {};
   SPOT_KEYS.forEach(function(k){ bet[k] = 0; });
   var chipIdx = 1;                 // 默认 25

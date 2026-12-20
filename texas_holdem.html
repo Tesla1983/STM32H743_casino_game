@@ -2715,16 +2715,25 @@
   document.getElementById("actAllin").addEventListener("click", function(e){ humanAct("allin"); });
 
   /* ---------------- 全局钱包跨页同步 ---------------- */
+  /* 视图收口：无论走 storage 兜底还是跨页广播，都先从权威账本 refresh() 再刷视图 */
+  function refreshWalletView(evKey){
+    return wallet.refresh().then(function () {
+      var r = syncWalletFromStore();
+      renderAll();
+      if (r.changed){ setHint("msg.walletSync", null, { kind:"conflict" }); logEvent("wallet", "msg.walletSync", { key: evKey || "ledger", busy:G.busy }); }
+    }).catch(function () {
+      if (syncWalletFromStore().changed) renderAll();
+    });
+  }
   window.addEventListener("storage", function(ev){
     if (!ev || !ev.key || WALLET_KEYS.indexOf(ev.key) < 0) return;
-    var r = syncWalletFromStore();
-    renderAll();
-    if (r.changed){ setHint("msg.walletSync", null, { kind:"conflict" }); logEvent("wallet", "msg.walletSync", { key:ev.key, busy:G.busy }); }
+    refreshWalletView(ev.key);
   });
   document.addEventListener("visibilitychange", function(){
     if (document.visibilityState !== "visible" || G.busy) return;
-    if (syncWalletFromStore().changed) renderAll();
+    refreshWalletView();
   });
+  if (wallet.subscribe) wallet.subscribe(function () { refreshWalletView(); });
 
   function applyLang(lang){
     curLang = lang;

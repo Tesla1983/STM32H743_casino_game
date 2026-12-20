@@ -63,6 +63,14 @@ window.CasinoCore = window.CasinoCore || {};
     this.db = db;
   }
 
+  /* 每个写事务把全局序号 accounts["seq"] +1：localStorage 镜像回写据此判新旧，
+     防止「较慢的旧快照」覆盖掉「较新的镜像」（跨标签页并发的经典回退竞态）。 */
+  function nextSeq(acc) {
+    acc.get("seq").onsuccess = function (e) {
+      acc.put(Math.max(0, Math.floor(e.target.result || 0)) + 1, "seq");
+    };
+  }
+
   /* 下注扣款：事务内校验余额 → 扣款 + 记 PENDING BET（原子） */
   Store.prototype.bet = function (amount, game) {
     amount = Math.floor(amount);
@@ -70,6 +78,7 @@ window.CasinoCore = window.CasinoCore || {};
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
+      nextSeq(acc);
       var result = null;
       tx.oncomplete = function () { resolve(result); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
@@ -95,6 +104,7 @@ window.CasinoCore = window.CasinoCore || {};
       if (!(amount > 0)) { resolve({ ok: false, balance: 0 }); return; }
       var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
+      nextSeq(acc);
       var result = null;
       tx.oncomplete = function () { resolve(result); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
@@ -116,6 +126,7 @@ window.CasinoCore = window.CasinoCore || {};
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
+      nextSeq(acc);
       var result = null;
       tx.oncomplete = function () { resolve(result); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
@@ -142,6 +153,7 @@ window.CasinoCore = window.CasinoCore || {};
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
+      nextSeq(acc);
       var result = null;
       tx.oncomplete = function () { resolve(result); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
@@ -171,6 +183,7 @@ window.CasinoCore = window.CasinoCore || {};
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
+      nextSeq(acc);
       var result = null;
       tx.oncomplete = function () { resolve(result); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
@@ -209,6 +222,7 @@ window.CasinoCore = window.CasinoCore || {};
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
+      nextSeq(acc);
       var result = null;
       tx.oncomplete = function () { resolve(result); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
@@ -254,7 +268,10 @@ window.CasinoCore = window.CasinoCore || {};
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts", "txns", "log"], "readonly");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
-      var out = { credits: 0, card: 0, txns: [], log: [] };
+      var out = { credits: 0, card: 0, seq: 0, txns: [], log: [] };
+      acc.get("seq").onsuccess = function (e) {
+        out.seq = Math.max(0, Math.floor(e.target.result || 0));
+      };
       acc.get("credits").onsuccess = function (e) {
         out.credits = Math.max(0, Math.floor(e.target.result || 0));
       };
@@ -271,12 +288,34 @@ window.CasinoCore = window.CasinoCore || {};
     });
   };
 
+  /* 轻量余额读取（视图刷新用）：只读 accounts，不搬全量流水 */
+  Store.prototype.balances = function () {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["accounts"], "readonly");
+      var acc = tx.objectStore("accounts");
+      var out = { credits: 0, card: 0, seq: 0 };
+      acc.get("credits").onsuccess = function (e) {
+        out.credits = Math.max(0, Math.floor(e.target.result || 0));
+      };
+      acc.get("card").onsuccess = function (e) {
+        out.card = Math.max(0, Math.floor(e.target.result || 0));
+      };
+      acc.get("seq").onsuccess = function (e) {
+        out.seq = Math.max(0, Math.floor(e.target.result || 0));
+      };
+      tx.oncomplete = function () { resolve(out); };
+      tx.onerror = function () { reject(tx.error || new Error("balances error")); };
+    });
+  };
+
   /* 首次运行引导：IDB 还没有余额记录时，用镜像/页面初值播种（各账户独立判断） */
   Store.prototype.bootstrap = function (seedCredits, seedCard) {
     var self = this;
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts"], "readwrite");
       var acc = tx.objectStore("accounts");
+      nextSeq(acc);
       tx.oncomplete = function () { resolve(true); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("bootstrap failed")); };
       acc.get("credits").onsuccess = function (e) {
@@ -300,6 +339,7 @@ window.CasinoCore = window.CasinoCore || {};
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts", "log"], "readwrite");
       var acc = tx.objectStore("accounts"), log = tx.objectStore("log");
+      nextSeq(acc);
       var result = null;
       tx.oncomplete = function () { resolve(result); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("adjust failed")); };
@@ -322,6 +362,7 @@ window.CasinoCore = window.CasinoCore || {};
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts", "log"], "readwrite");
       var acc = tx.objectStore("accounts"), log = tx.objectStore("log");
+      nextSeq(acc);
       var result = null;
       tx.oncomplete = function () { resolve(result); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("setTo failed")); };
@@ -341,6 +382,7 @@ window.CasinoCore = window.CasinoCore || {};
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts", "log"], "readwrite");
       var acc = tx.objectStore("accounts"), log = tx.objectStore("log");
+      nextSeq(acc);
       var result = null;
       tx.oncomplete = function () { resolve(result); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("transfer failed")); };
