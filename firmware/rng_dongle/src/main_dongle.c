@@ -215,6 +215,17 @@ int main(void)
             g_usart_rx_sta = 0;
             send_stat();
         }
+#ifdef RNG_FAULT_INJECTION
+        else if (len >= 6 && strncmp(line, "$?FI,", 5) == 0)
+        {
+            g_usart_rx_sta = 0;
+            uint8_t code = (uint8_t)(line[5] - '0');
+            rng_service_fi(code);
+            char ack[] = "$!FI, \r\n";              /* 回显注入码，主机据此确认 */
+            ack[5] = (char)('0' + code);
+            uart1_send_str(ack);
+        }
+#endif
         else
         {
             rng_service_poll();   /* 内部会消费该行（清 g_usart_rx_sta） */

@@ -38,6 +38,16 @@ uint8_t rng_service_healthy(void);
 /* 主动进入 FAULT（保留给上层扩展：如未来加入的周期性健康检测）。 */
 void rng_service_fault(void);
 
+#ifdef RNG_FAULT_INJECTION
+/* 故障注入钩子（仅测试构建启用，CMake -DRNG_FAULT_INJECTION=1）：
+ *   1 = 下一次取数注入失败（门闩关闭，验证 fail-safe）
+ *   2 = 重跑开机自检并重开门闩
+ *   3 = 关 RNGEN（真实硬件停摆：取数路径应自己撞死并关门闩）
+ *   4 = 开 RNGEN + 重跑自检（模拟故障排除后恢复）
+ * 串口入口：$?FI,<n> → $!FI,<n>。生产构建不含此命令。 */
+void rng_service_fi(uint8_t code);
+#endif
+
 /* 在 main 循环里轮询 USART1 命令（$?RND,<n> / $?PING），并回送响应。 */
 void rng_service_poll(void);
 

@@ -195,9 +195,15 @@ static int rng_bytes_raw(uint8_t *out, uint32_t n)
  * 填充 out[0..n) 为硬件真随机字节（对外接口，带健康门闩）。
  * 门闩未开（自检失败 / 已 FAULT）时直接返回 -1，不吐出任何字节。
  * ------------------------------------------------------------------------- */
+#ifdef RNG_FAULT_INJECTION
+static volatile uint8_t s_fi_fail_next = 0;
+#endif
 int rng_service_bytes(uint8_t *out, uint32_t n)
 {
     if (!s_healthy) return -1;
+#ifdef RNG_FAULT_INJECTION
+    if (s_fi_fail_next) { s_fi_fail_next = 0; s_healthy = 0; return -1; }
+#endif
     if (rng_bytes_raw(out, n) != 0)
     {
         s_healthy = 0;                            /* 不可恢复故障 → 进入 FAULT */
@@ -205,6 +211,21 @@ int rng_service_bytes(uint8_t *out, uint32_t n)
     }
     return 0;
 }
+
+#ifdef RNG_FAULT_INJECTION
+/* 故障注入钩子：见 rng_service.h 的语义说明。仅测试构建存在。 */
+void rng_service_fi(uint8_t code)
+{
+    switch (code)
+    {
+    case 1: s_fi_fail_next = 1; break;
+    case 2: rng_service_selfcheck(); break;                    /* 重自检，通过则门闩重开 */
+    case 3: RNG->CR &= ~RNG_CR_RNGEN; break;                   /* 真实硬件停摆 */
+    case 4: RNG->CR |= RNG_CR_RNGEN; rng_service_selfcheck(); break;
+    default: break;
+    }
+}
+#endif
 
 /* ---------------------------------------------------------------------------
  * 开机自检：512 字节样本，三项检查

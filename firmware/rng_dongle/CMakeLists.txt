@@ -56,6 +56,11 @@ set(TP "${ROOT}/third_party")
 add_compile_options(-O2 -Wall -Wno-unused-parameter)
 add_compile_definitions(USE_HAL_DRIVER STM32H743xx)
 
+option(RNG_FAULT_INJECTION "编译进 $?FI 故障注入钩子（仅测试构建，生产保持 OFF）" OFF)
+if(RNG_FAULT_INJECTION)
+    add_compile_definitions(RNG_FAULT_INJECTION=1)
+endif()
+
 include_directories(
 	${CMAKE_CURRENT_SOURCE_DIR}/include      # 垫片优先：SYSTEM/usart/usart.h
 	${ROOT}/src                              # rng_service.h / stm32h7xx_hal_conf.h
