@@ -1393,6 +1393,7 @@
 
 <script src="core/idb_store.js"></script>
 <script src="core/wallet.js"></script>
+<script src="engines/slot_engine.js"></script>
 <script>
 (function(){
   "use strict";
@@ -1404,51 +1405,16 @@
    *  - 9 条 payline，wild 百搭，scatter 任意位置触发免费转
    *  这些常量与 rtp_sim.py 保持一致，RTP 由该脚本标定到 ~95%
    * ===================================================================== */
-  var WILD = "wild", SCAT = "scatter";
-  var SYM_ORDER = ["seven","diamond","bell","bar","cherry","lemon","star","wild","scatter"];
-
-  // 每轮 64 格、各符号数量（总数须=64）。越靠右 7 略多 -> 制造"差一点"的悬念。
-  var REEL_COUNTS = [
-    {seven:2,diamond:3,bell:4,bar:6,cherry:15,lemon:16,star:14,wild:2,scatter:2},
-    {seven:2,diamond:3,bell:5,bar:7,cherry:14,lemon:15,star:13,wild:3,scatter:2},
-    {seven:3,diamond:4,bell:5,bar:7,cherry:14,lemon:14,star:12,wild:3,scatter:2},
-    {seven:2,diamond:3,bell:5,bar:7,cherry:14,lemon:15,star:14,wild:2,scatter:2},
-    {seven:3,diamond:4,bell:6,bar:8,cherry:14,lemon:14,star:12,wild:1,scatter:2}
-  ];
-
-  // 确定性地把 COUNTS 铺成 64 格条带（与 Python 端算法一致）
-  // 旧实现按 idx 顺序写 (idx*13 + k*7)%64，后写覆盖先写 -> seven/diamond 被 star 整片吃掉。
-  // 现改为：先展开成 64 格多重集，再用与 64 互质的步长 31 均匀落位（i*31 mod 64 是全排列），
-  // 保证每格恰好落一个符号、无覆盖，实际条带严格等于 REEL_COUNTS。
-  function buildReel(counts){
-    var bag = [];
-    SYM_ORDER.forEach(function(sym){
-      var n = counts[sym] || 0;
-      for (var i=0;i<n;i++) bag.push(sym);
-    });
-    var STEP = 31;                       // gcd(31,64)=1 -> 均匀铺满 64 格且不重叠
-    var strip = new Array(64);
-    for (var i=0;i<64;i++) strip[i] = bag[(i*STEP) % 64];
-    return strip;
-  }
-  var REELS = REEL_COUNTS.map(buildReel);
-
-  // 每条线 = 5 个滚轮各自取哪一行(0=上,1=中,2=下)
-  var LINES = [
-    [1,1,1,1,1],[0,0,0,0,0],[2,2,2,2,2],
-    [0,1,2,1,0],[2,1,0,1,2],
-    [0,0,1,2,2],[2,2,1,0,0],
-    [1,0,0,0,1],[1,2,2,2,1]
-  ];
-  var LINES_N = LINES.length;
-
-  // 每条线 3/4/5 连的赔率（× betPerLine）；7 最稀有赔最高。
-  // 2026-11 加入「扩展 WILD」后重新标定（赔率整体下调，RTP 拉回 ~93.8%）；与 rtp_sim.py 保持一致。
-  var PAY = {
-    seven:[31,118,590], diamond:[14,58,295], bell:[11,31,118],
-    bar:[7,17,90], cherry:[7,14,58], lemon:[3,11,47], star:[3,11,47]
-  };
-  var SCAT_PAY = {3:2, 4:9, 5:46};   // × 总 bet
+  /* =====================================================================
+   * 老虎机核心已抽出为 engines/slot_engine.js（CasinoCore.slot，纯函数可测）。
+   * 页面只保留别名委托与 UI 相关常量；常量与 rtp_sim.py 逐字一致。
+   * ===================================================================== */
+  var WILD = CasinoCore.slot.WILD, SCAT = CasinoCore.slot.SCAT;
+  var REELS = CasinoCore.slot.REELS;
+  var LINES = CasinoCore.slot.LINES;
+  var LINES_N = CasinoCore.slot.LINES_N;
+  var PAY = CasinoCore.slot.PAY;
+  var SCAT_PAY = CasinoCore.slot.SCAT_PAY;
   var FREE_TRIGGER = 15;             // 3+ scatter -> 15 次免费转（真机常见 10~15）
   var FREE_MULT = 3;                 // 免费转期间线奖 ×3（真机常见 2~5 倍乘数）
 
@@ -3360,65 +3326,20 @@
   }
 
   // 由停位算出 3×5 网格 grid[row][reel]
-  function gridFrom(pos){
-    var g = [[],[],[]];
-    for (var r=0;r<3;r++){
-      for (var i=0;i<5;i++){
-        g[r][i] = REELS[i][((pos[i] - (1-r)) % 64 + 64) % 64]; // r=1->pos, r=0->pos-1, r=2->pos+1
-      }
-    }
-    return g;
-  }
+  function gridFrom(pos){ return CasinoCore.slot.gridFrom(pos); }
 
   /* ---------------- 派彩 ---------------- */
   // 一条线：从滚轮0向右连续匹配，wild 百搭
-  function evalLine(g, line){
-    var target = null, matched = 0;
-    for (var i=0;i<5;i++){
-      var s = g[line[i]][i];
-      if (s === WILD){ matched++; }
-      else if (s === SCAT){ break; }    // scatter 不参与 payline，只在任意位置触发免费转
-      else if (target === null){ target = s; matched++; }
-      else if (s === target){ matched++; }
-      else break;
-    }
-    if (matched >= 3){
-      var sym = (target === null) ? "seven" : target;   // 全 wild 按最高赔
-      return PAY[sym][matched-3] * betPerLine();
-    }
-    return 0;
-  }
+  function evalLine(g, line){ return CasinoCore.slot.evalLine(g, line, betPerLine()); }
 
   // 扩展 WILD：仅「中间三列的中行」出现 WILD 时，整列（除 SCATTER 外）视为 WILD。
   // 收窄到中行+中间列，是为了避免 WILD 太常见导致整列扩展把 RTP 顶穿（已按此重新标定赔率）。
   // 只影响评估用的网格，不改动原始停位/散财计数；显示层另用 applyExpandedWildDisplay 同步。
-  function expandWilds(g){
-    var e = [[],[],[]];
-    for (var i=0;i<5;i++){
-      var hasWild = (i >= 1 && i <= 3) && (g[1][i] === WILD);
-      for (var r2=0;r2<3;r2++){
-        e[r2][i] = (hasWild && g[r2][i] !== SCAT) ? WILD : g[r2][i];
-      }
-    }
-    return e;
-  }
+  function expandWilds(g){ return CasinoCore.slot.expandWilds(g); }
   function evaluate(pos){
-    var g = expandWilds(gridFrom(pos));
-    var N = activeLines();              // 只结算前 N 条激活线
-    var total = 0, winLines = [];
-    for (var li=0; li<N; li++){
-      var w = evalLine(g, LINES[li]);
-      if (w > 0){ total += w; winLines.push(li); }
-    }
-    // scatter：任意位置出现 ≥3 个
-    var scat = 0;
-    for (var r=0;r<3;r++) for (var i=0;i<5;i++) if (g[r][i] === SCAT) scat++;
-    var scatWin = 0;
-    if (scat >= 3){
-      scatWin = (SCAT_PAY[scat] || SCAT_PAY[5]) * betVal();
-      total += scatWin;
-    }
-    return { total: total, winLines: winLines, scat: scat, scatWin: scatWin };
+    return CasinoCore.slot.evaluate(pos, {
+      betPerLine: betPerLine(), betVal: betVal(), activeLines: activeLines()
+    });
   }
 
   /* ---------------- payline 连线 ---------------- */
