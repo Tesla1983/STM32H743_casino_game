@@ -18,7 +18,8 @@
     GET /status    -> {"ok":true,"port":"H743:COMx","buffered":N,"err":"",
                        "source":"h743","reconnects":0,"last_data_age":0.0,
                        "entropy":{...}, "whiten":null, "drbg":{...}}
-    所有响应带 Access-Control-Allow-Origin: *（页面与桥不同端口，需 CORS）
+    CORS: 仅允许本机来源（127.0.0.1/localhost 端口 8788~8807）、file://（Origin=null）
+          与无 Origin 的本机脚本；其余来源 403。见 _origin_ok() 实现。
 
 原理（在线）: 按 CH340 VID:PID 认板 -> `$?PING` 探测 -> 后台线程持续 `$?RND,512`
       取字节填环形缓冲 -> HTTP 从缓冲取。断链按指数退避重连，插上即自动上线。

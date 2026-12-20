@@ -48,6 +48,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: 敏感文件门禁（原始熵/种子池状态/审计流水不得入库）
+        run: |
+          bad=$(git ls-files | grep -E 'h743_entropy\.json|\.state$|seedpool_state|seedpool_audit|seedpool_.*\.bin|^snapshots/|^audit_|reseed_runtime\.jsonl' || true)
+          if [ -n "$bad" ]; then
+            echo "检测到敏感文件入库:"; echo "$bad"; exit 1
+          fi
+          echo "敏感文件门禁通过（0 个入库）"
       - name: 语法检查
         run: |
           python -m py_compile rng_audit.py trng_server.py start_casino.py \
