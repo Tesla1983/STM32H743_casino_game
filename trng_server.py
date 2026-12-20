@@ -39,6 +39,7 @@ import threading
 import time
 import traceback
 import urllib.request
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -56,6 +57,43 @@ _buf = bytearray()
 _lock = threading.Lock()        # 保护 _buf
 _board_lock = threading.Lock()  # 保护 _state / _board 的写
 _drbg_lock = threading.Lock()   # 保护离线 DRBG 状态与重播种计数
+
+# ---- /rnd 限流 ----
+# 服务只绑 127.0.0.1，游戏正常节奏（每手最多几次取数）远低于此阈值；
+# 限的是失控页面/恶意循环，防止随机缓冲被刷空、线程被堆满。
+RND_RATE_LIMIT = 40             # 每秒最多 /rnd 请求数（滑动窗口）
+RND_MAX_INFLIGHT = 8            # /rnd 并发上限（每请求最多等 2 s 缓冲）
+_rnd_hits = deque()             # 最近请求时间戳
+_rnd_hits_lock = threading.Lock()
+_rnd_inflight = 0
+_rnd_inflight_lock = threading.Lock()
+
+
+def _rnd_rate_ok():
+    now = time.monotonic()
+    with _rnd_hits_lock:
+        while _rnd_hits and now - _rnd_hits[0] > 1.0:
+            _rnd_hits.popleft()
+        if len(_rnd_hits) >= RND_RATE_LIMIT:
+            return False
+        _rnd_hits.append(now)
+        return True
+
+
+def _rnd_inflight_enter():
+    global _rnd_inflight
+    with _rnd_inflight_lock:
+        if _rnd_inflight >= RND_MAX_INFLIGHT:
+            return False
+        _rnd_inflight += 1
+        return True
+
+
+def _rnd_inflight_leave():
+    global _rnd_inflight
+    with _rnd_inflight_lock:
+        _rnd_inflight = max(0, _rnd_inflight - 1)
+
 _board = {"ser": None}          # 当前串口句柄（由 _reader 线程维护，重连时替换）
 _state = {"ok": False, "port": "", "err": "", "reconnects": 0, "last_data_age": None}
 _stop = threading.Event()       # 退出信号（Event.wait 可被 finally 及时唤醒）
@@ -344,43 +382,51 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(payload).encode(), "application/json")
             return
         if u.path == "/rnd":
-            q = parse_qs(u.query)
-            try:
-                n = int(q.get("n", ["5"])[0])
-            except ValueError:
-                n = 5
-            n = max(1, min(n, 4096))
-            if _offline["on"]:
-                with _drbg_lock:
-                    out = _offline["drbg"].generate(n)
-                    _offline["generated"] += n
-                _maybe_reseed()
-                self._send(200, out, "application/octet-stream")
-                return
-            # 在线模式：板子未连上且缓冲不足时立刻 503，
-            # 不再白等 2 秒——否则前端每局都要耗满超时才失败，表现为"取数掉线"
-            with _board_lock:
-                board_ok = _state["ok"]
-            with _lock:
-                have = len(_buf)
-            if not board_ok and have < n:
-                self._send(503, json.dumps({"err": "board not connected"}).encode(),
+            # 限流：超频/超并发直接 429，让调用方退避重试
+            if not _rnd_rate_ok() or not _rnd_inflight_enter():
+                self._send(429, json.dumps({"err": "rate limited"}).encode(),
                            "application/json")
                 return
-            out = bytearray()
-            deadline = time.time() + 2.0
-            while len(out) < n and time.time() < deadline:
+            try:
+                q = parse_qs(u.query)
+                try:
+                    n = int(q.get("n", ["5"])[0])
+                except ValueError:
+                    n = 5
+                n = max(1, min(n, 4096))
+                if _offline["on"]:
+                    with _drbg_lock:
+                        out = _offline["drbg"].generate(n)
+                        _offline["generated"] += n
+                    _maybe_reseed()
+                    self._send(200, out, "application/octet-stream")
+                    return
+                # 在线模式：板子未连上且缓冲不足时立刻 503，
+                # 不再白等 2 秒——否则前端每局都要耗满超时才失败，表现为"取数掉线"
+                with _board_lock:
+                    board_ok = _state["ok"]
                 with _lock:
-                    take = min(n - len(out), len(_buf))
-                    if take > 0:
-                        out += _buf[:take]
-                        del _buf[:take]
-                if len(out) < n:
-                    time.sleep(0.02)
-            # 双源混流：⊕ H743 熵播种的白化流（熵没到时原样放行，单源可用）
-            data = _whiten.apply(bytes(out)) if _whiten else bytes(out)
-            self._send(200, data, "application/octet-stream")
-            return
+                    have = len(_buf)
+                if not board_ok and have < n:
+                    self._send(503, json.dumps({"err": "board not connected"}).encode(),
+                               "application/json")
+                    return
+                out = bytearray()
+                deadline = time.time() + 2.0
+                while len(out) < n and time.time() < deadline:
+                    with _lock:
+                        take = min(n - len(out), len(_buf))
+                        if take > 0:
+                            out += _buf[:take]
+                            del _buf[:take]
+                    if len(out) < n:
+                        time.sleep(0.02)
+                # 双源混流：⊕ H743 熵播种的白化流（熵没到时原样放行，单源可用）
+                data = _whiten.apply(bytes(out)) if _whiten else bytes(out)
+                self._send(200, data, "application/octet-stream")
+                return
+            finally:
+                _rnd_inflight_leave()
         self._send(404, b"not found", "text/plain")
 
     def log_message(self, *a):
