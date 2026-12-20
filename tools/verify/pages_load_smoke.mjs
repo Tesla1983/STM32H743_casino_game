@@ -1,10 +1,11 @@
-/* 三游戏页面加载冒烟：CasinoCore/wallet 装载、无运行时异常 */
+/* 五游戏页面加载冒烟：CasinoCore/wallet 装载、无运行时异常 */
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
+/* 浏览器路径：环境变量 BROWSER_BIN 优先（CI 用 runner 自带 Chrome），回退本机 Edge */
+const EDGE = process.env.BROWSER_BIN || "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
 const DBG = 9227;
 const BASE = "http://127.0.0.1:8790";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -68,6 +69,10 @@ try {
     console.log(`${file}: ` + JSON.stringify(results) + (pageErrors.length ? ` 异常=${pageErrors.join(" | ")}` : " 无运行时异常"));
   }
 
+  await loadPage("slot_machine.html", {
+    core: `typeof CasinoCore !== "undefined" && typeof CasinoCore.Wallet === "function"`,
+    text: `document.body && document.body.innerText.length > 50`,
+  });
   await loadPage("baccarat.html", {
     core: `typeof CasinoCore !== "undefined" && typeof CasinoCore.baccarat.settleOf === "function" && typeof CasinoCore.baccarat.needBankerDraw === "function" && typeof CasinoCore.Wallet === "function"`,
   });
@@ -75,12 +80,15 @@ try {
     core: `typeof CasinoCore !== "undefined" && typeof CasinoCore.rndInt === "function"`,
     engine: `typeof BJ !== "undefined" && typeof BJ.handValue === "function"`,
   });
+  await loadPage("dice.html", {
+    core: `typeof CasinoCore !== "undefined" && typeof CasinoCore.sicbo.settleOf === "function" && typeof CasinoCore.Wallet === "function"`,
+  });
   await loadPage("texas_holdem.html", {
     core: `typeof CasinoCore !== "undefined" && typeof CasinoCore.rndInt === "function"`,
   });
 
   const fail = checks.some(c => Object.values(c[1]).some(v => v !== true) || c[2].length > 0);
-  console.log(fail ? "\n存在失败项" : "\n三页面加载冒烟全部通过");
+  console.log(fail ? "\n存在失败项" : "\n五页面加载冒烟全部通过");
   process.exitCode = fail ? 1 : 0;
 } catch (e) {
   console.error("SMOKE ERROR:", e.message);

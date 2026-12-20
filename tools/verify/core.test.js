@@ -171,6 +171,66 @@ t("rndInt 基本范围与均匀性", async () => {});
     pass++;
   }
 
+  /* ---------- Wallet 安全回归（评审二轮 P0） ---------- */
+  {
+    makeLS();
+    const C5 = loadCore();
+    localStorage.setItem("slot_credits", "10000");
+
+    // 1) recover 作用域：百家乐手局 PENDING 不被骰宝 recover 误退
+    const wB = new C5.Wallet("baccarat");
+    const txB = wB.bet(500);                       // 百家乐手局中
+    const wD = new C5.Wallet("dice");
+    assert.strictEqual(wD.recover({ game: "dice" }), 0, "dice recover 不得退 baccarat 的注");
+    assert.strictEqual(wD.balance(), 9500);
+    const jB = JSON.parse(localStorage.getItem("slot_wallet_journal"));
+    assert.strictEqual(jB.find(x => x.id === txB.id).status, "PENDING");
+
+    // 2) 租约：本游戏但太新的 PENDING（可能另一标签页进行中）不误退
+    assert.strictEqual(wD.recover({ game: "dice", minAgeMs: 60000 }), 0);
+    const wD2 = new C5.Wallet("dice");
+    const txD = wD2.bet(100);
+    assert.strictEqual(new C5.Wallet("dice").recover({ game: "dice", minAgeMs: 60000 }), 0);
+    // 过期后（把 t 拨老）可退
+    const jD = JSON.parse(localStorage.getItem("slot_wallet_journal"));
+    jD.find(x => x.id === txD.id).t = Date.now() - 120000;
+    localStorage.setItem("slot_wallet_journal", JSON.stringify(jD));
+    assert.strictEqual(new C5.Wallet("dice").recover({ game: "dice", minAgeMs: 60000 }), 1);
+    assert.strictEqual(wD2.balance(), 9500);
+
+    // 3) 跨实例一致性：别的实例刚写的流水，本实例立即可见并可结算
+    const wA = new C5.Wallet("holdem");
+    const wB2 = new C5.Wallet("holdem");
+    const txH = wA.bet(300);                       // A 实例下注
+    assert.strictEqual(wB2.byId(txH.id).status, "PENDING"); // B 实例重读后立即可见
+    assert.strictEqual(wB2.settleById(txH.id, 450), 9650);
+    // A 持有的旧对象再来结算：幂等不重复入账
+    assert.strictEqual(wA.settle(txH, 450), 9650);
+
+    // 4) closeRound 整局幂等：重复调用不重复入账
+    localStorage.setItem("slot_credits", "5000");
+    const wC = new C5.Wallet("blackjack");
+    const s1 = wC.stake(100), s2 = wC.bet(50);
+    assert.strictEqual(wC.balance(), 4950);
+    assert.strictEqual(wC.closeRound([s1.id, s2.id], 220), 5170);
+    assert.strictEqual(wC.closeRound([s1.id, s2.id], 220), 5170, "重复 closeRound 不得再加钱");
+    // 全输（返还 0）也必须置 SETTLED
+    const s3 = wC.stake(80);
+    assert.strictEqual(wC.closeRound([s3.id], 0), 5170);
+    assert.strictEqual(wC.byId(s3.id).status, "SETTLED");
+    assert.strictEqual(wC.closeRound([s3.id], 0), 5170, "全输关闭后重复调用仍幂等");
+
+    // 5) 零返还 settle 关闭 PENDING（百家乐全输路径）
+    const wZ = new C5.Wallet("baccarat");
+    const tz = wZ.bet(200);
+    wZ.settleById(tz.id, 0);
+    assert.strictEqual(wZ.byId(tz.id).status, "SETTLED");
+    assert.strictEqual(wZ.balance(), 4970);
+
+    console.log("OK   Wallet 安全回归：recover 作用域/租约、跨实例同步、closeRound 幂等、零返还关闭");
+    pass++;
+  }
+
   /* ---------- sicbo 引擎（对照原实现语义） ---------- */
   {
     const S = C.sicbo;

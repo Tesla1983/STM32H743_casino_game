@@ -930,9 +930,11 @@
 
   var q = newQueue();
 
-  /* 统一钱包：交易流水 + 幂等结算；启动时把上次会话遗留的 PENDING 注金退回 */
+  /* 统一钱包：交易流水 + 幂等结算。启动只恢复「本游戏 + 已过租约（5s）」的
+     遗留 PENDING——绝不碰别的游戏正在进行的牌局，也不碰可能正在另一标签页
+     掷骰中的新注金。 */
   var wallet = new CasinoCore.Wallet("dice");
-  var _recovered = wallet.recover();
+  var _recovered = wallet.recover({ game: "dice", minAgeMs: 5000 });
   if (_recovered) lsSave(LS.credits, wallet.balance());
 
   /* ---------------- 随机源状态行 ---------------- */

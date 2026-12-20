@@ -3157,8 +3157,11 @@
       });
     }
 
+    /* 统一钱包：无论 credit 是否为 0 都必须关闭本手交易——
+       全输（credit=0）也要把 PENDING 推到 SETTLED，不能留悬空条目
+       （否则残留 PENDING 可能被其他页面的 recover 误退款）。 */
+    credits = (h.tx ? wallet.settleById(h.tx, st.credit) : credits + st.credit);
     if (st.credit > 0){
-      credits = (h.tx ? wallet.settleById(h.tx, st.credit) : credits + st.credit);
       if (st.net > 0){
         statWon += st.net;
         if (st.net > statMaxWin){ statMaxWin = st.net; lsSave(LS.maxwin, statMaxWin); }

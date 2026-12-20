@@ -1,5 +1,5 @@
 import re, sys, subprocess, tempfile, os
-files = ["baccarat.html", "blackjack.html", "dice.html", "texas_holdem.html"]
+files = ["slot_machine.html", "baccarat.html", "blackjack.html", "dice.html", "texas_holdem.html"]
 rc = 0
 for p in files:
     s = open(p, encoding="utf-8").read()

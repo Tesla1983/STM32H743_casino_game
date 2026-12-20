@@ -5,7 +5,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
+/* 浏览器路径：环境变量 BROWSER_BIN 优先（CI 用 runner 自带 Chrome），回退本机 Edge */
+const EDGE = process.env.BROWSER_BIN || "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
 const DBG = 9223;
 const PAGE = "http://127.0.0.1:8790/dice.html";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
