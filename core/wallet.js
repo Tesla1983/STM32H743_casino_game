@@ -7,8 +7,9 @@
  *      readwrite 事务跨标签页串行化，天然互斥、天然幂等。
  *    - localStorage（slot_credits / slot_wallet_journal）降级为同步镜像：
  *      每次事务提交成功后回写，供游戏同步读、storage 事件跨页同步。
- *    - IndexedDB 不可用（Node 单测 / 隐私模式）自动回退到原 localStorage
- *      同步实现（包成 resolved Promise），行为不变。
+ *    - IndexedDB 不可用（Node 单测 / 隐私模式）回退 legacy：单键原子写 +
+ *      短租约锁（拿不到锁 fail-closed 拒绝操作），并明确降级警告——
+ *      不宣称与 IDB 等价的跨页面原子性。
  *
  *  API 全部异步（返回 Promise，解析值与原同步版一致）：
  *    bet(amount)            → txn|null        下注扣款
@@ -34,7 +35,9 @@ window.CasinoCore = window.CasinoCore || {};
   var JKEY = "slot_wallet_journal";
   var JCAP = 200;
   var SEQ_KEY = "slot_wallet_seq";
-  var STATE_KEY = "slot_wallet_state";   /* legacy 单键原子状态 {v:2, credits, card, journal} */       /* 镜像对应账本序号：防旧快照回写覆盖新镜像 */
+  var STATE_KEY = "slot_wallet_state";   /* legacy 单键原子状态 {v:2, credits, card, journal} */
+  var LOCK_KEY = "slot_wallet_lock";     /* P0-2：legacy 跨页短租约锁 {id, exp} */
+  var LOCK_TTL = 3000, LOCK_RETRY = 6, LOCK_RETRY_MS = 50;       /* 镜像对应账本序号：防旧快照回写覆盖新镜像 */
 
   /* 跨标签页通知：本页账本提交成功后广播，别的标签页收到后从权威账本 refresh()
      再刷新视图。storage 事件只是兜底（镜像写失败/冻结丢失时仍能靠广播补上）。 */
@@ -118,6 +121,9 @@ window.CasinoCore = window.CasinoCore || {};
       : Promise.reject(new Error("no IdbStore")))
       .catch(function () {
         self.backend = "legacy";
+        /* P0-2：降级口径必须显式——legacy 不承诺跨标签页原子性（短租约锁缓解） */
+        if (typeof console !== "undefined" && console.warn)
+          console.warn("[wallet] IndexedDB 不可用，已回退 localStorage（降级：不承诺跨标签页原子）");
         return "legacy";
       });
   }
@@ -154,6 +160,45 @@ window.CasinoCore = window.CasinoCore || {};
       self._mirrorFrom(snap);
       notifyOthers(self.game, snap);
       return res;
+    });
+  };
+
+  /* ================= P0-2：legacy 跨页短租约锁 =================
+   * 获取失败的请求 fail-closed 拒绝（bet→null、recover→0、其余→余额不变），
+   * 绝不做「读-改-写」静默覆盖。锁 TTL 3s；持锁者崩溃后由 TTL 过期自愈。 */
+  Wallet.prototype._acquireLock = function () {
+    var self = this;
+    return new Promise(function (resolve) {
+      var myId = uid(), tries = 0;
+      (function attempt() {
+        var cur = null;
+        try { cur = JSON.parse(localStorage.getItem(LOCK_KEY)); } catch (e) {}
+        var now = Date.now();
+        if (!cur || cur.exp < now || cur.id === myId) {
+          try { localStorage.setItem(LOCK_KEY, JSON.stringify({ id: myId, exp: now + LOCK_TTL })); } catch (e) {}
+          var back = null;
+          try { back = JSON.parse(localStorage.getItem(LOCK_KEY)); } catch (e) {}
+          if (back && back.id === myId) { self._lockId = myId; resolve(true); return; }
+        }
+        if (++tries >= LOCK_RETRY) { resolve(false); return; }
+        setTimeout(attempt, LOCK_RETRY_MS);
+      })();
+    });
+  };
+  Wallet.prototype._releaseLock = function () {
+    if (!this._lockId) return;
+    try {
+      var cur = JSON.parse(localStorage.getItem(LOCK_KEY));
+      if (cur && cur.id === this._lockId) localStorage.removeItem(LOCK_KEY);
+    } catch (e) {}
+    this._lockId = null;
+  };
+  /* 在租约锁内执行 legacy 操作；拿不到锁时 resolve(undefined)，由调用方语义化 */
+  Wallet.prototype._locked = function (fn) {
+    var self = this;
+    return this._acquireLock().then(function (ok) {
+      if (!ok) return undefined;
+      try { return fn(); } finally { self._releaseLock(); }
     });
   };
 
@@ -204,7 +249,8 @@ window.CasinoCore = window.CasinoCore || {};
           return self._afterIdb(r).then(function () { return r.ok ? r.txn : null; });
         });
       }
-      self._sync(); var _r = self._legacyBet(amount); self._notifyLegacy(); return Promise.resolve(_r);
+      return self._locked(function () { self._sync(); var _r = self._legacyBet(amount); self._notifyLegacy(); return _r; })
+          .then(function (r) { return (r === undefined) ? null : r; });   /* 拿不到锁：视同余额不足走退款路径 */
     });
   };
 
@@ -218,7 +264,8 @@ window.CasinoCore = window.CasinoCore || {};
           return self._afterIdb(r).then(function () { return r.ok ? r.txn : null; });
         });
       }
-      self._sync(); var _r = self._legacyStake(amount); self._notifyLegacy(); return Promise.resolve(_r);
+      return self._locked(function () { self._sync(); var _r = self._legacyStake(amount); self._notifyLegacy(); return _r; })
+          .then(function (r) { return (r === undefined) ? null : r; });
     });
   };
 
@@ -236,7 +283,8 @@ window.CasinoCore = window.CasinoCore || {};
           });
         });
       }
-      self._sync(); var _r = self._legacySettle(tx, payout); self._notifyLegacy(); return Promise.resolve(_r);
+      return self._locked(function () { self._sync(); var _r = self._legacySettle(tx, payout); self._notifyLegacy(); return _r; })
+          .then(function (r) { return (r === undefined) ? self.balance() : r; });
     });
   };
 
@@ -257,7 +305,8 @@ window.CasinoCore = window.CasinoCore || {};
           });
         });
       }
-      self._sync(); var _r = self._legacyRefund(tx); self._notifyLegacy(); return Promise.resolve(_r);
+      return self._locked(function () { self._sync(); var _r = self._legacyRefund(tx); self._notifyLegacy(); return _r; })
+          .then(function (r) { return (r === undefined) ? self.balance() : r; });
     });
   };
 
@@ -275,7 +324,8 @@ window.CasinoCore = window.CasinoCore || {};
           return self._afterIdb(r).then(function () { return self.balance(); });
         });
       }
-      self._sync(); var _r = self._legacyCloseRound(ids, totalReturn); self._notifyLegacy(); return Promise.resolve(_r);
+      return self._locked(function () { self._sync(); var _r = self._legacyCloseRound(ids, totalReturn); self._notifyLegacy(); return _r; })
+          .then(function (r) { return (r === undefined) ? self.balance() : r; });
     });
   };
 
@@ -288,7 +338,8 @@ window.CasinoCore = window.CasinoCore || {};
           return self._afterIdb(r).then(function () { return r.count; });
         });
       }
-      self._sync(); var _r = self._legacyRecover(opt); self._notifyLegacy(); return Promise.resolve(_r);
+      return self._locked(function () { self._sync(); var _r = self._legacyRecover(opt); self._notifyLegacy(); return _r; })
+          .then(function (r) { return (r === undefined) ? 0 : r; });
     });
   };
 
@@ -312,7 +363,8 @@ window.CasinoCore = window.CasinoCore || {};
           return self._afterIdb(r).then(function () { return self.balance(); });
         });
       }
-      self._sync(); var _r = self._legacyAdjust(delta); self._notifyLegacy(); return Promise.resolve(_r);
+      return self._locked(function () { self._sync(); var _r = self._legacyAdjust(delta); self._notifyLegacy(); return _r; })
+          .then(function (r) { return (r === undefined) ? self.balance() : r; });
     });
   };
 
@@ -326,7 +378,8 @@ window.CasinoCore = window.CasinoCore || {};
           return self._afterIdb(r).then(function () { return self.balance(); });
         });
       }
-      self._sync(); var _r = self._legacySetTo(target); self._notifyLegacy(); return Promise.resolve(_r);
+      return self._locked(function () { self._sync(); var _r = self._legacySetTo(target); self._notifyLegacy(); return _r; })
+          .then(function (r) { return (r === undefined) ? self.balance() : r; });
     });
   };
 
@@ -342,7 +395,8 @@ window.CasinoCore = window.CasinoCore || {};
           });
         });
       }
-      self._sync(); var _r = self._legacyTransferCard(dir, amount); self._notifyLegacy(); return Promise.resolve(_r);
+      return self._locked(function () { self._sync(); var _r = self._legacyTransferCard(dir, amount); self._notifyLegacy(); return _r; })
+          .then(function (r) { return (r === undefined) ? { ok: false, credits: self.balance(), card: self.cardBalance() } : r; });
     });
   };
 

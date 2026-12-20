@@ -217,6 +217,40 @@ window.runIdbTests = async function () {
   var idShape = /^(w[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.test(txD.id);
   t("13g 交易 ID 为 crypto 128bit 形态", idShape, txD.id);
 
+  /* 14) P1-7 并发压力：4 实例并行混合操作 → 账本守恒、无负余额、无重复关闭 */
+  await w.setTo(100000, "PRESSURE");
+  var startBal = 100000;
+  var instances = [];
+  for (var wi = 0; wi < 4; wi++) {
+    var inst = new CC.Wallet("dice");
+    await inst.ready;
+    instances.push(inst);
+  }
+  var ledger = { bet: 0, payout: 0, refund: 0 };
+  await Promise.all(instances.map(async function (iw) {
+    for (var k = 0; k < 60; k++) {
+      var txx = await iw.bet(7);
+      if (!txx) continue;
+      ledger.bet += 7;
+      if (k % 2 === 0) { await iw.settleById(txx.id, 3); ledger.payout += 3; }
+      else { await iw.refundById(txx.id); ledger.refund += 7; }
+    }
+  }));
+  var snapP = await CC.IdbStore.open().then(function (x) { return x.snapshot(); });
+  var expect = startBal - ledger.bet + ledger.payout + ledger.refund;
+  var noNeg = snapP.credits >= 0;
+  var dupClose = snapP.txns.filter(function (x) { return x.type === "BET" && x.status !== "PENDING"; });
+  var oneClose = dupClose.every(function (x, i, a) {
+    return a.findIndex(function (y) { return y.id === x.id && y.status !== "PENDING"; }) === i;
+  });
+  t("14a 压力后账本守恒（余额=初始-注金+派彩+退款）", snapP.credits === expect,
+    "bal=" + snapP.credits + " expect=" + expect + " ledger=" + JSON.stringify(ledger));
+  t("14b 无负余额", noNeg, snapP.credits);
+  t("14c 每笔交易至多一次终态", oneClose, "");
+  /* 只看本压力用例创建的 7 元注（13/6 号用例故意留的 PENDING 不计） */
+  var pendMine = snapP.txns.filter(function (x) { return x.status === "PENDING" && x.amount === 7; });
+  t("14d 压力操作无遗留 PENDING", pendMine.length === 0, "mine=" + pendMine.length);
+
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");
   return results;
