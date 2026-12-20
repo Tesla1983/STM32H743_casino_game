@@ -44,6 +44,8 @@ jobs:
         run: |
           python -c "import os; open('audit_ci_stream.bin','wb').write(os.urandom(200000))"
           python rng_audit.py audit_ci_stream.bin --source raw --layer game --sim-rounds 20000 --quiet
+      - name: 重播种运行时审计自测（合成日志）
+        run: python tools/verify/reseed_audit_test.py
 
   firmware:
     name: 固件交叉编译（STM32H743 RNG dongle）

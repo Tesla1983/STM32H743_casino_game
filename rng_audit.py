@@ -272,8 +272,193 @@ def autodetect(path: str) -> str:
             return "snapshot"
         return "game"
     if path.endswith((".csv", ".jsonl")):
+        # jsonl 兼容两种：游戏结果日志 / 重播种运行时采样（按首行特征区分）
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                first = f.readline()
+            obj = json.loads(first)
+            if isinstance(obj, dict) and ("whiten" in obj or "reseed" in obj or obj.get("up") is False):
+                return "reseedlog"
+        except Exception:
+            pass
         return "game"
     return "raw"
+
+
+# ============================================================== 重播种运行时日志（真机采集）
+def load_reseed_log(path: str) -> tuple[list[dict], dict]:
+    """解析 reseed_sampler.py 产出的 JSONL。返回 (样本列表, meta)。"""
+    entries = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(e, dict) and "ts" in e:
+                entries.append(e)
+    if not entries:
+        raise ValueError(f"{path}: 未解析出任何采样条目")
+    entries.sort(key=lambda e: e["ts"])
+    span = entries[-1]["ts"] - entries[0]["ts"]
+    ups = sum(1 for e in entries if e.get("up"))
+    meta = {"source_type": "reseedlog", "path": path,
+            "samples": len(entries), "up_samples": ups, "down_samples": len(entries) - ups,
+            "span_s": round(span, 1),
+            "sha256": hashlib.sha256(open(path, "rb").read()).hexdigest()}
+    return entries, meta
+
+
+def _reseedlog_finding(fid, name, detail, metric, threshold, verdict, sev,
+                       rec, recmd=""):
+    """重播种运行时层的 Finding 组装：verdict 为 bool（PASS/FAIL），通过时严重度归 INFO。
+    （Finding 完整签名含 statistic 与 description 两个槽位，这里统一用 metric 作统计量、
+    detail 作说明，保持调用点简洁。）"""
+    v = ("PASS" if verdict else "FAIL") if isinstance(verdict, bool) else verdict
+    s = ("INFO" if verdict else sev) if isinstance(verdict, bool) else sev
+    return Finding(fid, "重播种运行时", name, detail, metric, metric,
+                   threshold, v, s, rec, recmd)
+
+
+def run_audit_reseedlog(entries: list[dict], meta: dict) -> list[Finding]:
+    """真机重播种计数审计：对采集窗口做增量一致性/健康检验。"""
+    findings = []
+    ups = [e for e in entries if e.get("up")]
+    down = [e for e in entries if not e.get("up")]
+    span = max(0.0, entries[-1]["ts"] - entries[0]["ts"])
+
+    # 计数源归一化：离线 DRBG（offline_drbg）优先，其次在线混流（whiten）
+    def counters(e):
+        od = e.get("offline_drbg")
+        if od:
+            return {"reseeds": int(od.get("reseeds", 0)),
+                    "misses": int(od.get("reseed_misses", 0)),
+                    "bytes": int(od.get("generated", 0)),
+                    "threshold": int(od.get("reseed_bytes", 0) or RESEED_BYTES_DEFAULT),
+                    "kind": "offline-drbg"}
+        w = e.get("whiten")
+        if w:
+            return {"reseeds": int(w.get("reseeds", 0)),
+                    "misses": int(w.get("reseed_misses", 0)),
+                    "bytes": int(w.get("mixed_bytes", 0)),
+                    "threshold": RESEED_BYTES_DEFAULT, "kind": "whiten"}
+        return None
+
+    c0 = counters(ups[0]) if ups else None
+    c1 = counters(ups[-1]) if ups else None
+
+    findings.append(_reseedlog_finding(
+        "RT-SPAN", "窗口与样本量",
+        "采样条数、覆盖时长、桥在线/离线样本数。",
+        f"{meta.get('samples')} 条 / {span:.0f}s", "—", True, "INFO",
+        f"在线 {meta.get('up_samples')} / 离线 {meta.get('down_samples')}"))
+
+    if down:
+        findings.append(_reseedlog_finding(
+            "RT-DOWN", "窗口内桥离线事件",
+            "采集期间桥 /status 不可达的采样数；离线窗口里的重播种计数是盲区。",
+            f"down={len(down)}", "down=0 合格", len(down) == 0,
+            "LOW" if len(down) else "INFO",
+            "桥不在线窗口里的计数不可见，建议排查 trng_server 是否中断。"))
+
+    if not ups:
+        findings.append(_reseedlog_finding(
+            "RT-NOUP", "全窗口无在线样本", "无法审计运行时计数。",
+            "up=0", "up>1 合格", False, "HIGH",
+            "先启动 trng_server 再采集。"))
+        return findings
+
+    if c1 is None:
+        findings.append(_reseedlog_finding(
+            "RT-WIN", "无重播种计数源",
+            "样本既无 whiten 也无 offline_drbg 计数（离线 os 模式或旧格式日志）。",
+            "counters=None", "—", "WARN", "INFO",
+            "os 熵模式的离线桥没有重播种语义（DRBG 不吃外部熵），属合法状态。"))
+    else:
+        kind = c1["kind"]
+        d_reseeds = max(0, c1["reseeds"] - (c0["reseeds"] if c0 else 0))
+        d_misses = max(0, c1["misses"] - (c0["misses"] if c0 else 0))
+        d_bytes = max(0, c1["bytes"] - (c0["bytes"] if c0 else 0))
+        thr = c1["threshold"]
+
+        # RT-WIN：计数链是否激活（reseeds ≥ 1 = DRBG 已被外部熵播种/重播种过）
+        if c1["reseeds"] >= 1:
+            win_verdict, win_sev, win_rec = True, "INFO", (
+                f"{'混流' if kind == 'whiten' else '离线 DRBG'}已被外部熵播种，重播种行为可审计")
+        else:
+            win_verdict, win_sev, win_rec = "WARN", "INFO", (
+                "计数链未激活（外置熵未就绪/单源直通的合法状态），此时无重播种可审计")
+        findings.append(_reseedlog_finding(
+            "RT-WIN", "外部熵播种是否激活",
+            "reseeds ≥ 1 = DRBG 已被真机熵播种过；=0 说明尚未吸到外部熵。",
+            f"reseeds={c1['reseeds']}({kind})", "reseeds≥1 合格",
+            win_verdict, win_sev, win_rec))
+
+        # RT-MISS：错过重播种必须为 0
+        findings.append(_reseedlog_finding(
+            "RT-MISS", "reseed_misses 增量",
+            "到点该重播种但熵储备空（H743 掉线）的次数；>0 意味着 DRBG 在未重播种的情况下继续出数。",
+            f"Δmisses={d_misses}", "Δ=0 合格", d_misses == 0,
+            "HIGH" if d_misses else "INFO",
+            "若 >0：检查采集窗口内串口/H743 是否断供；计数链还在跑但已不再吸新熵。"))
+
+        # RT-CONS：阈值穿越次数 vs 重播种次数（generated 是"距上次重播种的产出"，
+        # 每次重播种清零——所以用采样序列重建窗口内总产出：
+        #   相邻样本 bytes 递增 → 正常累加；bytes 回落 → 之间发生过重播种，
+        #   该段产出 = (threshold - 前值) + 后值）
+        total_est = 0
+        prev_bytes = None
+        for e in ups:
+            cc = counters(e)
+            if cc is None:
+                continue
+            b = cc["bytes"]
+            if prev_bytes is not None:
+                d = b - prev_bytes
+                if d >= 0:
+                    total_est += d
+                else:
+                    total_est += (thr - prev_bytes) + b
+            prev_bytes = b
+        crossings = int(total_est // thr) if thr else 0
+        ok = abs((d_reseeds + d_misses) - crossings) <= 1
+        findings.append(_reseedlog_finding(
+            "RT-CONS", "阈值穿越次数 vs 重播种次数",
+            "窗口内总产出（重建自 generated 锯齿序列）每跨过 reseed_bytes 阈值一次，"
+            "就应对应一次重播种或一次 miss；相差 >1 = 计数自相矛盾。",
+            f"穿越≈{crossings}, reseeds={d_reseeds}, misses={d_misses}",
+            "|差|≤1 合格", ok,
+            "MEDIUM" if not ok else "INFO",
+            f"估算产出 {total_est} 字节 / 阈值 {thr}"))
+
+        # RT-ENT：熵源侧拉取一致性（混流每次重播种 ≤44 字节熵；离线重播种每次 32 字节）
+        if d_reseeds > 0:
+            e0, e1 = (ups[0].get("entropy") or {}), (ups[-1].get("entropy") or {})
+            d_ent = max(0, int(e1.get("bytes_total", 0)) - int(e0.get("bytes_total", 0)))
+            per = 44 if kind == "whiten" else 32
+            need = d_reseeds * per
+            ok = d_ent >= need
+            findings.append(_reseedlog_finding(
+                "RT-ENT", "熵源供字增量 vs 重播种需求",
+                "熵源 bytes_total 增量应 ≥ 重播种消耗。",
+                f"Δentropy={d_ent}", f"≥{need} 合格", ok,
+                "MEDIUM" if not ok else "INFO",
+                f"Δreseeds={d_reseeds}，每次 ≤{per} 字节，理论最少需 {need} 字节"))
+    # RT-LINK：串口掉线重连
+    d_link = max(0, int(ups[-1].get("reconnects", 0)) - int(ups[0].get("reconnects", 0)))
+    findings.append(_reseedlog_finding(
+        "RT-LINK", "串口重连次数增量",
+        "采集窗口内桥对 H743 串口的重连次数；>0 说明串口层出现过掉线。",
+        f"Δreconnects={d_link}", "Δ=0 合格", d_link == 0,
+        "LOW" if d_link else "INFO",
+        "若 >0：检查 USB/CH340 稳定性；重连瞬间熵储备会短暂告急。"))
+    return findings
+
+
+RESEED_BYTES_DEFAULT = 8192
 
 
 # ============================================================== 检验：均匀性 / 无偏性
@@ -1414,7 +1599,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="随机源公平性审计工具")
     ap.add_argument("input", nargs="?", default="random_raw.bin",
                     help="输入文件（.bin / .json 快照 / .csv·.jsonl 游戏日志）；- 表示演示偏置流")
-    ap.add_argument("--source", choices=["auto", "raw", "snapshot", "game"], default="auto")
+    ap.add_argument("--source", choices=["auto", "raw", "snapshot", "game", "reseedlog"],
+                    default="auto")
     ap.add_argument("--expand", type=int, default=0,
                     help="把输入经 ChaCha20 DRBG 扩展成 N 字节后再审计（默认 0=不扩展）")
     ap.add_argument("--layer", choices=["raw", "drgb", "game", "reseed", "all"], default="raw",
@@ -1455,6 +1641,25 @@ def main(argv=None) -> int:
             findings = run_audit_game(vals, meta, a.alpha, dice_flag)
             rep = build_report(b"", meta, findings,
                                {"game_sim": False, "rounds": 0})
+            if not a.quiet:
+                print(render_console(rep, findings))
+            if a.json:
+                with open(a.json, "w", encoding="utf-8") as f:
+                    json.dump(rep, f, ensure_ascii=False, indent=2)
+                if not a.quiet:
+                    print(f"\n[json] 已写出: {a.json}")
+            if a.md:
+                with open(a.md, "w", encoding="utf-8") as f:
+                    f.write(render_markdown(rep, findings))
+                if not a.quiet:
+                    print(f"[md]   已写出: {a.md}")
+            return 1 if (rep["severity_counts"]["HIGH"] or rep["severity_counts"]["CRITICAL"]) else 0
+        elif src == "reseedlog":
+            entries, meta = load_reseed_log(a.input)
+            findings = run_audit_reseedlog(entries, meta)
+            rep = build_report(b"", meta, findings,
+                               {"game_sim": False, "rounds": 0,
+                                "alpha": a.alpha, "layer": "reseed-runtime"})
             if not a.quiet:
                 print(render_console(rep, findings))
             if a.json:

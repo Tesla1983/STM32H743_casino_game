@@ -64,6 +64,7 @@ audit_sicbo_stream.json
 audit_sicbo_stream.md
 audit_raw_newfw.bin
 audit_newfw.md
+reseed_runtime.jsonl
 
 # 无头截图 / CDP 测试 profile（本地验证产物）
 _shots/

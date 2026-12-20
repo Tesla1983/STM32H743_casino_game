@@ -357,6 +357,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 让前端 probeBridge 与 _is_ours 的字段判定对两种模式都成立
                 payload = {"ok": True, "mode": "offline", "buffered": 0, "reconnects": 0,
                            "last_data_age": None, "err": _offline.get("err", ""),
+                           "generated": _offline.get("generated", 0),
                            "seedpool": {"table": st.get("table"), "seg": _offline["seg"],
                                         "remaining": st.get("remaining"),
                                         "sha256": (st.get("sha256") or "")[:16]},
