@@ -1391,6 +1391,7 @@
   </div>
 </div>
 
+<script src="core/idb_store.js"></script>
 <script src="core/wallet.js"></script>
 <script>
 (function(){
@@ -1498,13 +1499,19 @@
     // 才回到起始资金。未存过档时 lsLoad 返回默认值 START_CREDITS，新玩家仍照常 20000。
     return Math.max(0, Math.floor(v));
   })();
-  /* 统一钱包：交易流水 + 幂等结算。启动只恢复「本游戏 + 已过租约（8s）」的
-     遗留 PENDING（崩溃/刷新遗留的注金退回），绝不碰别的游戏的牌局。 */
-  var wallet = new CasinoCore.Wallet("slot");
-  (function(){
-    var rec = wallet.recover({ game: "slot", minAgeMs: 8000 });
-    if (rec) credits = wallet.balance();
-  })();
+  /* 统一钱包（IndexedDB 原子账本 + localStorage 镜像）：
+     - 首次运行用页面初值播种（credits；卡余额由镜像/默认 0 播种）；
+     - 就绪后以账本为准同步视图；
+     - 启动只恢复「本游戏 + 已过租约（8s）」的遗留 PENDING，绝不碰别的游戏的牌局。 */
+  var wallet = new CasinoCore.Wallet("slot", { seed: credits });
+  wallet.ready.then(function () {
+    credits = wallet.balance();
+    if (typeof cardBalance === "number") cardBalance = wallet.cardBalance();
+    if (typeof updateHUD === "function") updateHUD();
+    return wallet.recover({ game: "slot", minAgeMs: 8000 });
+  }).then(function (rec) {
+    if (rec){ credits = wallet.balance(); if (typeof updateHUD === "function") updateHUD(); }
+  });
   // 下注档位也持久化（越界/脏数据回落默认），刷新后保持上次的线数/币数/面额
   var coinIdx = (function(){
     var v = lsLoad("slot_coinIdx", 0);
@@ -2485,7 +2492,8 @@
     if (!isFinite(v) || v < JACKPOT_BASE) return JACKPOT_BASE;
     return Math.min(JACKPOT_MAX, v);
   })();
-  function persistWallet(){ lsSave(LS_CREDITS, credits); lsSave(LS_JACKPOT, jackpot); lsSave(LS_CARD, cardBalance); }
+  /* credits 镜像由统一账本维护（IDB 事务后回写）；此处只落奖池与银行卡 */
+  function persistWallet(){ lsSave(LS_JACKPOT, jackpot); lsSave(LS_CARD, cardBalance); }
 
   /* 共通钱袋：百家乐页（另一个标签页）改了积分 / 银行卡 / 破产次数时同步过来。
      不这么做的话，本页内存里留着旧余额，下一次下注会把对方刚赢的分覆盖掉。
@@ -2828,9 +2836,9 @@
       return jackpot;
     },
     // 调试派发：与真实流程一致——整池（含底池）入账到 credits，池子重置回底池
-    payout: function(){
+    payout: async function(){
       var paid = payoutJackpot();
-      credits += paid;
+      credits = await wallet.adjust(paid, "JACKPOT");   /* 账本原子入账 */
       persistWallet();
       updateHUD();
       setSrcMsg("调试派发 +" + paid.toLocaleString("en-US") + "（奖池已重置回底池）");
@@ -2903,24 +2911,28 @@
     var n = Math.floor(Number(raw));
     return (isFinite(n) && n > 0) ? n : 0;
   }
-  function depositCard(){
+  async function depositCard(){
     if (spinning || freeSpinsLeft > 0) return;
     var amt = _cardAmount();
     if (amt < 0) amt = credits;                        // 空框＝全部
     amt = Math.min(amt, Math.floor(credits));          // 超额自动截到可用积分，不再点了没反应
     if (!(amt > 0)) return;
-    credits -= amt; cardBalance += amt;
+    var _tr = await wallet.transferCard("in", amt);    /* 积分→卡 原子互转 */
+    if (!_tr.ok) return;
+    credits = _tr.credits; cardBalance = _tr.card;
     cardLastDir = "in";
     if (cardAmtEl) cardAmtEl.value = String(amt);      // 框里保留本次实际存入的金额
     persistWallet(); updateHUD();
   }
-  function withdrawCard(){
+  async function withdrawCard(){
     if (spinning || freeSpinsLeft > 0) return;
     var amt = _cardAmount();
     if (amt < 0) amt = cardBalance;                    // 空框＝全部
     amt = Math.min(amt, Math.floor(cardBalance));      // 超额自动截到卡内余额
     if (!(amt > 0)) return;
-    cardBalance -= amt; credits += amt;
+    var _tr = await wallet.transferCard("out", amt);   /* 卡→积分 原子互转 */
+    if (!_tr.ok) return;
+    credits = _tr.credits; cardBalance = _tr.card;
     cardLastDir = "out";
     if (cardAmtEl) cardAmtEl.value = String(amt);      // 框里保留本次实际取出的金额
     persistWallet(); updateHUD();
@@ -3089,13 +3101,16 @@
     var card = drawCard(pos);                      // 翻出的这张牌：花色决定红/黑
     var win  = (choice === card.side);
     /* 统一钱包：押上 → 立刻按结果收口（猜中 2 倍 / 猜错 0——输也必须有终态） */
-    var _gt = wallet.bet(stake);
-    if (_gt){
-      credits = wallet.settleById(_gt.id, win ? stake * 2 : 0);
-    } else {
-      credits -= stake;
-      if (win) credits += stake * 2;
+    var _gt = await wallet.bet(stake);
+    if (!_gt){
+      /* 账本判定余额不足（视图过期/跨页竞争）：本轮作废，不绕开账本 */
+      _gmBusy = false; settling = false;
+      if (gmRedBtn) gmRedBtn.disabled = false;
+      if (gmBlackBtn) gmBlackBtn.disabled = false;
+      updateHUD(); updateGambleUI();
+      return;
     }
+    credits = await wallet.settleById(_gt.id, win ? stake * 2 : 0);
     if (win){
       pendingGamble = stake * 2;
       gambleRound++;
@@ -3245,9 +3260,12 @@
     _rescueDismissed = true;                          // 本次"暂不"
     if (rescueMask) rescueMask.classList.remove("show");
   }
-  function withdrawAllToContinue(){
+  async function withdrawAllToContinue(){
     var amt = Math.floor(cardBalance);
-    if (amt > 0){ credits += amt; cardBalance = 0; persistWallet(); }
+    if (amt > 0){
+      var _tr = await wallet.transferCard("out");      /* 卡内余额全部取出（原子） */
+      if (_tr.ok){ credits = _tr.credits; cardBalance = _tr.card; persistWallet(); }
+    }
     _rescueVisible = false;
     _rescueDismissed = false;
     if (rescueMask) rescueMask.classList.remove("show");
@@ -3493,7 +3511,7 @@
       }
       wager = betVal();
       /* 统一钱包：注金走流水（PENDING）；跨页竞争导致余额不足时按原提示路径返回 */
-      var _bt = wallet.bet(wager);
+      var _bt = await wallet.bet(wager);
       if (!_bt){
         shakeSpin();
         showNotEnoughDialog(betVal(), credits);
@@ -3523,7 +3541,7 @@
       // 本局作废：积分与「注入奖金池」必须成对回滚。只退积分会让奖池白吃本局 1.5%，
       // 且 addToJackpot 已 persistWallet 落盘，不回滚等于永久损失、越掉线池子越肥。
       if (!isFree){
-        credits = (spinTx ? wallet.refundById(spinTx.id) : credits + wager);  // 退还本局下注额（幂等）
+        credits = (spinTx ? await wallet.refundById(spinTx.id) : credits + wager);  // 退还本局下注额（幂等）
         revertJackpot(jpAdded);    // 扣回本局注入奖金池的那一份
         statLost = Math.max(0, statLost - wager);   // 累计输分同步回滚，否则掉线会白记一次输
         lsSave(LS_LOST, statLost);
@@ -3562,7 +3580,7 @@
     });
 
     var maxDur = Math.max.apply(null, durs);
-    setTimeout(function(){
+    setTimeout(async function(){   /* async：结算收口走账本（await） */
       strips.forEach(function(s, i){ s.style.transition="none"; s.style.transform="translate3d(0,-"+(endTops[i]*ROW_H)+"px,0)"; });
 
       var rawGrid = gridFrom(pos);
@@ -3586,9 +3604,9 @@
 
       /* 统一钱包：非免费转无论输赢都必须关闭本局交易（含 totalWin=0 全输） */
       if (!isFree){
-        credits = (spinTx ? wallet.settleById(spinTx.id, totalWin) : credits + totalWin);
+        credits = (spinTx ? await wallet.settleById(spinTx.id, totalWin) : credits + totalWin);
       } else if (totalWin > 0){
-        credits += totalWin;                    // 免费转无注金，直接入账
+        credits = await wallet.adjust(totalWin, "FREESPIN");   /* 免费转无注金：账本直接入账 */
       }
       if (totalWin > 0){
         statWon += totalWin;

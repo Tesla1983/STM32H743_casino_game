@@ -1736,6 +1736,7 @@
 
 <script src="core/byte_queue.js"></script>
 <script src="core/random.js"></script>
+<script src="core/idb_store.js"></script>
 <script src="core/wallet.js"></script>
 <script src="engines/baccarat_engine.js"></script>
 <script>
@@ -1832,7 +1833,12 @@
   var brokeFlag = (credits < 1 && cardBalance < 1);
   /* 统一钱包：交易流水 + 幂等结算。本页手级恢复（resumeHand / h.settled）是权威，
      故不调 wallet.recover()——未结算的手由 resume 逻辑就地补结算或退注。 */
-  var wallet = new CasinoCore.Wallet("baccarat");
+  var wallet = new CasinoCore.Wallet("baccarat", { seed: credits, cardSeed: cardBalance });
+  /* 账本就绪后以账本为准同步视图（覆盖崩溃时镜像落后一拍的残留窗口） */
+  wallet.ready.then(function () {
+    credits = wallet.balance(); cardBalance = wallet.cardBalance();
+    if (typeof updateHUD === "function") updateHUD();
+  });
 
   // 注位：p/b/t 是主注，pp/bp/l6 是附加注（闲对 / 庄对 / 幸运六）
   var bet = { p:0, b:0, t:0, pp:0, bp:0, l6:0 };
@@ -3136,12 +3142,13 @@
   }
 
   /* 结算并落盘。opts.silent：刷新恢复时不播音效、不留看牌等待 */
-  function applySettle(h, opts){
+  async function applySettle(h, opts){
     opts = opts || {};
     var st = settleOf(h, h.bet);
-    // 双保险：先把「已结算」写进存档，再动余额。三件事在同一个同步块里做完，
-    // 浏览器不可能在中间插进一次刷新，所以不存在"半结算"状态。
-    h.settled = true; saveHand(h);
+    /* 幂等顺序（IDB 原子账本版）：先做结算事务（settleById 在账本内幂等），
+       再落 h.settled 标志。若在两者之间崩溃/刷新：resume 会再跑一次
+       applySettle → settleById 命中已 SETTLED 成 no-op → 再落标志，既不漏派彩
+       也不重复派彩（旧同步版"先落标志再动钱"的窗口在异步事务下会漏派彩）。 */
 
     lastResult = st.res;
     // 结算后摘掉发牌瞬间的 pop 放大：赢家尺寸由 .side.won .total(1.25) 接管，
@@ -3160,7 +3167,8 @@
     /* 统一钱包：无论 credit 是否为 0 都必须关闭本手交易——
        全输（credit=0）也要把 PENDING 推到 SETTLED，不能留悬空条目
        （否则残留 PENDING 可能被其他页面的 recover 误退款）。 */
-    credits = (h.tx ? wallet.settleById(h.tx, st.credit) : credits + st.credit);
+    credits = (h.tx ? await wallet.settleById(h.tx, st.credit) : credits + st.credit);
+    if (h.settled !== true){ h.settled = true; saveHand(h); }   /* 结算事务已提交后再落标志 */
     if (st.credit > 0){
       if (st.net > 0){
         statWon += st.net;
@@ -3199,7 +3207,7 @@
 
   /* 刷新恢复：把上一手按存档原样摆回桌面；若它还没结算，就地补结算（一分不差）。
      这条路径同时也是"账实相符"的兜底：钱已扣、牌已定，绝不能因为刷新就不了了之。 */
-  function resumeHand(){
+  async function resumeHand(){
     var h = loadHand();
     if (!h) return;
     if (!shoe.length){
@@ -3208,7 +3216,7 @@
          （h.settled 先落盘、同一个同步块里派彩再 clearHand），这里不分青红皂白再退一次，
          同一手就赔了两遍。 */
       if (h.settled !== true){
-        credits = (h.tx ? wallet.refundById(h.tx) : credits + betSum(h.bet));
+        credits = (h.tx ? await wallet.refundById(h.tx) : credits + betSum(h.bet));
         persist(); updateHUD();
         setHintKey("msg.void");
       }
@@ -3234,7 +3242,7 @@
       clearHand();
       return;
     }
-    applySettle(h, { silent:true });
+    await applySettle(h, { silent:true });
     setHintKey("msg.resume");
   }
 
@@ -3284,7 +3292,7 @@
     saveHand(h);
 
     // 扣注（统一钱包）：余额以存储为准；流水 id 写进手局存档，结算/退款按 id 幂等收口
-    var _tx = wallet.bet(total);
+    var _tx = await wallet.bet(total);
     if (!_tx){ showNotEnough(); dealing = false; dealBtn.disabled = false; updateHUD(); return; }
     h.tx = _tx.id;
     saveHand(h);
@@ -3299,7 +3307,7 @@
     clearTable();
 
     await playHand(h);
-    applySettle(h);
+    await applySettle(h);
   }
   dealBtn.addEventListener("click", function(){ doDeal(); });
 
@@ -3545,22 +3553,26 @@
     var v = parseInt(cardAmt.value, 10);
     return isFinite(v) ? Math.max(0, v) : 0;
   }
-  $("cardDep").addEventListener("click", function(){
+  $("cardDep").addEventListener("click", async function(){
     if (dealing) return;
     var v = amtValue();
     var amt = (v < 0) ? credits : Math.min(v, credits);
     if (amt < 1) return;
-    credits -= amt; cardBalance += amt;
+    var _tr = await wallet.transferCard("in", amt);      /* 积分→卡 原子互转 */
+    if (!_tr.ok) return;
+    credits = _tr.credits; cardBalance = _tr.card;
     cardAmt.value = ""; delete cardAmt.dataset.all;
     persist(); updateHUD();
     playSfx("chip");
   });
-  $("cardWd").addEventListener("click", function(){
+  $("cardWd").addEventListener("click", async function(){
     if (dealing) return;
     var v = amtValue();
     var amt = (v < 0) ? cardBalance : Math.min(v, cardBalance);
     if (amt < 1) return;
-    cardBalance -= amt; credits += amt;
+    var _tr = await wallet.transferCard("out", amt);     /* 卡→积分 原子互转 */
+    if (!_tr.ok) return;
+    credits = _tr.credits; cardBalance = _tr.card;
     cardAmt.value = ""; delete cardAmt.dataset.all;
     persist(); updateHUD();
     playSfx("chip");
@@ -3619,8 +3631,9 @@
     }
     showBankruptDialog();
   }
-  $("rescueYes").addEventListener("click", function(){
-    credits += cardBalance; cardBalance = 0;
+  $("rescueYes").addEventListener("click", async function(){
+    var _tr = await wallet.transferCard("out");           /* 卡内余额全部取出到积分（原子） */
+    if (_tr.ok){ credits = _tr.credits; cardBalance = _tr.card; }
     persist(); updateHUD();
     rescueMask.classList.remove("show");
   });
@@ -3636,9 +3649,9 @@
     resetMask.classList.add("show");
   });
   $("resetCancel").addEventListener("click", function(){ resetMask.classList.remove("show"); });
-  $("resetConfirm").addEventListener("click", function(){
+  $("resetConfirm").addEventListener("click", async function(){
     resetMask.classList.remove("show");
-    credits = START_CREDITS;
+    credits = await wallet.setTo(START_CREDITS, "START");
     bet.p = bet.b = bet.t = bet.pp = bet.bp = bet.l6 = 0;
     brokeFlag = false;
     persist(); updateHUD();
@@ -3751,8 +3764,9 @@
   // 首屏就把「随机源 + 端口 + 串口」写进状态行（以前这里只写一句「随机源就绪」，端口信息根本没有）
   probeSrcLine(useTrng ? "online" : "offline");
   // 刷新前若有一手没结算完（牌已发、注已扣），在这里把它补完 —— 先恢复再判破产
-  resumeHand();
-  if (credits < 1 && cardBalance < 1) showBankruptDialog();
+  resumeHand().then(function () {
+    if (credits < 1 && cardBalance < 1) showBankruptDialog();
+  });
 
 })();
 </script>

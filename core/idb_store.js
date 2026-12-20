@@ -1,0 +1,411 @@
+/* =====================================================================
+ *  casino core — IdbStore：IndexedDB 原子钱包账本（里程碑「钱包原子事务」）
+ * ---------------------------------------------------------------------
+ *  为什么用 IndexedDB：localStorage 的「余额 + 流水」是两个独立键，一次
+ *  下注/结算要写多次，中间崩溃会留下半截状态；且多标签页并发是
+ *  「读-改-写」无互斥（后写覆盖先写）。
+ *  IndexedDB 的 readwrite 事务：
+ *    - 可跨多个 objectStore 原子提交（要么全成、要么全回滚）；
+ *    - 同一 store 上的 readwrite 事务在同源所有标签页之间**串行化**——
+ *      余额校验、流水状态校验都在事务内重读完成，天然消除 TOCTOU 与
+ *      重复结算。
+ *
+ *  结构（DB `casino_wallet` v1）：
+ *    accounts  out-of-line key：`"credits"` → 整数余额
+ *    txns      keyPath `id`：每笔交易当前状态
+ *              { id, game, type:"BET", amount, before, after, status, t,
+ *                payout?, note?, round? }
+ *              status：PENDING → SETTLED / REFUNDED
+ *    log       autoIncrement：追加流水（与旧 slot_wallet_journal 条目同构）
+ *
+ *  每个公开方法 = 一个 readwrite 事务；返回 Promise：
+ *    bet(amount, game)               → {ok, txn?, balance}
+ *    stake(amount, game)             → {ok, txn?, balance}（不动余额，先扣后登记）
+ *    settle(id, payout)              → {ok, already?, balance}（payout=0 也关闭）
+ *    refund(id)                      → {ok, already?, balance}
+ *    closeRound(ids, totalReturn, game) → {ok, already?, balance}（整局幂等）
+ *    recover(game, minAgeMs, skipIds) → {count, balance}
+ *    getTxn(id)                      → txn | null
+ *    snapshot()                      → {credits, txns, log}（建镜像用）
+ *    clearAll()                      → 清空（测试用）
+ * ===================================================================== */
+window.CasinoCore = window.CasinoCore || {};
+(function () {
+  "use strict";
+
+  var DB_NAME = "casino_wallet";
+  var DB_VER = 1;
+  var LOG_CAP = 200;
+
+  function uid() {
+    return "w" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  }
+
+  function openDb() {
+    return new Promise(function (resolve, reject) {
+      if (typeof indexedDB === "undefined") { reject(new Error("indexedDB unavailable")); return; }
+      var req;
+      try { req = indexedDB.open(DB_NAME, DB_VER); }
+      catch (e) { reject(e); return; }
+      req.onupgradeneeded = function () {
+        var db = req.result;
+        if (!db.objectStoreNames.contains("accounts")) db.createObjectStore("accounts");
+        if (!db.objectStoreNames.contains("txns")) db.createObjectStore("txns", { keyPath: "id" });
+        if (!db.objectStoreNames.contains("log")) db.createObjectStore("log", { autoIncrement: true });
+      };
+      req.onsuccess = function () { resolve(req.result); };
+      req.onerror = function () { reject(req.error || new Error("idb open error")); };
+      req.onblocked = function () { reject(new Error("idb open blocked")); };
+    });
+  }
+
+  function Store(db) {
+    this.db = db;
+  }
+
+  /* 下注扣款：事务内校验余额 → 扣款 + 记 PENDING BET（原子） */
+  Store.prototype.bet = function (amount, game) {
+    amount = Math.floor(amount);
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
+      var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
+      var result = null;
+      tx.oncomplete = function () { resolve(result); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
+      if (!(amount > 0)) { result = { ok: false, balance: 0 }; return; }
+      acc.get("credits").onsuccess = function (e) {
+        var bal = Math.max(0, Math.floor(e.target.result || 0));
+        if (bal < amount) { result = { ok: false, balance: bal }; return; }
+        var after = bal - amount, id = uid(), t = Date.now();
+        acc.put(after, "credits");
+        var obj = { id: id, game: game, type: "BET", amount: amount, before: bal, after: after, status: "PENDING", t: t };
+        txns.put(obj);
+        log.add({ id: id, game: game, type: "BET", amount: amount, before: bal, after: after, status: "PENDING", t: t });
+        result = { ok: true, txn: obj, balance: after };
+      };
+    });
+  };
+
+  /* 起注登记：只记 PENDING BET，不动余额（21 点逐筹码已先扣） */
+  Store.prototype.stake = function (amount, game) {
+    amount = Math.floor(amount);
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      if (!(amount > 0)) { resolve({ ok: false, balance: 0 }); return; }
+      var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
+      var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
+      var result = null;
+      tx.oncomplete = function () { resolve(result); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
+      acc.get("credits").onsuccess = function (e) {
+        var bal = Math.max(0, Math.floor(e.target.result || 0));
+        var id = uid(), t = Date.now();
+        var obj = { id: id, game: game, type: "BET", amount: amount, before: bal, after: bal, status: "PENDING", t: t };
+        txns.put(obj);
+        log.add({ id: id, game: game, type: "BET", amount: amount, before: bal, after: bal, status: "PENDING", t: t });
+        result = { ok: true, txn: obj, balance: bal };
+      };
+    });
+  };
+
+  /* 结算：事务内重读 tx → 仅 PENDING 可结算（幂等）；payout=0 也置 SETTLED */
+  Store.prototype.settle = function (id, payout) {
+    payout = Math.max(0, Math.floor(payout || 0));
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
+      var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
+      var result = null;
+      tx.oncomplete = function () { resolve(result); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
+      acc.get("credits").onsuccess = function (e) {
+        var bal = Math.max(0, Math.floor(e.target.result || 0));
+        txns.get(id).onsuccess = function (e2) {
+          var t = e2.target.result;
+          if (!t) { result = { ok: false, already: "missing", balance: bal }; return; }
+          if (t.status !== "PENDING") { result = { ok: false, already: t.status, balance: bal }; return; }
+          var after = bal + payout, now = Date.now();
+          t.status = "SETTLED"; t.payout = payout; t.closedAt = now;
+          acc.put(after, "credits");
+          txns.put(t);
+          log.add({ id: id, game: t.game, type: "SETTLE", amount: payout, before: bal, after: after, status: "SETTLED", t: now });
+          result = { ok: true, balance: after };
+        };
+      };
+    });
+  };
+
+  /* 退款：事务内重读 tx → 仅 PENDING 可退（已 SETTLED 拒绝退款）；原额退回 */
+  Store.prototype.refund = function (id) {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
+      var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
+      var result = null;
+      tx.oncomplete = function () { resolve(result); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
+      acc.get("credits").onsuccess = function (e) {
+        var bal = Math.max(0, Math.floor(e.target.result || 0));
+        txns.get(id).onsuccess = function (e2) {
+          var t = e2.target.result;
+          if (!t) { result = { ok: false, already: "missing", balance: bal }; return; }
+          if (t.status !== "PENDING") { result = { ok: false, already: t.status, balance: bal }; return; }
+          var after = bal + t.amount, now = Date.now();
+          t.status = "REFUNDED"; t.closedAt = now;
+          acc.put(after, "credits");
+          txns.put(t);
+          log.add({ id: id, game: t.game, type: "REFUND", amount: t.amount, before: bal, after: after, status: "REFUNDED", t: now });
+          result = { ok: true, balance: after };
+        };
+      };
+    });
+  };
+
+  /* 整局收口：事务内逐个重读 ids，全非 PENDING → 幂等 no-op；
+     否则 PENDING→SETTLED，余额加 totalReturn 并记一条 SETTLE。 */
+  Store.prototype.closeRound = function (ids, totalReturn, game) {
+    totalReturn = Math.max(0, Math.floor(totalReturn || 0));
+    ids = ids || [];
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
+      var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
+      var result = null;
+      tx.oncomplete = function () { resolve(result); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
+      acc.get("credits").onsuccess = function (e) {
+        var bal = Math.max(0, Math.floor(e.target.result || 0));
+        function finish(anyPending) {
+          if (ids.length && !anyPending) { result = { ok: false, already: true, balance: bal }; return; }
+          var after = bal + totalReturn, now = Date.now();
+          if (after !== bal) acc.put(after, "credits");
+          log.add({ id: uid(), game: game, type: "SETTLE", amount: totalReturn, before: bal, after: after, status: "SETTLED", t: now });
+          result = { ok: true, balance: after };
+        }
+        if (!ids.length) { finish(true); return; }
+        var remaining = ids.length, anyPending = false;
+        ids.forEach(function (id) {
+          txns.get(id).onsuccess = function (e2) {
+            var t = e2.target.result;
+            if (t && t.status === "PENDING") {
+              t.status = "SETTLED"; t.closedAt = Date.now();
+              txns.put(t);
+              anyPending = true;
+            }
+            if (--remaining === 0) finish(anyPending);
+          };
+        });
+      };
+    });
+  };
+
+  /* 会话恢复：只退「本游戏 + 已过租约」的 PENDING（单个事务内完成） */
+  Store.prototype.recover = function (game, minAgeMs, skipIds) {
+    var now = Date.now(), minAge = Math.max(0, +minAgeMs || 0);
+    var skip = {};
+    (skipIds || []).forEach(function (x) { skip[x] = 1; });
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
+      var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
+      var result = null;
+      tx.oncomplete = function () { resolve(result); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
+      acc.get("credits").onsuccess = function (e) {
+        var bal = Math.max(0, Math.floor(e.target.result || 0));
+        txns.getAll().onsuccess = function (e2) {
+          var all = e2.target.result || [];
+          var n = 0;
+          all.forEach(function (t) {
+            if (t.status !== "PENDING") return;
+            if (game && t.game !== game) return;                 /* 别的游戏：不碰 */
+            if (minAge && now - (+t.t || 0) < minAge) return;   /* 太新：可能进行中 */
+            if (skip[t.id]) return;
+            var before = bal;
+            bal += t.amount;
+            t.status = "REFUNDED"; t.note = "crash recovery"; t.closedAt = now;
+            txns.put(t);
+            log.add({ id: t.id, game: t.game, type: "REFUND", amount: t.amount, before: before, after: bal, status: "REFUNDED", t: now });
+            n++;
+          });
+          if (n) acc.put(bal, "credits");
+          result = { count: n, balance: bal };
+        };
+      };
+    });
+  };
+
+  /* 读单笔交易当前状态 */
+  Store.prototype.getTxn = function (id) {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      if (id == null) { resolve(null); return; }
+      var tx = self.db.transaction(["txns"], "readonly");
+      var req = tx.objectStore("txns").get(id);
+      req.onsuccess = function () { resolve(req.result || null); };
+      req.onerror = function () { reject(req.error || new Error("getTxn error")); };
+    });
+  };
+
+  /* 全量快照（重建 localStorage 镜像 / 测试用） */
+  Store.prototype.snapshot = function () {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["accounts", "txns", "log"], "readonly");
+      var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
+      var out = { credits: 0, card: 0, txns: [], log: [] };
+      acc.get("credits").onsuccess = function (e) {
+        out.credits = Math.max(0, Math.floor(e.target.result || 0));
+      };
+      acc.get("card").onsuccess = function (e) {
+        out.card = Math.max(0, Math.floor(e.target.result || 0));
+      };
+      txns.getAll().onsuccess = function (e) { out.txns = e.target.result || []; };
+      log.getAll().onsuccess = function (e) {
+        var a = e.target.result || [];
+        out.log = a.slice(-LOG_CAP);
+      };
+      tx.oncomplete = function () { resolve(out); };
+      tx.onerror = function () { reject(tx.error || new Error("snapshot error")); };
+    });
+  };
+
+  /* 首次运行引导：IDB 还没有余额记录时，用镜像/页面初值播种（各账户独立判断） */
+  Store.prototype.bootstrap = function (seedCredits, seedCard) {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["accounts"], "readwrite");
+      var acc = tx.objectStore("accounts");
+      tx.oncomplete = function () { resolve(true); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("bootstrap failed")); };
+      acc.get("credits").onsuccess = function (e) {
+        if (e.target.result === undefined && seedCredits != null && isFinite(seedCredits)) {
+          acc.put(Math.max(0, Math.floor(seedCredits)), "credits");
+        }
+      };
+      acc.get("card").onsuccess = function (e) {
+        if (e.target.result === undefined && seedCard != null && isFinite(seedCard)) {
+          acc.put(Math.max(0, Math.floor(seedCard)), "card");
+        }
+      };
+    });
+  };
+
+  /* 直接调整余额（存取款/补给/奖池派发等旁路统一的原子入口）：
+     事务内重读余额 → 加 delta（不足则拒绝）→ 写回 + 记一条已结算流水。 */
+  Store.prototype.adjust = function (delta, type, game) {
+    delta = Math.floor(delta);
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["accounts", "log"], "readwrite");
+      var acc = tx.objectStore("accounts"), log = tx.objectStore("log");
+      var result = null;
+      tx.oncomplete = function () { resolve(result); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("adjust failed")); };
+      acc.get("credits").onsuccess = function (e) {
+        var bal = Math.max(0, Math.floor(e.target.result || 0));
+        var after = bal + delta;
+        if (after < 0) { result = { ok: false, balance: bal }; return; }
+        var now = Date.now();
+        acc.put(after, "credits");
+        log.add({ id: uid(), game: game, type: type || "ADJUST", amount: delta, before: bal, after: after, status: "SETTLED", t: now });
+        result = { ok: true, balance: after };
+      };
+    });
+  };
+
+  /* 直接设定余额（重新开始 / 补给到起始资金）：事务内写目标值 + 流水 */
+  Store.prototype.setTo = function (target, type, game) {
+    target = Math.max(0, Math.floor(target));
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["accounts", "log"], "readwrite");
+      var acc = tx.objectStore("accounts"), log = tx.objectStore("log");
+      var result = null;
+      tx.oncomplete = function () { resolve(result); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("setTo failed")); };
+      acc.get("credits").onsuccess = function (e) {
+        var bal = Math.max(0, Math.floor(e.target.result || 0));
+        var now = Date.now();
+        acc.put(target, "credits");
+        log.add({ id: uid(), game: game, type: type || "TOPUP", amount: target - bal, before: bal, after: target, status: "SETTLED", t: now });
+        result = { ok: true, balance: target };
+      };
+    });
+  };
+
+  /* 卡↔积分 原子互转：dir="in" 积分→银行卡；dir="out" 银行卡→积分（amount 省略/Infinity = 全部取出） */
+  Store.prototype.transferCard = function (dir, amount) {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["accounts", "log"], "readwrite");
+      var acc = tx.objectStore("accounts"), log = tx.objectStore("log");
+      var result = null;
+      tx.oncomplete = function () { resolve(result); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("transfer failed")); };
+      acc.get("credits").onsuccess = function (e) {
+        var cr = Math.max(0, Math.floor(e.target.result || 0));
+        acc.get("card").onsuccess = function (e2) {
+          var cd = Math.max(0, Math.floor(e2.target.result || 0));
+          var amt = (amount == null || !isFinite(amount)) ? (dir === "out" ? cd : cr) : Math.max(0, Math.floor(amount));
+          if (dir === "in") {
+            if (cr < amt || amt <= 0) { result = { ok: false, credits: cr, card: cd }; return; }
+            cr -= amt; cd += amt;
+          } else {
+            if (cd < amt || amt <= 0) { result = { ok: false, credits: cr, card: cd }; return; }
+            cd -= amt; cr += amt;
+          }
+          var now = Date.now();
+          acc.put(cr, "credits");
+          acc.put(cd, "card");
+          log.add({ id: uid(), game: "bank", type: dir === "in" ? "DEPOSIT" : "WITHDRAW", amount: amt,
+                    before: 0, after: 0, status: "SETTLED", t: now });
+          result = { ok: true, credits: cr, card: cd, amount: amt };
+        };
+      };
+    });
+  };
+
+  /* 清空账本（测试/重置用） */
+  Store.prototype.clearAll = function () {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
+      tx.objectStore("accounts").clear();
+      tx.objectStore("txns").clear();
+      tx.objectStore("log").clear();
+      tx.oncomplete = function () { resolve(true); };
+      tx.onerror = function () { reject(tx.error || new Error("clear error")); };
+    });
+  };
+
+  Store.prototype.close = function () {
+    try { this.db.close(); } catch (e) {}
+  };
+
+  /* 单页单实例（首次 open 后复用） */
+  var _openPromise = null;
+  CasinoCore.IdbStore = {
+    open: function () {
+      if (!_openPromise) {
+        _openPromise = openDb().then(function (db) { return new Store(db); });
+      }
+      return _openPromise;
+    },
+    /* 测试用：丢弃缓存的连接并删库重建 */
+    _resetForTest: function () {
+      if (_openPromise) {
+        _openPromise.then(function (s) { try { s.close(); } catch (e) {} });
+      }
+      _openPromise = null;
+      return new Promise(function (resolve, reject) {
+        if (typeof indexedDB === "undefined") { resolve(false); return; }
+        var req = indexedDB.deleteDatabase(DB_NAME);
+        req.onsuccess = function () { resolve(true); };
+        req.onerror = function () { reject(req.error); };
+        req.onblocked = function () { resolve(false); };
+      });
+    }
+  };
+})();

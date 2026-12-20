@@ -883,6 +883,7 @@
 
 <script src="core/byte_queue.js"></script>
 <script src="core/random.js"></script>
+<script src="core/idb_store.js"></script>
 <script src="core/wallet.js"></script>
 <script>
 (function(){
@@ -1288,6 +1289,22 @@
     return bad;
   }
   function saveCredits(){ lsSet(LS.credits, credits); }
+  /* 统一钱包（IndexedDB 原子账本 + localStorage 镜像）：
+     - 首次运行按页面初值播种；就绪后以账本为准同步视图；
+     - 启动只恢复「本游戏 + 已过租约（8s）」且不属于当前手局（G.heroTxs）的遗留
+       PENDING——正在进行的牌局由刷新续局（restoreGame）接管。 */
+  var wallet = new CasinoCore.Wallet("holdem", { seed: credits, cardSeed: cardBalance });
+  wallet.ready.then(function () {
+    credits = wallet.balance(); cardBalance = wallet.cardBalance();
+    var skip = (G && G.heroTxs) ? G.heroTxs.slice() : [];
+    return wallet.recover({ game: "holdem", minAgeMs: 8000, skipIds: skip });
+  }).then(function (rec) {
+    if (rec){
+      credits = wallet.balance();
+      if (typeof syncHeroStack === "function" && G && G.seats && G.seats.length && G.started) syncHeroStack();
+      if (typeof renderAll === "function") renderAll();
+    }
+  });
   function updatePeak(){
     var total = credits + cardBalance - START_CREDITS;    // 项目统一口径：总资产 − 起始资金
     if (total > statPeak){ statPeak = Math.floor(total); lsSet(LS.peak, statPeak); }
@@ -1759,7 +1776,7 @@
   }
 
   /* ---------------- 动作应用与回合推进 ---------------- */
-  function applyAction(idx, a){
+  async function applyAction(idx, a){
     var s = G.seats[idx];
     if (a.kind === "fold"){ s.folded = true; s.lastAct = "fold"; s.acted = true; return; }
     // 不足额全下不重开下注权：已响应过上一注额的座位只可补跟差额 / 过牌 / 弃牌
@@ -1774,8 +1791,8 @@
     var putIn = Math.max(0, newBet - s.bet);
     if (putIn > s.stack){ putIn = s.stack; newBet = s.bet + s.stack; }
     if (s.hero){
-      var _t = wallet.bet(putIn);
-      if (!_t){ cancelHand("msg.srcFail"); return; }   // 跨页把余额抽走等极端情形：整手取消退款
+      var _t = await wallet.bet(putIn);
+      if (!_t){ await cancelHand("msg.srcFail"); return; }   // 跨页把余额抽走等极端情形：整手取消退款
       G.heroTxs.push(_t.id);
       credits = wallet.balance();
       saveCredits(); s.stack = credits;
@@ -1797,12 +1814,12 @@
     }
     logEvent("action", a.kind, { seat:s.name, bet:s.bet, pot:G.pot });
   }
-  function postBlind(s, amt){
+  async function postBlind(s, amt){
     if (s.hero) syncHeroStack();                  // 盲注同样以钱包为准，避免扣出负余额
     var put = Math.min(amt, s.stack);
     if (s.hero){
-      var _b = wallet.bet(put);
-      if (!_b){ cancelHand("msg.srcFail"); return; }
+      var _b = await wallet.bet(put);
+      if (!_b){ await cancelHand("msg.srcFail"); return; }
       G.heroTxs.push(_b.id);
       credits = wallet.balance();
       saveCredits(); s.stack = credits;
@@ -1814,7 +1831,7 @@
     if (G.busy) return;
     G.busy = true; clearTimeout(G.timer);
     try {
-      applyAction(idx, a);
+      await applyAction(idx, a);
       renderAll();
       await afterAction();
     } catch(e){
@@ -1870,7 +1887,7 @@
     catch(e){                                        // 中途取随机失败：取消本手并退款，绝不本地随机补牌
       G.dealErr = String(e && e.message || e);
       logEvent("error", G.dealErr);
-      cancelHand(classifyError(e));
+      await cancelHand(classifyError(e));
       return;
     }
     G.board = G.board.concat(dealt);
@@ -1967,7 +1984,7 @@
     }
     return awards;
   }
-  function handleBankrupt(){
+  async function handleBankrupt(){
     if (credits > 0) return;
     if (cardBalance > 0){
       setHint("msg.cardOnly", { v:fmt(cardBalance) }, { keep:true, warn:true, kind:"unavailable" });
@@ -1975,7 +1992,8 @@
       renderAll();
       return;
     }
-    credits = START_CREDITS; saveCredits();
+    credits = await wallet.setTo(START_CREDITS, "TOPUP");
+    saveCredits();
     statBroke += 1; lsSet(LS.broke, statBroke);
     if (G && G.seats){ var hi = heroIdx(); if (hi >= 0 && G.seats[hi]) G.seats[hi].stack = credits; }
     setHint("msg.topup", { v:fmt(START_CREDITS) }, { keep:true, kind:"ok" });
@@ -1985,7 +2003,7 @@
   async function settle(){
     var cont = G.seats.filter(function(s){ return !s.folded; });
     // 数据异常自愈：多人摊牌却未发满 5 张公共牌（损坏存档 / 非法推进）不能据此定胜负，取消本手
-    if (cont.length > 1 && G.board.length < 5){ cancelHand("msg.dataBad"); return; }
+    if (cont.length > 1 && G.board.length < 5){ await cancelHand("msg.dataBad"); return; }
     G.phase = "showdown"; G.busy = true; G.showdown = true;
     var _heroAward = 0, _heroBack = 0;      /* 统一钱包：本手英雄应收（含本金返还）/ 退款额 */
     var potBefore = G.pot;                           // 守恒断言：派彩总额须等于结算前底池
@@ -2041,7 +2059,7 @@
     }
     /* 统一钱包收口：本手全部注金流水一次结清（award/退款已含本金返还；全输也收口成 SETTLED） */
     var _ret = _heroAward + _heroBack;
-    credits = wallet.closeRound(G.heroTxs, _ret);
+    credits = await wallet.closeRound(G.heroTxs, _ret);
     var _hs = G.seats[heroIdx()];
     if (_hs && _ret > 0) _hs.stack = credits;
     saveCredits();
@@ -2082,14 +2100,14 @@
   }
   /* 致命错误（两源皆不可用 / 数据异常）：取消本手，已投入筹码原额退回，绝不使用本地随机兜底
      （与 21 点同一策略）。不自动重试：由玩家点「新的一局」显式发起下一手。 */
-  function cancelHand(hintKey){
+  async function cancelHand(hintKey){
     clearTimeout(G.timer);                         // 本手作废：清掉可能残留的行动定时器
     clearDealTimers();                            // 排队中的逐张发牌音效一并取消
     if (_dealClearTimer) clearTimeout(_dealClearTimer);
     clearDealDelay();                             // 复位公共牌翻转延迟，避免牌面已清空却仍延迟翻开
     /* 统一钱包：本手全部注金流水逐笔退款（幂等；无 id 的旧档走下方 stack 回补兜底） */
     var _ids = G.heroTxs || [];
-    for (var _i = 0; _i < _ids.length; _i++) credits = wallet.refundById(_ids[_i]);
+    for (var _i = 0; _i < _ids.length; _i++) credits = await wallet.refundById(_ids[_i]);
     saveCredits();
     G.seats.forEach(function(s){
       var back = Math.max(0, s.total || 0);
@@ -2243,7 +2261,7 @@
       _lastResult = null; renderVerdict(null);                              // 新一局：收起上局结算裁决
       var brokeHint = null;
       if (credits < 1){
-        handleBankrupt();                          // 破产：沿用既有补币 / 卡内取款策略，不额外白送桌币
+        await handleBankrupt();                    // 破产：沿用既有补币 / 卡内取款策略，不额外白送桌币（账本异步入账）
         if (credits < 1){
           // 卡内有余额却未取出：零筹码座位既不能行动也不会弃牌，会在摊牌白拿底池 → 阻止发牌
           G.phase = "showdown"; G.showdown = true; G.busy = false;
@@ -2267,8 +2285,8 @@
       G.button = (G.handNo === 1) ? 0 : (G.button + 1) % 6;
       for (var i=0;i<6;i++) G.seats[i].hole = [hole[i*2], hole[i*2+1]];
       var sb = (G.button+1)%6, bb = (G.button+2)%6;
-      postBlind(G.seats[sb], BLINDS.sb);
-      postBlind(G.seats[bb], BLINDS.bb);
+      await postBlind(G.seats[sb], BLINDS.sb);
+      await postBlind(G.seats[bb], BLINDS.bb);
       G.highBet = BLINDS.bb; G.minRaise = BLINDS.bb;
       G.phase = "preflop";
       G.actor = nextCanAct(bb);            // 无人可行动（-1）时交给 scheduleActor 兜底推进
@@ -2284,7 +2302,7 @@
     } catch(e){
       G.dealErr = String(e && e.message || e);
       logEvent("error", G.dealErr);
-      cancelHand(classifyError(e));             // 取消本手、退还筹码、稍后重试；绝不用本地随机
+      await cancelHand(classifyError(e));             // 取消本手、退还筹码、稍后重试；绝不用本地随机
     }
   }
 
@@ -2621,17 +2639,21 @@
     var n = Math.floor(Number(raw));
     return (isFinite(n) && n > 0) ? n : 0;
   }
-  function depositCard(){
+  async function depositCard(){
     var amt = _cardAmount(); if (amt < 0) amt = credits; amt = Math.min(amt, Math.floor(credits));
     if (!(amt > 0)) return;
-    credits -= amt; cardBalance += amt; cardLastDir = "in";
+    var _tr = await wallet.transferCard("in", amt);         /* 积分→卡 原子互转 */
+    if (!_tr.ok) return;
+    credits = _tr.credits; cardBalance = _tr.card; cardLastDir = "in";
     if (cardAmtEl) cardAmtEl.value = String(amt);
     saveCredits(); lsSet(LS.card, cardBalance); syncHeroStack(); renderAll();
   }
-  function withdrawCard(){
+  async function withdrawCard(){
     var amt = _cardAmount(); if (amt < 0) amt = cardBalance; amt = Math.min(amt, Math.floor(cardBalance));
     if (!(amt > 0)) return;
-    cardBalance -= amt; credits += amt; cardLastDir = "out";
+    var _tr = await wallet.transferCard("out", amt);        /* 卡→积分 原子互转 */
+    if (!_tr.ok) return;
+    credits = _tr.credits; cardBalance = _tr.card; cardLastDir = "out";
     if (cardAmtEl) cardAmtEl.value = String(amt);
     saveCredits(); lsSet(LS.card, cardBalance); syncHeroStack(); renderAll();
   }

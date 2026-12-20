@@ -736,6 +736,7 @@
 
 <script src="core/byte_queue.js"></script>
 <script src="core/random.js"></script>
+<script src="core/idb_store.js"></script>
 <script src="core/wallet.js"></script>
 <script src="engines/sicbo_engine.js"></script>
 <script>
@@ -930,12 +931,7 @@
 
   var q = newQueue();
 
-  /* 统一钱包：交易流水 + 幂等结算。启动只恢复「本游戏 + 已过租约（5s）」的
-     遗留 PENDING——绝不碰别的游戏正在进行的牌局，也不碰可能正在另一标签页
-     掷骰中的新注金。 */
-  var wallet = new CasinoCore.Wallet("dice");
-  var _recovered = wallet.recover({ game: "dice", minAgeMs: 5000 });
-  if (_recovered) lsSave(LS.credits, wallet.balance());
+  /* 统一钱包在 credits 定义之后初始化（见下方，需传入首次运行播种值） */
 
   /* ---------------- 随机源状态行 ---------------- */
   var srcLineEl = document.getElementById("srcline");
@@ -1299,6 +1295,19 @@
   }
 
   var credits = Math.max(0, Math.floor(lsLoad(LS.credits, START_CREDITS)));
+  /* 统一钱包（IndexedDB 原子账本 + localStorage 镜像）：
+     - 首次运行用页面初值播种（seed）；
+     - 启动只恢复「本游戏 + 已过租约（5s）」的遗留 PENDING——绝不碰别的游戏
+       正在进行的牌局，也不碰可能正在另一标签页掷骰中的新注金；
+     - 就绪后以账本为准同步视图（覆盖崩溃时镜像落后一拍的残留窗口）。 */
+  var wallet = new CasinoCore.Wallet("dice", { seed: credits });
+  wallet.ready.then(function () {
+    credits = wallet.balance();
+    if (typeof updateHUD === "function") updateHUD();
+    return wallet.recover({ game: "dice", minAgeMs: 5000 });
+  }).then(function (rec) {
+    if (rec){ credits = wallet.balance(); if (typeof updateHUD === "function") updateHUD(); }
+  });
   var bet = {};
   SPOT_KEYS.forEach(function(k){ bet[k] = 0; });
   var chipIdx = 1;                 // 默认 25
@@ -1603,8 +1612,7 @@
     if (rolling) return;
     if (credits < MIN_BET && betSum() === 0){
       // 死锁保护：积分见底时补给一次（语义同其它两页的「重新开始」）
-      credits = START_CREDITS;
-      lsSave(LS.credits, credits);
+      credits = await wallet.setTo(START_CREDITS, "TOPUP");
       lastWin = null;
       updateHUD();
       setHintKey("msg.topup", { n: fmt(START_CREDITS) });
@@ -1628,7 +1636,7 @@
     stage.classList.add("rolling");   // 投掷期间落影变淡（骰子离桌）
 
     /* 统一钱包：扣注入流水（PENDING），结算/退款闭环，防重复结算与悬空注金 */
-    var tx = wallet.bet(total);
+    var tx = await wallet.bet(total);
     if (!tx){ setHintKey("msg.noCredit", null, true); rolling = false; rollBtn.disabled = false;
       clearBtn.disabled = false; Array.prototype.forEach.call(document.querySelectorAll(".spot"), function(el){ el.disabled = false; }); return; }
     credits = wallet.balance();          // 以存储为准同步视图
@@ -1639,7 +1647,7 @@
       await Promise.all([spinTo(dice[0], d[0]), spinTo(dice[1], d[1]), spinTo(dice[2], d[2])]);
 
       var r = settleOf(d, bet);
-      credits = wallet.settle(tx, r.payout);   // 幂等结算（含本金返还）
+      credits = await wallet.settle(tx, r.payout);   // 幂等结算（含本金返还）
       hands += 1;
       lastWin = r.payout - total;         // 净额
       profileStat.won  += Math.max(0, Math.floor(r.payout));
@@ -1654,7 +1662,7 @@
       else setHintKey("msg.lose", null, true);
     }catch(e){
       // 随机源不可用：整手退回，不扣分（wallet.refund 幂等）
-      credits = wallet.refund(tx);
+      credits = await wallet.refund(tx);
       updateHUD();
       resultline.className = "resultline";
       _lastResult = null;

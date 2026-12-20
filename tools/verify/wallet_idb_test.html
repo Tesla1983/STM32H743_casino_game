@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="zh">
+<meta charset="utf-8">
+<title>casino wallet — IndexedDB 原子账本测试</title>
+<body>
+<pre id="out">running...</pre>
+<script src="../../core/idb_store.js"></script>
+<script src="../../core/wallet.js"></script>
+<script>
+/* 由 wallet_idb_smoke.mjs 经 CDP 调 window.runIdbTests()，返回结果数组。 */
+window.runIdbTests = async function () {
+  var results = [];
+  function t(name, cond, detail) {
+    results.push({ name: name, ok: !!cond, detail: detail == null ? "" : String(detail) });
+  }
+  var CC = window.CasinoCore;
+
+  /* 干净起点：删库 + 清 localStorage；从镜像播种 10000 / 卡 500 */
+  await CC.IdbStore._resetForTest();
+  localStorage.clear();
+  localStorage.setItem("slot_credits", "10000");
+  localStorage.setItem("slot_card", "500");
+
+  var w = new CC.Wallet("dice");
+  var bk = await w.ready;
+  t("1 后端=idb 且从镜像播种", w.backend === "idb" && w.balance() === 10000 && w.cardBalance() === 500,
+    bk + " " + w.balance() + "/" + w.cardBalance());
+
+  /* 2) 下注 → 结算 → 幂等 */
+  var tx = await w.bet(300);
+  t("2a bet 扣款", !!tx && w.balance() === 9700, w.balance());
+  var b1 = await w.settleById(tx.id, 450);
+  var b2 = await w.settleById(tx.id, 450);          /* 重复结算：不得再加钱 */
+  t("2b 结算一次生效、重复结算幂等", b1 === 10150 && b2 === 10150, b1 + "/" + b2);
+  var entry = await w.byId(tx.id);
+  t("2c 流水状态 SETTLED", entry && entry.status === "SETTLED", entry && entry.status);
+  /* 已 SETTLED 拒绝退款 */
+  var b3 = await w.refundById(tx.id);
+  t("2d 已结算拒绝退款", b3 === 10150, b3);
+  /* payout=0 也关闭（全输） */
+  var tz = await w.bet(100);
+  await w.settleById(tz.id, 0);
+  var ez = await w.byId(tz.id);
+  t("2e 零返还也置 SETTLED", ez && ez.status === "SETTLED" && w.balance() === 10050, w.balance());
+
+  /* 3) 并发互斥：两个实例同时 bet，余额只够一笔 → 只有一笔成功 */
+  await w.setTo(1000, "TOPUP");
+  var wa = new CC.Wallet("dice"), wb = new CC.Wallet("dice");
+  await Promise.all([wa.ready, wb.ready]);
+  var both = await Promise.all([wa.bet(600), wb.bet(600)]);
+  var okN = both.filter(Boolean).length;
+  t("3 并发 bet 只有一笔成功（IDB 事务串行化）", okN === 1 && wa.balance() === 400, "ok=" + okN + " bal=" + wa.balance());
+
+  /* 4) 并发重复结算同一 tx：只入账一次 */
+  await w.setTo(1000, "TOPUP");
+  var tx2 = await wa.bet(200);
+  var ss = await Promise.all([wa.settleById(tx2.id, 500), wb.settleById(tx2.id, 500)]);
+  t("4 并发 settle 只入账一次", wa.balance() === 1300, "bal=" + wa.balance() + " ss=" + JSON.stringify(ss));
+
+  /* 5) closeRound 整局幂等（重复 + 并发） */
+  await w.setTo(5000, "TOPUP");
+  var s1 = await wa.stake(100), s2 = await wa.bet(50);
+  var r1 = await wa.closeRound([s1.id, s2.id], 220);
+  var r2 = await wb.closeRound([s1.id, s2.id], 220);   /* 另一实例重复收口 */
+  t("5 closeRound 整局幂等（跨实例）", r1 === 5170 && r2 === 5170, r1 + "/" + r2);
+
+  /* 6) recover 作用域 + 租约 */
+  var wBacc = new CC.Wallet("baccarat");
+  await wBacc.ready;
+  var tb = await wBacc.bet(500);                        /* 百家乐手局中 PENDING */
+  var wD = new CC.Wallet("dice");
+  await wD.ready;
+  var recOther = await wD.recover({ game: "dice" });
+  var tbEntry = await wD.byId(tb.id);
+  t("6a recover 不误退别的游戏", tbEntry && tbEntry.status === "PENDING", tbEntry && tbEntry.status);
+  /* 本游戏新条目在租约内不误退 */
+  var td = await wD.bet(100);
+  var recFresh = await wD.recover({ game: "dice", minAgeMs: 60000 });
+  var tdEntry = await wD.byId(td.id);
+  t("6b 租约内的新 PENDING 不误退", tdEntry && tdEntry.status === "PENDING", "rec=" + recFresh);
+  /* 无租约（minAge=0）退本游戏遗留的 */
+  var recOwn = await new CC.Wallet("dice").recover({ game: "dice" });
+  var tdAfter = await wD.byId(td.id);
+  t("6c 本游戏遗留 PENDING 被 recover 退回", tdAfter.status === "REFUNDED" && recOwn >= 1, "rec=" + recOwn);
+
+  /* 7) adjust / setTo / transferCard（原子旁路） */
+  await w.setTo(1000, "TOPUP");
+  await w.adjust(250, "JACKPOT");
+  var adjNeg = await w.adjust(-99999, "TEST");         /* 不足则拒绝 */
+  t("7a adjust 增减与拒绝负余额", w.balance() === 1250 && adjNeg === 1250, w.balance());
+  var trIn = await w.transferCard("in", 300);
+  t("7b 积分→卡 原子互转", trIn.ok && trIn.credits === 950 && trIn.card === 800, trIn.credits + "/" + trIn.card);
+  var trOut = await w.transferCard("out");              /* 全部取出 */
+  t("7c 卡→积分 全部取出", trOut.ok && trOut.credits === 1750 && trOut.card === 0, trOut.credits + "/" + trOut.card);
+
+  /* 8) 持久性：新实例（相当于刷新/重启后）状态一致；镜像同步 */
+  var w2 = new CC.Wallet("dice");
+  await w2.ready;
+  t("8a 重开后余额/卡一致", w2.balance() === 1750 && w2.cardBalance() === 0, w2.balance() + "/" + w2.cardBalance());
+  t("8b localStorage 镜像与 IDB 一致",
+    localStorage.getItem("slot_credits") === String(w2.balance()) &&
+    localStorage.getItem("slot_card") === "0",
+    localStorage.getItem("slot_credits") + "/" + localStorage.getItem("slot_card"));
+  var jMirror = JSON.parse(localStorage.getItem("slot_wallet_journal") || "[]");
+  t("8c 镜像流水随事务更新", Array.isArray(jMirror) && jMirror.length > 0, "len=" + jMirror.length);
+
+  /* 9) 全输后无遗留 PENDING（属于 dice 的） */
+  var txs = (await CC.IdbStore.open().then(function (s) { return s.snapshot(); })).txns;
+  var pendDice = txs.filter(function (x) { return x.game === "dice" && x.status === "PENDING"; }).length;
+  t("9 dice 无遗留 PENDING", pendDice === 0, "pending=" + pendDice);
+
+  var dom = document.getElementById("out");
+  if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");
+  return results;
+};
+</script>
+</body>
+</html>
