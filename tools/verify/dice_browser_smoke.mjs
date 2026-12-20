@@ -14,9 +14,12 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const profile = mkdtempSync(join(tmpdir(), "dice-smoke-"));
 const edge = spawn(EDGE, [
   "--headless", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
+  "--disable-dev-shm-usage", "--no-first-run", "--disable-extensions",
   `--remote-debugging-port=${DBG}`, `--user-data-dir=${profile}`,
   "--window-size=1366,1000", "about:blank",
-], { stdio: "ignore" });
+], { stdio: ["ignore", "ignore", "pipe"] });
+let errBuf = "";
+if (edge.stderr) edge.stderr.on("data", d => { if (errBuf.length < 4000) errBuf += d.toString(); });
 
 let ws, id = 0, loadResolve = null;
 const pending = new Map();
@@ -31,11 +34,11 @@ function send(method, params = {}, sessionId) {
 try {
   // 等调试端口就绪
   let list;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 60; i++) {
     try { list = await fetch(`http://127.0.0.1:${DBG}/json/list`).then(r => r.json()); break; }
     catch { await sleep(300); }
   }
-  if (!list) throw new Error("Edge 调试端口未就绪");
+  if (!list || !list.length) throw new Error("浏览器调试端口未就绪；stderr=" + errBuf.slice(-400));
   const page = list.find(t => t.type === "page");
   ws = new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });

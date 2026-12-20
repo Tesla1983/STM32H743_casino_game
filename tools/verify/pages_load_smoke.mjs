@@ -13,9 +13,12 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const profile = mkdtempSync(join(tmpdir(), "load-smoke-"));
 const edge = spawn(EDGE, [
   "--headless", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
+  "--disable-dev-shm-usage", "--no-first-run", "--disable-extensions",
   `--remote-debugging-port=${DBG}`, `--user-data-dir=${profile}`,
   "--window-size=1366,1000", "about:blank",
-], { stdio: "ignore" });
+], { stdio: ["ignore", "ignore", "pipe"] });
+let errBuf = "";
+if (edge.stderr) edge.stderr.on("data", d => { if (errBuf.length < 4000) errBuf += d.toString(); });
 
 let ws, id = 0;
 const pending = new Map();
@@ -30,7 +33,7 @@ function send(method, params = {}) {
 
 try {
   let list;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 60; i++) {
     try { list = await fetch(`http://127.0.0.1:${DBG}/json/list`).then(r => r.json()); break; }
     catch { await sleep(300); }
   }

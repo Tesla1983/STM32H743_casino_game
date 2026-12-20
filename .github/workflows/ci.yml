@@ -26,13 +26,14 @@ jobs:
         run: |
           python3 -m http.server 8790 --bind 127.0.0.1 >/dev/null 2>&1 &
           sleep 1
-          BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)"
-          if [ -z "$BIN" ]; then
-            for p in /usr/bin/google-chrome /opt/google/chrome/google-chrome /usr/bin/chromium-browser; do
-              [ -x "$p" ] && BIN="$p" && break
-            done
-          fi
+          BIN=""
+          for p in "$(command -v google-chrome || true)" \
+                   "$(command -v chromium || true)" \
+                   /usr/bin/google-chrome /opt/google/chrome/google-chrome /usr/bin/chromium-browser; do
+            if [ -n "$p" ] && [ -x "$p" ]; then BIN="$p"; break; fi
+          done
           echo "BROWSER_BIN=$BIN"
+          "$BIN" --version || true
           test -n "$BIN"
           export BROWSER_BIN="$BIN"
           node tools/verify/pages_load_smoke.mjs
