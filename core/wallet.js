@@ -115,12 +115,16 @@ window.CasinoCore = window.CasinoCore || {};
   };
 
   /* 会话恢复：把上次会话遗留的 PENDING 流水全部退款（崩溃/刷新兜底）。
+     opt.skipIds：跳过的交易 id 数组——交给页面自己的手级恢复逻辑处理
+     （如百家乐 resumeHand 的"就地补结算或退注"），避免双重退款。
      返回退款笔数。 */
-  Wallet.prototype.recover = function () {
+  Wallet.prototype.recover = function (opt) {
+    var skip = {};
+    if (opt && opt.skipIds) for (var s = 0; s < opt.skipIds.length; s++) skip[opt.skipIds[s]] = 1;
     var n = 0;
     for (var i = 0; i < this.journal.length; i++) {
       var tx = this.journal[i];
-      if (tx.status === "PENDING") {
+      if (tx.status === "PENDING" && !skip[tx.id]) {
         this.refund(tx);
         tx.note = "crash recovery";
         n++;
@@ -128,6 +132,63 @@ window.CasinoCore = window.CasinoCore || {};
     }
     if (n) saveJournal(this.journal);
     return n;
+  };
+
+  /* 起注登记：注金已由页面先行扣走（如 21 点逐筹码下注）时，
+     只记一条 PENDING BET 流水，不动余额。 */
+  Wallet.prototype.stake = function (amount) {
+    amount = Math.floor(amount);
+    if (!(amount > 0)) return null;
+    var bal = this.balance();
+    return persist(this.journal, {
+      id: uid(), game: this.game, type: "BET",
+      amount: amount, before: bal, after: bal,
+      status: "PENDING", t: Date.now()
+    });
+  };
+
+  /* 收口一轮：把 ids 全部标记 SETTLED（不逐笔退款——totalReturn 已含本金
+     返还），余额加 totalReturn 并记一条 SETTLE。调用方负责用快照里的
+     「已结算」标志保证只调一次（与百家乐 applySettle 同一口径）。 */
+  Wallet.prototype.closeRound = function (ids, totalReturn) {
+    totalReturn = Math.max(0, Math.floor(totalReturn || 0));
+    (ids || []).forEach(function (id) {
+      var e = this.byId(id);
+      if (e && e.status === "PENDING") e.status = "SETTLED";
+    }, this);
+    saveJournal(this.journal);
+    var before = this.balance();
+    var after = before + totalReturn;
+    if (after !== before) save(this.creditsKey, after);
+    persist(this.journal, {
+      id: uid(), game: this.game, type: "SETTLE",
+      amount: totalReturn, before: before, after: after,
+      status: "SETTLED", t: Date.now()
+    });
+    return after;
+  };
+
+  /* 按 id 找流水条目（后写优先）。跨刷新恢复用：交易对象不持有，
+     只有持久化在手局存档里的 id。 */
+  Wallet.prototype.byId = function (id) {
+    for (var i = this.journal.length - 1; i >= 0; i--) {
+      if (this.journal[i].id === id) return this.journal[i];
+    }
+    return null;
+  };
+
+  /* 按 id 结算：无此 id 或已终态 → 余额原样返回（幂等） */
+  Wallet.prototype.settleById = function (id, payout) {
+    var e = this.byId(id);
+    if (!e) return this.balance();
+    return this.settle(e, payout);
+  };
+
+  /* 按 id 退款：同上幂等 */
+  Wallet.prototype.refundById = function (id) {
+    var e = this.byId(id);
+    if (!e) return this.balance();
+    return this.refund(e);
   };
 
   CasinoCore.Wallet = Wallet;

@@ -1737,6 +1737,7 @@
 <script src="tools/verify/bj_engine.js"></script>
 <script src="core/byte_queue.js"></script>
 <script src="core/random.js"></script>
+<script src="core/wallet.js"></script>
 <script>
 (function(){
   "use strict";
@@ -1805,6 +1806,12 @@
   })();
 
   var credits = Math.max(0, Math.floor(lsLoad(LS.credits, START_CREDITS)));
+  /* 统一钱包：一轮一册（roundTxs）。筹码逐个下注时已扣走注金，deal 时登记流水；
+     保险/加倍/分牌实扣走 wallet.bet；结算/取消/刷新退款统一 closeRound 收口（ret 已含本金返还）。
+     快照级 roundSettled 标志保证收口只做一次（与百家乐 applySettle 同口径）。 */
+  var wallet = new CasinoCore.Wallet("blackjack");
+  var roundTxs = [];
+  var roundSettled = false;
   var cardBalance = Math.max(0, Math.floor(lsLoad(LS.card, 0)));
   var statPeak = Math.max(0, Math.floor(lsLoad(LS.peak, 0)));
   var statMaxWin = Math.max(0, Math.floor(lsLoad(LS.maxwin, 0)));
@@ -2653,6 +2660,10 @@
     // 开始新一局：只在这里清掉上一局保留在球内的点数 / 结果，并完成空桌初始化。
     // 放在所有守卫之后，确保「没有真正开局」时不会误清保留内容；与局结束的清牌互不干扰。
     startNewRound();
+    /* 统一钱包：主注金已在逐筹码下注时扣走，此处登记 PENDING 流水供结算收口 */
+    var _stakeTx = wallet.stake(bet.main);
+    roundTxs = _stakeTx ? [_stakeTx.id] : [];
+    roundSettled = false;
     dealing = true;
     dealBtn.disabled = true;
     setWin(0);
@@ -2715,9 +2726,8 @@
       refreshActionBtns();
 
     }catch(e){
-      // 随机源不可用等异常：主注与保险注一并原额退回，清掉本手快照后恢复下注态
-      credits += bet.main + insBet;
-      lsSave(LS.credits, credits);
+      // 随机源不可用等异常：本轮全部注金流水一次性收口退回，清掉本手快照后恢复下注态
+      credits = wallet.closeRound(roundTxs, bet.main + insBet);
       bet.main = 0; insBet = 0;
       try{ localStorage.removeItem(LS.hand); }catch(e2){}
       updateHUD();
@@ -2744,7 +2754,9 @@
         if (yes) yes.removeEventListener("click", onYes);
         if (no) no.removeEventListener("click", onNo);
         if (buy){
-          credits -= amt; lsSave(LS.credits, credits);
+          var _it = wallet.bet(amt);
+          if (_it) roundTxs.push(_it.id);
+          credits = wallet.balance();
           insBet = amt;
           playSfx("chip");
           setHintKey("verdict.insTaken", { n: fmtAmt(amt) });
@@ -2878,6 +2890,7 @@
     activeHand = 0;
     holeHidden = true;
     insBet = 0;
+    roundTxs = []; roundSettled = false;
   }
   function clearTable(){ startNewRound(); }
 
@@ -3005,8 +3018,9 @@
     // 先取牌再动资金/手状态：牌靴见底时零副作用，玩家仍可要牌或停牌
     var c = drawCard();
     if (!c){ setHintKey("msg.norand"); return; }
-    credits -= h.bet;
-    lsSave(LS.credits, credits);
+    var _dt = wallet.bet(h.bet);
+    if (_dt) roundTxs.push(_dt.id);
+    credits = wallet.balance();
     h.bet *= 2;
     h.doubled = true;
     playSfx("chip");
@@ -3030,8 +3044,9 @@
     if (shoe.length < 2){ setHintKey("msg.norand"); return; }
     var cA = drawCard(), cB = drawCard();
     if (!cA || !cB){ setHintKey("msg.norand"); return; }
-    credits -= h.bet;
-    lsSave(LS.credits, credits);
+    var _sp = wallet.bet(h.bet);
+    if (_sp) roundTxs.push(_sp.id);
+    credits = wallet.balance();
     playSfx("chip");
     updateHUD();
     var c2 = h.cards.pop();                    // 第二张挪去新手
@@ -3162,7 +3177,9 @@
       insNet = insBet * 2;
       ret += insBet * 3;
     }
-    credits += ret;
+    /* 统一钱包收口：ret 已含本金返还。先落幂等标志再动钱（与百家乐同口径：同一同步块） */
+    roundSettled = true; saveHand();
+    credits = wallet.closeRound(roundTxs, ret);
     var totalNet = net + insNet;
     if (totalNet > 0){
       setWin(totalNet);
@@ -3233,16 +3250,17 @@
   function saveHand(){
     try{
       localStorage.setItem(LS.hand, JSON.stringify({
-        v:1, phase:phase, bet:bet.main, insBet:insBet,
+        v:2, phase:phase, bet:bet.main, insBet:insBet,
         playerHands:playerHands, activeHand:activeHand,
-        dealerCards:dealerCards, holeHidden:holeHidden
+        dealerCards:dealerCards, holeHidden:holeHidden,
+        txs:roundTxs, settled:roundSettled
       }));
     }catch(e){}
   }
   function loadHand(){
     try{
       var raw = JSON.parse(lsLoadStr(LS.hand, ""));
-      if (!raw || raw.v !== 1 || !Array.isArray(raw.playerHands)) return null;
+      if (!raw || (raw.v !== 1 && raw.v !== 2) || !Array.isArray(raw.playerHands)) return null;
       var ok = true;
       raw.playerHands.forEach(function(h){
         if (!Array.isArray(h.cards) || !h.cards.every(isCardCode)) ok = false;
@@ -3280,6 +3298,8 @@
     phase = raw.phase;
     bet.main = Math.max(0, Math.floor(raw.bet || 0));
     insBet = Math.max(0, Math.floor(raw.insBet || 0));
+    roundTxs = Array.isArray(raw.txs) ? raw.txs : [];
+    roundSettled = raw.settled === true;
     if (phase === "player"){
       resumePlayer();
     } else if (phase === "bet"){
@@ -3296,12 +3316,12 @@
         return;
       }
       var back = bet.main + insBet;
-      if (back > 0){ credits += back; lsSave(LS.credits, credits); }
+      if (back > 0){ credits = wallet.closeRound(roundTxs, back); }
       bet.main = 0; insBet = 0; updateHUD();
       try{ localStorage.removeItem(LS.hand); }catch(e){}
     } else {
-      // dealer/settle：直接按快照结算
-      settleRound();
+      // dealer/settle：直接按快照结算（已收口过则跳过，防重复派彩）
+      if (!roundSettled) settleRound();
     }
   }
 

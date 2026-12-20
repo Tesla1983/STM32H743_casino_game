@@ -140,6 +140,37 @@ t("rndInt 基本范围与均匀性", async () => {});
     pass++;
   }
 
+  /* ---------- Wallet.stake / closeRound / byId（21点·德州模型） ---------- */
+  {
+    makeLS();
+    const C4 = loadCore();
+    localStorage.setItem("slot_credits", "5000");
+    const w = new C4.Wallet("blackjack");
+
+    // stake：只登记不动余额（注金已由页面先行扣走）
+    const s1 = w.stake(100);
+    assert.strictEqual(w.balance(), 5000);
+    assert.strictEqual(s1.status, "PENDING");
+    assert.strictEqual(s1.before, s1.after);
+    // 实扣（保险/加倍/分牌）
+    const s2 = w.bet(50);
+    assert.strictEqual(w.balance(), 4950);
+    // byId
+    assert.strictEqual(w.byId(s1.id).amount, 100);
+    assert.strictEqual(w.byId("nonexistent"), null);
+    // closeRound：全部收口 + 总返还入账
+    assert.strictEqual(w.closeRound([s1.id, s2.id], 220), 5170);
+    assert.strictEqual(w.byId(s1.id).status, "SETTLED");
+    assert.strictEqual(w.byId(s2.id).status, "SETTLED");
+    // 全输收口：返还 0 也置 SETTLED，不留 PENDING
+    const s3 = w.stake(80);
+    assert.strictEqual(w.closeRound([s3.id], 0), 5170);
+    assert.strictEqual(w.byId(s3.id).status, "SETTLED");
+
+    console.log("OK   Wallet stake/closeRound/byId（先扣后登记模型）");
+    pass++;
+  }
+
   /* ---------- sicbo 引擎（对照原实现语义） ---------- */
   {
     const S = C.sicbo;

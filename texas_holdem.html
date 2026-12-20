@@ -883,6 +883,7 @@
 
 <script src="core/byte_queue.js"></script>
 <script src="core/random.js"></script>
+<script src="core/wallet.js"></script>
 <script>
 (function(){
   "use strict";
@@ -1645,7 +1646,8 @@
   var G = {
     phase:"preflop", board:[], pot:0, toCall:0, highBet:0, minRaise:BLINDS.bb,
     button:0, actor:-1, busy:false, paused:false, autoHero:false, showdown:false,
-    seats:[], deck:[], handNo:0, timer:null, dealErr:null, started:false
+    seats:[], deck:[], handNo:0, timer:null, dealErr:null, started:false,
+    heroTxs:[]   /* 统一钱包：本手英雄注金流水 id，取消/结算按 id 幂等收口 */
   };
   var raiseVal = 800;
   var hintEl = document.getElementById("hint");
@@ -1771,8 +1773,14 @@
     else newBet = Math.min(a.amt, s.bet + s.stack);                 // raise
     var putIn = Math.max(0, newBet - s.bet);
     if (putIn > s.stack){ putIn = s.stack; newBet = s.bet + s.stack; }
+    if (s.hero){
+      var _t = wallet.bet(putIn);
+      if (!_t){ cancelHand("msg.srcFail"); return; }   // 跨页把余额抽走等极端情形：整手取消退款
+      G.heroTxs.push(_t.id);
+      credits = wallet.balance();
+      saveCredits(); s.stack = credits;
+    }
     s.stack -= putIn; s.bet = newBet; s.total += putIn; G.pot += putIn;
-    if (s.hero){ credits -= putIn; saveCredits(); s.stack = credits; }
     if (s.stack === 0) s.allIn = true;
     s.lastAct = a.kind; s.acted = true;
     if (newBet > G.highBet){
@@ -1792,8 +1800,14 @@
   function postBlind(s, amt){
     if (s.hero) syncHeroStack();                  // 盲注同样以钱包为准，避免扣出负余额
     var put = Math.min(amt, s.stack);
+    if (s.hero){
+      var _b = wallet.bet(put);
+      if (!_b){ cancelHand("msg.srcFail"); return; }
+      G.heroTxs.push(_b.id);
+      credits = wallet.balance();
+      saveCredits(); s.stack = credits;
+    }
     s.stack -= put; s.bet += put; s.total += put; G.pot += put;
-    if (s.hero){ credits -= put; saveCredits(); s.stack = credits; }
     if (s.stack === 0) s.allIn = true;
   }
   async function doAction(idx, a){
@@ -1973,6 +1987,7 @@
     // 数据异常自愈：多人摊牌却未发满 5 张公共牌（损坏存档 / 非法推进）不能据此定胜负，取消本手
     if (cont.length > 1 && G.board.length < 5){ cancelHand("msg.dataBad"); return; }
     G.phase = "showdown"; G.busy = true; G.showdown = true;
+    var _heroAward = 0, _heroBack = 0;      /* 统一钱包：本手英雄应收（含本金返还）/ 退款额 */
     var potBefore = G.pot;                           // 守恒断言：派彩总额须等于结算前底池
     var refunded = false;                            // 异常兜底：零投入座位不得收池，本手投入原额退还
     var cmp = null;                                   // 玩家与最强对手的牌型对比（仅摊牌时记录）
@@ -1985,13 +2000,13 @@
       var w = cont[0];
       // 唯一未弃牌者必须本手真实投入过筹码才可收池；零投入座位（破产未取款等异常）不得白拿
       if (w && (w.total || 0) > 0){
-        awards[w.idx] = G.pot; w.stack += G.pot; w.won = true; if (w.hero){ credits += G.pot; saveCredits(); }
+        awards[w.idx] = G.pot; w.stack += G.pot; w.won = true; if (w.hero){ _heroAward += G.pot; }
         winnerName = w.name; winnerCards = bestCards(w.hole.concat(G.board));
         if (w.hero) heroCards = winnerCards;
       } else {
         G.seats.forEach(function(s){
           var back = Math.max(0, s.total || 0);
-          if (back > 0){ s.stack += back; if (s.hero){ credits += back; saveCredits(); s.stack = credits; } }
+          if (back > 0){ s.stack += back; if (s.hero){ _heroBack += back; s.stack = credits; } }
         });
         refunded = true;
         logEvent("error", "msg.dataBad", { pot:potBefore, reason:"zero-invest uncontested" });
@@ -2001,7 +2016,7 @@
       var results = {};
       cont.forEach(function(s){ results[s.idx] = bestOf(s.hole.concat(G.board)) || [0]; });
       awards = distributePots(cont, results);
-      G.seats.forEach(function(s){ if (awards[s.idx] > 0){ s.stack += awards[s.idx]; if (s.hero){ credits += awards[s.idx]; saveCredits(); } } });
+      G.seats.forEach(function(s){ if (awards[s.idx] > 0){ s.stack += awards[s.idx]; if (s.hero){ _heroAward += awards[s.idx]; } } });
       G.pot = 0;
       // 记录「玩家最佳牌型 vs 未弃牌对手中最强牌型」，供结算裁决条追加对比文案
       if (cont.some(function(s){ return s.hero; })){
@@ -2024,6 +2039,12 @@
       if (bestWinner){ winnerHandCat = bestWinner[0];
         if (bestWinnerSeat){ winnerName = bestWinnerSeat.name; winnerCards = bestCards(bestWinnerSeat.hole.concat(G.board)); } }
     }
+    /* 统一钱包收口：本手全部注金流水一次结清（award/退款已含本金返还；全输也收口成 SETTLED） */
+    var _ret = _heroAward + _heroBack;
+    credits = wallet.closeRound(G.heroTxs, _ret);
+    var _hs = G.seats[heroIdx()];
+    if (_hs && _ret > 0) _hs.stack = credits;
+    saveCredits();
     // 守恒断言：派彩总额必须等于结算前底池（退款兜底除外，其原额退还另行处理）
     var paid = 0; G.seats.forEach(function(s){ paid += awards[s.idx]; });
     if (!refunded && paid !== potBefore) logEvent("error", "msg.dataBad", { pot:potBefore, paid:paid });
@@ -2066,11 +2087,15 @@
     clearDealTimers();                            // 排队中的逐张发牌音效一并取消
     if (_dealClearTimer) clearTimeout(_dealClearTimer);
     clearDealDelay();                             // 复位公共牌翻转延迟，避免牌面已清空却仍延迟翻开
+    /* 统一钱包：本手全部注金流水逐笔退款（幂等；无 id 的旧档走下方 stack 回补兜底） */
+    var _ids = G.heroTxs || [];
+    for (var _i = 0; _i < _ids.length; _i++) credits = wallet.refundById(_ids[_i]);
+    saveCredits();
     G.seats.forEach(function(s){
       var back = Math.max(0, s.total || 0);
       if (back > 0){
         s.stack += back;
-        if (s.hero){ credits += back; saveCredits(); s.stack = credits; }   // 退还全局钱包
+        if (s.hero){ s.stack = credits; }   // 退还全局钱包
       }
       s.bet = 0; s.total = 0; s.folded = false; s.allIn = false; s.acted = false; s.callOnly = false; s.lastAct = ""; s.won = false; s.hole = [];
     });
@@ -2100,7 +2125,8 @@
         stack:s.stack, bet:s.bet, total:s.total, folded:!!s.folded, allIn:!!s.allIn,
         acted:!!s.acted, callOnly:!!s.callOnly, hole:(s.hole || []).slice(), lastAct:s.lastAct || "", won:!!s.won };
       }),
-      result:_lastResult || null
+      result:_lastResult || null,
+      heroTxs:(G.heroTxs || []).slice()
     };
   }
   function saveGame(){
@@ -2187,6 +2213,7 @@
     used = used.concat(G.board);
     G.deck = FULL_DECK.filter(function(c){ return used.indexOf(c) < 0; });
     G.dealErr = null; G.started = true;
+    G.heroTxs = Array.isArray(d.heroTxs) ? d.heroTxs : [];
     _lastResult = d.result || null;
     renderAll();
     renderVerdict(_lastResult);
@@ -2234,6 +2261,7 @@
         else if (!isFinite(s.stack) || s.stack <= 0) s.stack = START_NPC;  // NPC 破产/异常则补充桌币，保持满员
       });
       G.board = []; G.pot = 0; G.highBet = 0; G.minRaise = BLINDS.bb; G.dealErr = null;
+      G.heroTxs = [];
       var hole = await dealCards(12);                  // 先取牌：失败则本手不推进（handNo / 按钮位不变）
       G.handNo += 1;
       G.button = (G.handNo === 1) ? 0 : (G.button + 1) % 6;

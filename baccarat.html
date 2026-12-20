@@ -1736,6 +1736,7 @@
 
 <script src="core/byte_queue.js"></script>
 <script src="core/random.js"></script>
+<script src="core/wallet.js"></script>
 <script>
 (function(){
   "use strict";
@@ -1827,6 +1828,9 @@
     return [];
   })();
   var brokeFlag = (credits < 1 && cardBalance < 1);
+  /* 统一钱包：交易流水 + 幂等结算。本页手级恢复（resumeHand / h.settled）是权威，
+     故不调 wallet.recover()——未结算的手由 resume 逻辑就地补结算或退注。 */
+  var wallet = new CasinoCore.Wallet("baccarat");
 
   // 注位：p/b/t 是主注，pp/bp/l6 是附加注（闲对 / 庄对 / 幸运六）
   var bet = { p:0, b:0, t:0, pp:0, bp:0, l6:0 };
@@ -3204,7 +3208,7 @@
     }
 
     if (st.credit > 0){
-      credits += st.credit;
+      credits = (h.tx ? wallet.settleById(h.tx, st.credit) : credits + st.credit);
       if (st.net > 0){
         statWon += st.net;
         if (st.net > statMaxWin){ statMaxWin = st.net; lsSave(LS.maxwin, statMaxWin); }
@@ -3251,7 +3255,7 @@
          （h.settled 先落盘、同一个同步块里派彩再 clearHand），这里不分青红皂白再退一次，
          同一手就赔了两遍。 */
       if (h.settled !== true){
-        credits += betSum(h.bet);
+        credits = (h.tx ? wallet.refundById(h.tx) : credits + betSum(h.bet));
         persist(); updateHUD();
         setHintKey("msg.void");
       }
@@ -3326,8 +3330,12 @@
     saveShoe();
     saveHand(h);
 
-    // 扣注
-    credits -= total;
+    // 扣注（统一钱包）：余额以存储为准；流水 id 写进手局存档，结算/退款按 id 幂等收口
+    var _tx = wallet.bet(total);
+    if (!_tx){ showNotEnough(); dealing = false; dealBtn.disabled = false; updateHUD(); return; }
+    h.tx = _tx.id;
+    saveHand(h);
+    credits = wallet.balance();
     statLost += total;
     statHands += 1;
     persist();
