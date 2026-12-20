@@ -229,7 +229,7 @@ window.CasinoCore = window.CasinoCore || {};
       if (self.backend === "idb") {
         var id = idOf(tx);
         if (!id) return self._afterIdb(null).then(function () { return self.balance(); });
-        return self._store.settle(id, payout).then(function (r) {
+        return self._store.settle(id, payout, self.game).then(function (r) {
           return self._afterIdb(r).then(function () {
             if (tx && typeof tx === "object") tx.status = r.ok ? "SETTLED" : (r.already && r.already !== "missing" ? r.already : tx.status);
             return self.balance();
@@ -250,7 +250,7 @@ window.CasinoCore = window.CasinoCore || {};
       if (self.backend === "idb") {
         var id = idOf(tx);
         if (!id) return self.balance();
-        return self._store.refund(id).then(function (r) {
+        return self._store.refund(id, self.game).then(function (r) {
           return self._afterIdb(r).then(function () {
             if (tx && typeof tx === "object") tx.status = r.ok ? "REFUNDED" : (r.already && r.already !== "missing" ? r.already : tx.status);
             return self.balance();
@@ -426,6 +426,10 @@ window.CasinoCore = window.CasinoCore || {};
   Wallet.prototype._legacySettle = function (tx, payout) {
     if (typeof tx === "string") { this._legacyEnsure(); tx = this._lookup(tx); }
     var cur = this._fresh(tx);
+    if (cur && this.game && cur.game && cur.game !== this.game) {   /* P0-1：跨游戏拒绝 */
+      if (tx) tx.status = cur.status;
+      return this.balance();
+    }
     if (!cur || cur.status !== "PENDING") {
       if (cur && tx) tx.status = cur.status;
       return this.balance();
@@ -450,6 +454,10 @@ window.CasinoCore = window.CasinoCore || {};
   Wallet.prototype._legacyRefund = function (tx) {
     if (typeof tx === "string") { this._legacyEnsure(); tx = this._lookup(tx); }
     var cur = this._fresh(tx);
+    if (cur && this.game && cur.game && cur.game !== this.game) {   /* P0-1：跨游戏拒绝 */
+      if (tx) tx.status = cur.status;
+      return this.balance();
+    }
     if (!cur || cur.status !== "PENDING") {
       if (cur && tx) tx.status = cur.status;
       return this.balance();
@@ -494,12 +502,15 @@ window.CasinoCore = window.CasinoCore || {};
   Wallet.prototype._legacyCloseRound = function (ids, totalReturn) {
     ids = ids || [];
     var st = this._legacyEnsure();
-    var anyPending = false;
+    var pending = [], wrong = false;
     for (var i = 0; i < ids.length; i++) {
       var e = this._lookup(ids[i]);
-      if (e && e.status === "PENDING") { e.status = "SETTLED"; anyPending = true; }
+      if (!e) continue;
+      if (this.game && e.game && e.game !== this.game) { wrong = true; break; }  /* P0-1：任一跨 game 整局拒绝 */
+      if (e.status === "PENDING") pending.push(e);
     }
-    if (ids.length && !anyPending) return st.credits;
+    if (ids.length && (wrong || !pending.length)) return st.credits;
+    pending.forEach(function (e) { e.status = "SETTLED"; e.closedAt = Date.now(); });
     var before = st.credits;
     var after = before + totalReturn;
     if (after !== before) st.credits = after;

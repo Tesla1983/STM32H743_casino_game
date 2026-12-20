@@ -182,6 +182,29 @@ function t(name, ok, detail) {
     t("Wallet adjust/setTo/transferCard（legacy 实现）", true);
   }
 
+  /* ---------- P0-1 legacy 跨游戏拒绝回归 ---------- */
+  {
+    makeLS();
+    const C6 = loadCore();
+    localStorage.setItem("slot_credits", "8000");
+    const wA = new C6.Wallet("baccarat");
+    const tx = await wA.bet(400);
+    const wB = new C6.Wallet("holdem");
+    await wB.settleById(tx.id, 9999);
+    assert(wA.balance() === 7600, "跨游戏 settle 后 baccarat 余额不变");
+    const e1 = await wB.byId(tx.id);
+    assert(e1 && e1.status === "PENDING", "交易未被跨游戏结算");
+    await wB.refundById(tx.id);
+    assert(wA.balance() === 7600, "跨游戏 refund 后余额不变");
+    await wB.closeRound([tx.id], 5000);
+    assert(wA.balance() === 7600, "跨游戏 closeRound 后余额不变");
+    /* 本游戏正常收口不受影响 */
+    await wA.closeRound([tx.id], 0);
+    const e2 = await wA.byId(tx.id);
+    assert(e2.status === "SETTLED" && wA.balance() === 7600, "本游戏 closeRound 正常");
+    t("legacy 跨游戏攻击拒绝（settle/refund/closeRound）", true);
+  }
+
   /* ---------- sicbo 引擎 ---------- */
   {
     const S = C.sicbo;

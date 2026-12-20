@@ -22,9 +22,9 @@
  *  每个公开方法 = 一个 readwrite 事务；返回 Promise：
  *    bet(amount, game)               → {ok, txn?, balance}
  *    stake(amount, game)             → {ok, txn?, balance}（不动余额，先扣后登记）
- *    settle(id, payout)              → {ok, already?, balance}（payout=0 也关闭）
- *    refund(id)                      → {ok, already?, balance}
- *    closeRound(ids, totalReturn, game) → {ok, already?, balance}（整局幂等）
+ *    settle(id, payout, expectedGame) → {ok, already?: missing|wrong_game|<status>, balance}
+ *    refund(id, expectedGame)        → {ok, already?: missing|wrong_game|<status>, balance}
+ *    closeRound(ids, totalReturn, game) → {ok, already?, balance}（全量预检，任一失败整事务不变）
  *    recover(game, minAgeMs, skipIds) → {count, balance}
  *    getTxn(id)                      → txn | null
  *    snapshot()                      → {credits, txns, log}（建镜像用）
@@ -39,8 +39,31 @@ window.CasinoCore = window.CasinoCore || {};
   var DB_VER = 2;
   var LOG_CAP = 200;
 
+  /* P1-1：交易 ID 与游戏随机性明确分离——优先 crypto 128bit；
+     Date.now+Math.random 仅作最后回退（Node 桩环境）。 */
   function uid() {
+    try {
+      if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID();
+      if (typeof crypto !== "undefined" && crypto.getRandomValues) {
+        var b = crypto.getRandomValues(new Uint8Array(16));
+        var h = "";
+        for (var i = 0; i < 16; i++) h += ("0" + b[i].toString(16)).slice(-2);
+        return "w" + h;
+      }
+    } catch (e) {}
     return "w" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  }
+
+  /* P1-1：txns keyPath=id 唯一键冲突重试（UUID 冲突理论极低，防御性兜底） */
+  function putUniqueTxn(txns, obj, onDone) {
+    var tries = 0;
+    (function attempt() {
+      txns.get(obj.id).onsuccess = function (e) {
+        if (e.target.result && ++tries < 3) { obj.id = uid(); attempt(); return; }
+        txns.put(obj);
+        if (onDone) onDone();
+      };
+    })();
   }
 
   function openDb() {
@@ -92,8 +115,9 @@ window.CasinoCore = window.CasinoCore || {};
         var after = bal - amount, id = uid(), t = Date.now();
         acc.put(after, "credits");
         var obj = { id: id, game: game, type: "BET", amount: amount, before: bal, after: after, status: "PENDING", t: t };
-        txns.put(obj);
-        log.add({ id: id, game: game, type: "BET", amount: amount, before: bal, after: after, status: "PENDING", t: t });
+        putUniqueTxn(txns, obj, function () {
+          log.add({ id: obj.id, game: game, type: "BET", amount: amount, before: bal, after: after, status: "PENDING", t: t });
+        });
         result = { ok: true, txn: obj, balance: after };
       };
     });
@@ -115,15 +139,17 @@ window.CasinoCore = window.CasinoCore || {};
         var bal = Math.max(0, Math.floor(e.target.result || 0));
         var id = uid(), t = Date.now();
         var obj = { id: id, game: game, type: "BET", amount: amount, before: bal, after: bal, status: "PENDING", t: t };
-        txns.put(obj);
-        log.add({ id: id, game: game, type: "BET", amount: amount, before: bal, after: bal, status: "PENDING", t: t });
+        putUniqueTxn(txns, obj, function () {
+          log.add({ id: obj.id, game: game, type: "BET", amount: amount, before: bal, after: bal, status: "PENDING", t: t });
+        });
         result = { ok: true, txn: obj, balance: bal };
       };
     });
   };
 
-  /* 结算：事务内重读 tx → 仅 PENDING 可结算（幂等）；payout=0 也置 SETTLED */
-  Store.prototype.settle = function (id, payout) {
+  /* 结算：事务内重读 tx → 仅 PENDING 可结算（幂等）；payout=0 也置 SETTLED。
+     P0-1：expectedGame 归属校验在事务内强制——跨游戏 ID 一律 wrong_game 拒绝。 */
+  Store.prototype.settle = function (id, payout, expectedGame) {
     payout = Math.max(0, Math.floor(payout || 0));
     var self = this;
     return new Promise(function (resolve, reject) {
@@ -138,6 +164,7 @@ window.CasinoCore = window.CasinoCore || {};
         txns.get(id).onsuccess = function (e2) {
           var t = e2.target.result;
           if (!t) { result = { ok: false, already: "missing", balance: bal }; return; }
+          if (expectedGame && t.game !== expectedGame) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
           if (t.status !== "PENDING") { result = { ok: false, already: t.status, balance: bal }; return; }
           var after = bal + payout, now = Date.now();
           t.status = "SETTLED"; t.payout = payout; t.closedAt = now;
@@ -150,8 +177,9 @@ window.CasinoCore = window.CasinoCore || {};
     });
   };
 
-  /* 退款：事务内重读 tx → 仅 PENDING 可退（已 SETTLED 拒绝退款）；原额退回 */
-  Store.prototype.refund = function (id) {
+  /* 退款：事务内重读 tx → 仅 PENDING 可退（已 SETTLED 拒绝退款）；原额退回。
+     P0-1：expectedGame 归属校验同 settle。 */
+  Store.prototype.refund = function (id, expectedGame) {
     var self = this;
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
@@ -165,6 +193,7 @@ window.CasinoCore = window.CasinoCore || {};
         txns.get(id).onsuccess = function (e2) {
           var t = e2.target.result;
           if (!t) { result = { ok: false, already: "missing", balance: bal }; return; }
+          if (expectedGame && t.game !== expectedGame) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
           if (t.status !== "PENDING") { result = { ok: false, already: t.status, balance: bal }; return; }
           var after = bal + t.amount, now = Date.now();
           t.status = "REFUNDED"; t.closedAt = now;
@@ -177,8 +206,9 @@ window.CasinoCore = window.CasinoCore || {};
     });
   };
 
-  /* 整局收口：事务内逐个重读 ids，全非 PENDING → 幂等 no-op；
-     否则 PENDING→SETTLED，余额加 totalReturn 并记一条 SETTLE。 */
+  /* 整局收口：事务内先全量预检——所有 id 存在、归属同一 game、均可关闭；
+     任一失败（missing / wrong_game / 已终态）整事务不变，绝不部分关闭。
+     预检通过才统一 PENDING→SETTLED + 余额加 totalReturn + 记一条 SETTLE。 */
   Store.prototype.closeRound = function (ids, totalReturn, game) {
     totalReturn = Math.max(0, Math.floor(totalReturn || 0));
     ids = ids || [];
@@ -192,26 +222,31 @@ window.CasinoCore = window.CasinoCore || {};
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
       acc.get("credits").onsuccess = function (e) {
         var bal = Math.max(0, Math.floor(e.target.result || 0));
-        function finish(anyPending) {
-          if (ids.length && !anyPending) { result = { ok: false, already: true, balance: bal }; return; }
-          var after = bal + totalReturn, now = Date.now();
+        if (!ids.length) {
+          var after0 = bal + totalReturn, now0 = Date.now();
+          if (after0 !== bal) acc.put(after0, "credits");
+          log.add({ id: uid(), game: game, type: "SETTLE", amount: totalReturn, before: bal, after: after0, status: "SETTLED", t: now0 });
+          result = { ok: true, balance: after0 };
+          return;
+        }
+        txns.getAll().onsuccess = function (e2) {
+          var map = {};
+          (e2.target.result || []).forEach(function (t) { map[t.id] = t; });
+          var fail = null, targets = [];
+          for (var i = 0; i < ids.length; i++) {
+            var t = map[ids[i]];
+            if (!t) { fail = fail || "missing"; continue; }
+            if (game && t.game !== game) { fail = fail || "wrong_game"; continue; }
+            if (t.status !== "PENDING") { fail = fail || t.status; continue; }
+            targets.push(t);
+          }
+          if (fail) { result = { ok: false, already: fail, balance: bal }; return; }  /* 整事务不变 */
+          var now = Date.now(), after = bal + totalReturn;
+          targets.forEach(function (t) { t.status = "SETTLED"; t.closedAt = now; txns.put(t); });
           if (after !== bal) acc.put(after, "credits");
           log.add({ id: uid(), game: game, type: "SETTLE", amount: totalReturn, before: bal, after: after, status: "SETTLED", t: now });
           result = { ok: true, balance: after };
-        }
-        if (!ids.length) { finish(true); return; }
-        var remaining = ids.length, anyPending = false;
-        ids.forEach(function (id) {
-          txns.get(id).onsuccess = function (e2) {
-            var t = e2.target.result;
-            if (t && t.status === "PENDING") {
-              t.status = "SETTLED"; t.closedAt = Date.now();
-              txns.put(t);
-              anyPending = true;
-            }
-            if (--remaining === 0) finish(anyPending);
-          };
-        });
+        };
       };
     });
   };
