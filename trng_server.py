@@ -237,8 +237,47 @@ class Handler(BaseHTTPRequestHandler):
         except (ConnectionAbortedError, BrokenPipeError, OSError):
             self.close_connection = True
 
+    # 允许的页面来源：start_casino.py 的 PAGE_PORT=8788、PAGE_PORT_TRIES=20，
+    # 即 http://127.0.0.1:8788~8807（以及 localhost 同段）。改那边的端口段时此处须同步。
+    _PAGE_PORT_MIN = 8788
+    _PAGE_PORT_MAX = 8807
+
+    def _origin_ok(self) -> tuple[str, bool]:
+        """校验跨源请求来源，返回 (可回显的 Origin, 是否允许)。
+
+        允许：
+          - 无 Origin 头：本机脚本 / curl（非浏览器），放行但不设 ACAO；
+          - Origin: null：file:// 打开（start_casino.py --file 回退路径）；
+          - http://127.0.0.1 或 localhost 的 8788~8807：项目静态页正常端口段。
+        拒绝：其它任意来源——避免外部网页随意读取本地随机源、消耗缓冲。
+        """
+        origin = self.headers.get("Origin")
+        if not origin:
+            return "", True
+        o = origin.strip()
+        if o == "null":
+            return o, True
+        try:
+            p = urlparse(o)
+            port = p.port or 80
+        except (ValueError, Exception):
+            return "", False
+        if p.scheme == "http" and p.hostname in ("127.0.0.1", "localhost") \
+                and self._PAGE_PORT_MIN <= port <= self._PAGE_PORT_MAX:
+            return o, True
+        return "", False
+
+    def _reject_origin(self):
+        self.send_response(403)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _cors(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
+        allowed, ok = self._origin_ok()
+        if ok and allowed:
+            self.send_header("Access-Control-Allow-Origin", allowed)
+            self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "*")
         self.send_header("Cache-Control", "no-store")
@@ -258,11 +297,19 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def do_OPTIONS(self):
+        _, ok = self._origin_ok()
+        if not ok:
+            self._reject_origin()
+            return
         self.send_response(204)
         self._cors()
         self.end_headers()
 
     def do_GET(self):
+        _, ok = self._origin_ok()
+        if not ok:
+            self._reject_origin()
+            return
         u = urlparse(self.path)
         if u.path == "/status":
             ent = _ent.status() if _ent else None

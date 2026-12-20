@@ -21,7 +21,10 @@
  *   $?PING            -> $!PONG
  *   $?RND,<n>         -> $!RND,<n>*HH\r\n + n 字节裸随机
  *   $?VER             -> $!VER,RNGDONGLE-1.0        （GUI 固件不答这条，可据此区分固件）
- *   $?STAT            -> $!STAT,<总字节>,<错误数>,<开机自检 0/1>
+ *   $?STAT            -> $!STAT,<总字节>,<错误数>,<健康门闩 0/1>
+ *
+ * 健康门闩：自检通过才置 1；自检失败或运行期不可恢复故障清 0，此后 $?RND 一律回 $!ERR。
+ * PING 仍可应答（只表示"板子在线"，不代表熵源健康）——主机必须读 STAT 才能区分。
  */
 
 #include <string.h>
@@ -33,14 +36,10 @@
 #define FW_TAG        "RNGDONGLE-1.0"
 #define PCLK2_HZ      64000000u       /* 复位默认：HSI 64 MHz，APB2 分频 /1 */
 #define UART_BAUD     115200u
-#define RNG_BOOT_CHECK 32u            /* 开机取多少字节做"源卡死"粗检 */
 
 /* rng_service.c 依赖的两个符号（语义见 include/SYSTEM/usart/usart.h） */
 volatile uint8_t  g_usart_rx_buf[USART_REC_LEN];
 volatile uint16_t g_usart_rx_sta = 0;
-
-/* 诊断：1 = 开机粗检通过（32 字节不全相同），0 = 源疑似卡死 */
-static uint8_t g_boot_ok = 0;
 
 /* ------------------------------------------------------------------------- */
 /* 启动：startup_gcc.s 里 `bl board_init_memory` —— 把 .data 从 flash 搬到 DTCM、清 .bss。
@@ -184,33 +183,18 @@ static void send_stat(void)
     buf[at++] = ',';
     at = u32_ascii(g_rng_err, buf, at);
     buf[at++] = ',';
-    at = u32_ascii((uint32_t)g_boot_ok, buf, at);
+    at = u32_ascii((uint32_t)rng_service_healthy(), buf, at);
     buf[at++] = '\r';
     buf[at++] = '\n';
     uart1_send((const uint8_t *)buf, (uint32_t)at);
 }
 
 /* ------------------------------------------------------------------------- */
-/* 开机粗检：连续 32 字节全相同 ⇒ 源疑似卡死（真随机出现这种情况的概率约 2^-248）。
- * 只置标志、不阻塞；详情由 $?STAT 报出来，避免"看着像是好的"这种默认假设。 */
-static void rng_boot_check(void)
-{
-    uint8_t buf[RNG_BOOT_CHECK];
-    if (rng_service_bytes(buf, RNG_BOOT_CHECK) != 0) { g_boot_ok = 0; return; }
-
-    uint8_t same = 1;
-    for (uint32_t i = 1; i < RNG_BOOT_CHECK; i++)
-    {
-        if (buf[i] != buf[0]) { same = 0; break; }
-    }
-    g_boot_ok = same ? 0u : 1u;
-}
-
 int main(void)
 {
     uart1_hw_init();
     rng_service_init();          /* RNG 时钟 = HSI48，丢前 4 字（H7 勘误） */
-    rng_boot_check();
+    rng_service_selfcheck();     /* 512B 自检：全同/频数/游程；失败则门闩保持 0，$?RND 回 $!ERR */
 
     for (;;)
     {

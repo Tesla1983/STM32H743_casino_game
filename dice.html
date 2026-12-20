@@ -963,13 +963,15 @@
     this.p += 2;
     return v;
   };
-  /* 均匀整数 [0,k)：16bit 拒绝采样，丢掉除不尽的尾巴，消除取模偏差 */
+  /* 均匀整数 [0,k)：16bit 拒绝采样，丢掉除不尽的尾巴，消除取模偏差。
+   * 512 次上限：随机源恒定吐出被拒绝区间时不再死循环，抛错由 roll 的 catch 整手取消。 */
   async function rndInt(k, q){
     var M = 65536 - (65536 % k);
-    for (;;){
+    for (var guard = 0; guard < 512; guard++){
       var v = await q.u16();
       if (v < M) return v % k;
     }
+    throw new Error("DATA:entropy bias");
   }
 
   var q = new ByteQueue();

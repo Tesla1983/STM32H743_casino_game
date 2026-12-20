@@ -8,15 +8,15 @@
     offline off   种子池历史表 → ChaCha20 DRBG（可复算，适合回归）
 
 协议（固件实现见 firmware/rng_dongle/vendor/src/rng_service.c）：
-    主机 → 板子： $?PING
+    主机 → 板子： $?PING
                      探测
-                 $?RND,<n>
+                 $?RND,<n>
                   请求 n 字节（1..4096）
-    板子 → 主机： $!PONG
+    板子 → 主机： $!PONG
 
-                 $!RND,<n>*HH
+                 $!RND,<n>*HH
  + n 字节裸随机
-                 $!ERR
+                 $!ERR
 
   校验：XOR 覆盖 `"$!RND,<n>"` **全串（含 `$`）**，别按"只算 payload"去实现。
 
@@ -565,8 +565,15 @@ def _load_or_init_state(snapshot_path: str) -> tuple[int, bytes]:
                        "updated": time.time(),
                        "updated_iso": time.strftime("%Y-%m-%d %H:%M:%S")}, f)
         os.replace(tmp, st_path)
-    except Exception:
-        pass          # 写不了就照常跑（最坏：下次重启重复同一代）
+    except Exception as e:
+        # 持久化失败必须 fail-fast：若旧 .state 仍在而新一代没写进去，
+        # 下次启动会重读旧 generation + 旧 salt，重放同一条随机流。
+        # 离线审计链以"可复现但不重放"为前提，静默继续会破坏这个前提，
+        # 因此直接拒绝启动（调用方 trng_server.py 会捕获并报错退出）。
+        raise EntropyUnavailable(
+            f"熵快照状态文件写不进去（{st_path}）：{e}；"
+            f"请检查目录写权限，换可写目录或删除旧 .state 后重试"
+        ) from e
     return gen, bytes.fromhex(salt_hex)
 
 

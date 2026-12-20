@@ -62,6 +62,8 @@ audit_random_raw.json
 audit_random_raw.md
 audit_sicbo_stream.json
 audit_sicbo_stream.md
+audit_raw_newfw.bin
+audit_newfw.md
 
 # 无头截图 / CDP 测试 profile（本地验证产物）
 _shots/

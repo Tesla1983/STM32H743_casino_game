@@ -23,8 +23,20 @@
 /* 初始化 RNG 外设与时钟。必须在 HAL/clocks 起来之后调用（main 里 usart_init 之后即可）。 */
 void rng_service_init(void);
 
-/* 填充 out[0..n) 为硬件真随机字节。返回 0=成功，-1=出现 RNG 错误（已尝试恢复）。 */
+/* 填充 out[0..n) 为硬件真随机字节。返回 0=成功，-1=出现 RNG 错误（已尝试恢复）。
+ * 健康门闩：自检未通过/运行期不可恢复故障时直接返回 -1，绝不吐出可疑字节。 */
 int  rng_service_bytes(uint8_t *out, uint32_t n);
+
+/* 开机自检：512 字节 + 全同检测 + 单比特频数 + 最长游程。
+ * 只有全部通过才打开健康门闩；失败时门闩保持关闭。 */
+void rng_service_selfcheck(void);
+
+/* 健康状态：0=FAULT（未自检 / 自检失败 / 恢复失败），1=健康可供数。
+ * 供 $?STAT 上报，也供主机连接时判定设备是否真的可用。 */
+uint8_t rng_service_healthy(void);
+
+/* 主动进入 FAULT（保留给上层扩展：如未来加入的周期性健康检测）。 */
+void rng_service_fault(void);
 
 /* 在 main 循环里轮询 USART1 命令（$?RND,<n> / $?PING），并回送响应。 */
 void rng_service_poll(void);

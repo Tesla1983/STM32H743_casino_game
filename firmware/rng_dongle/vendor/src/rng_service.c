@@ -10,8 +10,10 @@
  *
  *   板子 → 主机：   $!RND,<n>*<HH>\r\n   头帧（HH = 头帧 ASCII 的 XOR 校验，2 位 hex）
  *                   <n 字节裸随机>        紧跟其后的定长二进制负载（避免 $/CRLF 歧义）
- *                   $!ERR\r\n            RNG 持续出错（已尝试恢复仍失败）
+ *                   $!ERR\r\n            RNG 持续出错 / 健康门闩未开（自检失败或FAULT）
  *                   $!PONG\r\n           对 $?PING 的应答
+ *
+ *   （$?VER / $?STAT 由 main_dongle.c 处理：$!STAT,<总字节>,<错误数>,<健康0/1>）
  *
  * 校验：主机读头帧到 \r\n，对 "$!RND,<n>" 重算 XOR 比对 HH，再按 n 读定长裸负载。
  *       任何不匹配/超时 → 主机重试。
@@ -20,7 +22,9 @@
  *   - 不改动 vendor 的 usart.c / printf 通道；命令分发只认 g_usart_rx_sta 行完成标志。
  *   - RNG 时钟用 HSI48(48MHz) 作 RNGxCLK（H7 RNG 官方推荐，远高于 CECS 阈值）。
  *   - 每次请求实时读取，绝不预填缓冲反复发同一段。
- *   - 出错（SECS/CECS）走"关-延-开"恢复；仍失败则回 $!ERR 让主机重试。
+ *   - 种子错误（SECS）按 RM0433 §34.3.7：清 SEIS → 丢弃 12 字 → 复核 SEIS。
+ *   - 时钟错误（CECS）单独处理：确认 HSI48 → 清 CEIS → 等 CECS 自动清零。
+ *   - 健康门闩：自检未通过或恢复失败时，拒绝一切 $?RND，绝不吐出可疑字节。
  * ───────────────────────────────────────────────────────────────────────────
  */
 
@@ -36,8 +40,16 @@
 uint64_t g_rng_bytes = 0;
 uint32_t g_rng_err   = 0;
 
+/* 健康门闩：0=FAULT（默认，自检未通过），1=可供数。
+ * 只有自检通过才置 1；任何不可恢复的 RNG 错误立刻清 0。 */
+static volatile uint8_t s_healthy = 0;
+
 /* 静态发送缓冲（响应负载上限 = RNG_MAX_REQ） */
 static uint8_t s_obuf[RNG_MAX_REQ];
+
+#define RNG_DRDY_TIMEOUT   2000000u   /* DRDY 等待上限 */
+#define RNG_CLK_TIMEOUT    1000000u   /* HSI48 就绪等待上限 */
+#define RNG_SELFCHECK_BYTES 512u      /* 自检样本量：512B = 4096 bit */
 
 /* ---------------------------------------------------------------------------
  * 底层：向 USART1 阻塞发送 len 字节（与 vendor fputc 同机制，不碰 HAL 句柄）。
@@ -89,10 +101,63 @@ void rng_service_init(void)
 }
 
 /* ---------------------------------------------------------------------------
- * 填充 out[0..n) 为硬件真随机字节。
+ * 等待 DRDY 置位。返回 0=就绪，-1=超时。
+ * ------------------------------------------------------------------------- */
+static int rng_wait_data_ready(uint32_t timeout)
+{
+    uint32_t to = 0;
+    while ((RNG->SR & RNG_SR_DRDY) == 0U)
+    {
+        if (++to > timeout) return -1;
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * 种子错误恢复（RM0433 §34.3.7，H743 无 CONDRST 位）：
+ *   1) 清 SEIS（SR 中是 write-0-to-clear）
+ *   2) 从 RNG_DR 读并丢弃 12 个字
+ *   3) 复核 SEIS 已清零 —— 这是原实现完全缺失的验证步骤
+ * 返回 0=恢复成功，-1=失败。
+ * ------------------------------------------------------------------------- */
+static int rng_recover_seed_error(void)
+{
+    RNG->SR &= ~RNG_SR_SEIS;                     /* 写 0 清 SEIS */
+    for (int i = 0; i < 12; i++)
+    {
+        if (rng_wait_data_ready(RNG_DRDY_TIMEOUT) != 0) return -1;
+        (void)RNG->DR;
+    }
+    if (RNG->SR & RNG_SR_SEIS) return -1;         /* 复核：仍置位则恢复失败 */
+    return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * 时钟错误恢复：先确认 HSI48 仍就绪（CECS 的根因），再清 CEIS。
+ * CECS 在时钟恢复后由硬件自动清零；等待其清零完成并复核。
+ * 返回 0=恢复成功，-1=失败。
+ * ------------------------------------------------------------------------- */
+static int rng_recover_clock_error(void)
+{
+    uint32_t t = 0;
+    while ((RCC->CR & RCC_CR_HSI48RDY) == 0U)
+    {
+        if (++t > RNG_CLK_TIMEOUT) return -1;     /* HSI48 没起来，无法恢复 */
+    }
+    RNG->SR &= ~RNG_SR_CEIS;                     /* 写 0 清 CEIS */
+    t = 0;
+    while (RNG->SR & RNG_SR_CECS)
+    {
+        if (++t > RNG_CLK_TIMEOUT) return -1;     /* CECS 未自动清零 */
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * 填充 out[0..n) 为硬件真随机字节（内部原语，不检查健康门闩）。
  * 返回 0=成功，-1=出现 RNG 错误（已尝试恢复仍失败）。
  * ------------------------------------------------------------------------- */
-int rng_service_bytes(uint8_t *out, uint32_t n)
+static int rng_bytes_raw(uint8_t *out, uint32_t n)
 {
     uint32_t produced = 0;
     uint32_t recoveries = 0;
@@ -101,32 +166,18 @@ int rng_service_bytes(uint8_t *out, uint32_t n)
     {
         uint32_t sr = RNG->SR;
 
-        /* 种子/时钟错误：计数 → 关-延-开 恢复 → 丢两字 → 重试（上限防呆） */
         if (sr & (RNG_SR_SECS | RNG_SR_CECS))
         {
             g_rng_err++;
-            RNG->CR &= ~RNG_CR_RNGEN;
-            for (volatile uint32_t d = 0; d < 2000; d++) { /* 短延时 */ }
-            RNG->CR |= RNG_CR_RNGEN;
-            for (int i = 0; i < 2; i++)
-            {
-                uint32_t w = 0;
-                while (!(RNG->SR & RNG_SR_DRDY))
-                {
-                    if (++w > 1000000u) break;
-                }
-                if (RNG->SR & RNG_SR_DRDY) (void)RNG->DR;
-            }
-            if (++recoveries > 4u) return -1;
+            int ok;
+            if (sr & RNG_SR_SECS) ok = rng_recover_seed_error();
+            else                  ok = rng_recover_clock_error();
+            if (ok != 0) return -1;               /* 恢复失败：上层把门闩清零 */
+            if (++recoveries > 4u) return -1;     /* 恢复次数上限防呆 */
             continue;
         }
 
-        /* 等待数据就绪（带超时） */
-        uint32_t to = 0;
-        while (!(RNG->SR & RNG_SR_DRDY))
-        {
-            if (++to > 2000000u) return -1;
-        }
+        if (rng_wait_data_ready(RNG_DRDY_TIMEOUT) != 0) return -1;
 
         uint32_t word = RNG->DR;
         uint8_t *b = (uint8_t *)&word;
@@ -138,6 +189,82 @@ int rng_service_bytes(uint8_t *out, uint32_t n)
 
     g_rng_bytes += n;
     return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * 填充 out[0..n) 为硬件真随机字节（对外接口，带健康门闩）。
+ * 门闩未开（自检失败 / 已 FAULT）时直接返回 -1，不吐出任何字节。
+ * ------------------------------------------------------------------------- */
+int rng_service_bytes(uint8_t *out, uint32_t n)
+{
+    if (!s_healthy) return -1;
+    if (rng_bytes_raw(out, n) != 0)
+    {
+        s_healthy = 0;                            /* 不可恢复故障 → 进入 FAULT */
+        return -1;
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * 开机自检：512 字节样本，三项检查
+ *   1) 不能全相同（原实现有）
+ *   2) 单比特频数：on bit 占比须落在 [0.40, 0.60]（真随机 4096 bit 标准差≈32，
+ *      即 0.5±0.008；取 ±0.10 是极宽松阈值，只在源彻底失效时报警）
+ *   3) 最长游程：不超过 32 bit（4096 bit 中出现 ≥32 连相同bit 的概率 ≈ 2e-6）
+ * 全部通过才打开门闩。任一项失败 → 门闩保持 0，主机取数会得到 $!ERR。
+ * 注意：自检本身用 raw 原语（此时门闩仍是 0），不走带门闩的对外接口。
+ * ------------------------------------------------------------------------- */
+void rng_service_selfcheck(void)
+{
+    s_healthy = 0;                                /* 默认关闭，全部通过才打开 */
+    uint8_t buf[RNG_SELFCHECK_BYTES];
+    if (rng_bytes_raw(buf, RNG_SELFCHECK_BYTES) != 0) return;
+
+    /* 1) 全同检测 */
+    uint8_t same = 1;
+    for (uint32_t i = 1; i < RNG_SELFCHECK_BYTES; i++)
+    {
+        if (buf[i] != buf[0]) { same = 0; break; }
+    }
+    if (same) return;
+
+    /* 2) 单比特频数 */
+    uint32_t ones = 0;
+    for (uint32_t i = 0; i < RNG_SELFCHECK_BYTES; i++)
+    {
+        uint8_t v = buf[i];
+        while (v) { ones += (v & 1U); v >>= 1; }
+    }
+    uint32_t total_bits = RNG_SELFCHECK_BYTES * 8u;
+    if (ones * 10u < total_bits * 4u || ones * 10u > total_bits * 6u) return;
+
+    /* 3) 最长游程 */
+    uint32_t best = 0, cur = 0;
+    uint8_t prev_bit = 2;                         /* 2 = 无前值 */
+    for (uint32_t i = 0; i < RNG_SELFCHECK_BYTES; i++)
+    {
+        for (int b = 0; b < 8; b++)
+        {
+            uint8_t bit = (buf[i] >> b) & 1U;
+            if (bit == prev_bit) cur++;
+            else { cur = 1; prev_bit = bit; }
+            if (cur > best) best = cur;
+        }
+    }
+    if (best > 32u) return;
+
+    s_healthy = 1;
+}
+
+uint8_t rng_service_healthy(void)
+{
+    return s_healthy;
+}
+
+void rng_service_fault(void)
+{
+    s_healthy = 0;
 }
 
 /* ---------------------------------------------------------------------------
