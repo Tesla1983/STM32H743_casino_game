@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  js-tests:
+    name: JS 单测与语法（core / 引擎 / 页面）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: casino core 单测（ByteQueue/random/wallet/sicbo）
+        run: node tools/verify/core.test.js
+      - name: 21 点引擎单测
+        run: node tools/verify/bj_engine.test.js
+      - name: 百家乐引擎单测
+        run: node tools/verify/baccarat_engine.test.js
+      - name: 四游戏页面 JS 语法
+        run: python3 tools/verify/js_syntax_check.py
+
+  python-tests:
+    name: Python 语法与审计自证
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 语法检查
+        run: |
+          python -m py_compile rng_audit.py trng_server.py start_casino.py \
+            slot/entropy.py slot/drbg_py.py slot/seedpool.py slot/analyze.py
+      - name: 审计工具自证（偏置流必须被拦下，退出码=1）
+        run: |
+          python rng_audit.py --demo >/dev/null 2>&1 && { echo "偏置流未被拦截"; exit 1; } || exit 0
+
+  firmware:
+    name: 固件交叉编译（STM32H743 RNG dongle）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 ARM GNU 工具链
+        uses: carlosperate/arm-none-eabi-gcc-action@v1
+        with:
+          release: "14.3.Rel1"
+      - name: 安装 Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: 构建
+        run: |
+          cmake -S firmware/rng_dongle -B build-dongle -G Ninja
+          cmake --build build-dongle
+      - name: 产物摘要
+        run: |
+          ls -l build-dongle/rng_dongle.bin build-dongle/rng_dongle.elf
+          sha256sum build-dongle/rng_dongle.bin
