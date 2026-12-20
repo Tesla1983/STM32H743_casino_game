@@ -41,6 +41,7 @@ jobs:
           node tools/verify/pages_load_smoke.mjs
           node tools/verify/dice_browser_smoke.mjs
           node tools/verify/wallet_idb_smoke.mjs
+          node tools/verify/fault_injection_smoke.mjs
 
   python-tests:
     name: Python 语法与审计自证

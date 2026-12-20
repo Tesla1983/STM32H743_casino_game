@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="zh">
+<meta charset="utf-8">
+<title>casino — 故障注入矩阵（崩溃模拟）</title>
+<body>
+<pre id="out">running...</pre>
+<script src="../../core/idb_store.js"></script>
+<script src="../../core/wallet.js"></script>
+<script src="../../core/round_store.js"></script>
+<script>
+/* =============================================================================
+ * fault_injection_test.html —— 资金/存档故障注入矩阵（R7 审计建议的高价值方向）
+ * ---------------------------------------------------------------------------
+ * 注入原理：monkey-patch 账本方法，在 **IndexedDB 事务提交之后**、调用方继续
+ * 之前抛出异常——精确模拟「账本已落账、页面崩溃、内存全丢」的崩溃窗口。
+ * "重启" = 丢弃全部内存对象、重建 Wallet、重跑 recover/merge，断言恢复语义。
+ *
+ * 覆盖窗口（每个窗口一个用例）：
+ *   FI-1  slotBet 提交后崩溃            → 恢复退余额 + 同世代回滚奖池
+ *   FI-2  旧世代 PENDING 的恢复          → 不误扣新世代奖池
+ *   FI-3  免费转 RESULT_READY 后崩溃     → 恢复幂等入账一次（不重转不重复）
+ *   FI-4  slotSettle 提交后崩溃          → 恢复重放同键 no-op，只入账一次
+ *   FI-5  persist 镜像写后、IDB 提交前崩溃 → 重启 merge 镜像回写 IDB
+ *   FI-6  clear 墓碑提交后、镜像删除前崩溃 → 重启 merge 旧档不复活
+ *   FI-7  墓碑连续失败 → 恢复 → 补齐并清镜像
+ *   FI-8  双页并发认领奖池               → 一个世代只认领一次（epoch_stale）
+ *   FI-9  recover 重放                   → 只退一次（幂等）
+ *   FI-10 全程资金守恒                   → 注入-回滚-派发全链守恒
+ * ========================================================================== */
+window.runFaultTests = async function () {
+  var results = [];
+  function t(name, cond, detail) {
+    results.push({ name: name, ok: !!cond, detail: detail == null ? "" : String(detail) });
+  }
+  var CC = window.CasinoCore;
+  /* Store 类不直接导出：从单例实例取原型做 monkey-patch（对后续所有实例生效） */
+  var SP = Object.getPrototypeOf(await CC.IdbStore.open());
+
+  /* ---- 注入工具 ---- */
+  var patches = [];
+  function patchAfterCommit(proto, method, tag) {
+    var orig = proto[method];
+    patches.push({ proto: proto, method: method, orig: orig });
+    proto[method] = function () {
+      var self = this, args = Array.prototype.slice.call(arguments);
+      return orig.apply(self, args).then(function (r) {
+        var e = new Error("CRASH@" + tag);      /* 事务已提交，页面崩溃 */
+        e.__crash = true; e.__result = r;
+        throw e;
+      });
+    };
+  }
+  function patchBeforeCall(proto, method, tag) {
+    var orig = proto[method];
+    patches.push({ proto: proto, method: method, orig: orig });
+    proto[method] = function () {
+      var e = new Error("CRASH-BEFORE@" + tag); /* 调用前崩溃（事务未发生） */
+      e.__crash = true;
+      throw e;
+    };
+  }
+  function unpatchAll() {
+    patches.forEach(function (p) { p.proto[p.method] = p.orig; });
+    patches = [];
+  }
+  function reset() {
+    unpatchAll();
+    return Promise.all([CC.IdbStore._resetForTest(), Promise.resolve(localStorage.clear())]);
+  }
+  /* 重启：丢弃内存 → 重建 Wallet → recover（minAge 0 让新交易也可回收） */
+  async function reboot(game, opt) {
+    var w = new CC.Wallet(game);
+    await w.ready;
+    var rec = await w.recover(Object.assign({ game: game, minAgeMs: 0 }, opt || {}));
+    return { w: w, rec: rec };
+  }
+  async function crashCatch(p) {
+    try { await p; return { crashed: false, result: null }; }
+    catch (e) { return (e && e.__crash) ? { crashed: true, result: e.__result || null } : { crashed: false, rethrow: e }; }
+  }
+
+  var JP_BASE = 1250000;
+  var BETOPT = { jpBase: JP_BASE, jpMax: 9999999, rate: 0.015 };
+
+  /* ================= FI-1 下注提交后崩溃 ================= */
+  await reset();
+  {
+    var w = new CC.Wallet("slot"); await w.ready;
+    await w.setTo(100000, "TOPUP");
+    await (await CC.IdbStore.open()).setJackpot(JP_BASE);
+    patchAfterCommit(SP, "slotBet", "FI-1");
+    var c = await crashCatch(w.slotBet(2000, BETOPT));
+    unpatchAll();
+    t("FI-1a 注入生效（slotBet 事务已提交后崩溃）", c.crashed && c.result && c.result.ok === true &&
+      c.result.balance === 98000 && c.result.jackpot === JP_BASE + 30,
+      JSON.stringify(c.crashed) + " " + JSON.stringify(c.result && { b: c.result.balance, j: c.result.jackpot }));
+    var rb = await reboot("slot");
+    var jp = await rb.w.jackpot();
+    t("FI-1b 恢复：余额退回 + 奖池同世代回滚 + 终态 REFUNDED",
+      rb.w.balance() === 100000 && jp === JP_BASE && rb.rec >= 1,
+      "bal=" + rb.w.balance() + " jp=" + jp + " rec=" + rb.rec);
+  }
+
+  /* ================= FI-2 旧世代 PENDING 恢复不误扣新池 ================= */
+  await reset();
+  {
+    var w = new CC.Wallet("slot"); await w.ready;
+    await w.setTo(100000, "TOPUP");
+    var st2 = await CC.IdbStore.open();
+    await st2.setJackpot(JP_BASE);
+    var b1 = await w.slotBet(1000, BETOPT);          /* ep0 PENDING（一直不结算） */
+    /* 派发整池（另一玩家视角）：世代 +1，池重置回池底 */
+    var jpNow = await w.jackpot();
+    var f = await w.slotSettle(null, 100, "fi2-free", { jpPay: jpNow, jpBase: JP_BASE });
+    t("FI-2a 前置：整池派发成功、世代推进", f && f.ok === true && f.jpepoch >= 1 && (await w.jackpot()) === JP_BASE,
+      JSON.stringify(f && { ok: f.ok, ep: f.jpepoch }));
+    var rb = await reboot("slot");
+    /* 守恒：100000 -1000(bet) +100(free settle) +1000(recover refund) = 100100 */
+    t("FI-2b 旧世代 PENDING 恢复：退款但**不扣新世代池**",
+      rb.w.balance() === 100100 && (await rb.w.jackpot()) === JP_BASE,
+      "bal=" + rb.w.balance() + " jp=" + (await rb.w.jackpot()));
+  }
+
+  /* ================= FI-3 免费转 RESULT_READY 后、settle 前崩溃 ================= */
+  await reset();
+  {
+    var w = new CC.Wallet("slot"); await w.ready;
+    await w.setTo(50000, "TOPUP");
+    var st3 = await CC.IdbStore.open();
+    await st3.setJackpot(JP_BASE);
+    /* 模拟页面状态：bonus 链在途，RESULT_READY 已落盘（win=800, idx=3） */
+    var bonus = { v: 1, id: "fbfi3", left: 2, lines: 9, coin: 1, denom: 1,
+                  idx: 3, settledIdx: 2, paid: 500, pending: { idx: 3, pos: [1,2,3,4,5], win: 800, jp: 0 } };
+    localStorage.setItem("slot_bonus", JSON.stringify(bonus));
+    /* 恢复路径（页面启动逻辑同款）：有 win → 直接账本幂等入账 */
+    var pk = bonus.id + "#" + bonus.pending.idx;
+    var r1 = await w.slotSettle(null, 800, pk, { jpPay: 0, jpBase: JP_BASE });
+    t("FI-3a 恢复入账一次（RESULT_READY 重放）", r1 && r1.ok === true && w.balance() === 50800,
+      JSON.stringify(r1 && { ok: r1.ok, b: r1.balance }));
+    var r2 = await w.slotSettle(null, 800, pk, { jpPay: 0, jpBase: JP_BASE });
+    t("FI-3b 同键重放 no-op（不重复派彩）", r2 && r2.ok === false && r2.already === "settled" && w.balance() === 50800,
+      JSON.stringify(r2 && { already: r2.already }));
+    var r3 = await w.slotSettle(null, 700, bonus.id + "#4", { jpPay: 0, jpBase: JP_BASE });
+    t("FI-3c 后续转序号正常入账", r3 && r3.ok === true && w.balance() === 51500, "bal=" + w.balance());
+  }
+
+  /* ================= FI-4 slotSettle 提交后、pending 清除前崩溃 ================= */
+  await reset();
+  {
+    var w = new CC.Wallet("slot"); await w.ready;
+    await w.setTo(50000, "TOPUP");
+    patchAfterCommit(SP, "slotSettle", "FI-4");
+    var c = await crashCatch(w.slotSettle(null, 800, "fbfi4#0", { jpPay: 0, jpBase: JP_BASE }));
+    unpatchAll();
+    t("FI-4a settle 事务已提交后崩溃", c.crashed && c.result && c.result.ok === true, "");
+    var again = await w.slotSettle(null, 800, "fbfi4#0", { jpPay: 0, jpBase: JP_BASE });
+    t("FI-4b 恢复重放同键 no-op，只入账一次", again && again.ok === false && again.already === "settled" &&
+      w.balance() === 50800, JSON.stringify(again && { already: again.already }) + " bal=" + w.balance());
+  }
+
+  /* ================= FI-5 persist 镜像写后、IDB 提交前崩溃 ================= */
+  await reset();
+  {
+    var RS = CC.RoundStore;
+    patchBeforeCall(SP, "saveRoundCas", "FI-5");     /* CAS 调用前崩溃：IDB 无记录 */
+    var pp = RS.persist("fi5:hand", "fi5:hand", { v: 1, mark: "m5" });
+    await crashCatch(pp);
+    unpatchAll();
+    var mirror = localStorage.getItem("fi5:hand");
+    t("FI-5a 镜像已写（同步必达）、IDB 未写", !!mirror && JSON.parse(mirror).mark === "m5", !!mirror + "");
+    var st5 = await CC.IdbStore.open();
+    var none = await st5.loadRound("fi5:hand");
+    await RS.merge("fi5:hand", "fi5:hand");
+    var got = await st5.loadRound("fi5:hand");
+    t("FI-5b 重启 merge：镜像回写 IDB（不丢存档）", none === null && got && got.doc.mark === "m5",
+      "idb=" + (got && got.doc && got.doc.mark));
+    await st5.clearRound("fi5:hand"); localStorage.removeItem("fi5:hand");
+  }
+
+  /* ================= FI-6 clear 墓碑提交后、镜像删除前崩溃 ================= */
+  await reset();
+  {
+    var RS = CC.RoundStore;
+    var st6 = await CC.IdbStore.open();
+    localStorage.setItem("fi6:hand", JSON.stringify({ v: 1, mark: "alive6", rev: 1 }));
+    await st6.saveRound("fi6:hand", { v: 1, mark: "alive6", rev: 1 });
+    patchAfterCommit(SP, "saveRoundCas", "FI-6");    /* 墓碑事务提交后崩溃 */
+    await crashCatch(RS.clear("fi6:hand", "fi6:hand"));
+    unpatchAll();
+    var rb = await RS.merge("fi6:hand", "fi6:hand");
+    var got = await st6.loadRound("fi6:hand");
+    var mirror = localStorage.getItem("fi6:hand");
+    t("FI-6 重启 merge：IDB 墓碑生效，旧档不复活、镜像被清",
+      got && got.doc.closed === true && (mirror === null || JSON.parse(mirror).closed === true),
+      "idb=" + (got && got.doc && got.doc.closed) + " mirror=" + (mirror && mirror.slice(0, 30)));
+    await st6.clearRound("fi6:hand"); localStorage.removeItem("fi6:hand");
+  }
+
+  /* ================= FI-7 墓碑连续失败 → 恢复 → 补齐 ================= */
+  await reset();
+  {
+    var RS = CC.RoundStore;
+    var st7 = await CC.IdbStore.open();
+    localStorage.setItem("fi7:hand", JSON.stringify({ v: 1, mark: "alive7", rev: 1 }));
+    await st7.saveRound("fi7:hand", { v: 1, mark: "alive7", rev: 1 });
+    var origCas = st7.saveRoundCas;
+    st7.saveRoundCas = function () { return Promise.reject(new Error("IDB down x2")); };
+    await RS.clear("fi7:hand", "fi7:hand");
+    await RS.merge("fi7:hand", "fi7:hand");
+    var tomb = JSON.parse(localStorage.getItem("fi7:hand"));
+    st7.saveRoundCas = origCas;
+    t("FI-7a 连续失败：本地墓碑保留", tomb && tomb.closed === true, JSON.stringify(tomb));
+    await RS.merge("fi7:hand", "fi7:hand");
+    var healed = await st7.loadRound("fi7:hand");
+    t("FI-7b IDB 恢复：墓碑补齐、镜像清、旧档不复活",
+      healed && healed.doc.closed === true && localStorage.getItem("fi7:hand") === null, "");
+    await st7.clearRound("fi7:hand"); localStorage.removeItem("fi7:hand");
+  }
+
+  /* ================= FI-8 双页并发认领奖池 ================= */
+  await reset();
+  {
+    var wA = new CC.Wallet("slot"); await wA.ready;
+    await wA.setTo(100000, "TOPUP");
+    var st8 = await CC.IdbStore.open();
+    await st8.setJackpot(1500000);
+    var wB = new CC.Wallet("slot"); await wB.ready;   /* 同源同页模拟第二标签页（账本共享） */
+    var bA = await wA.slotBet(1000, BETOPT);
+    var pool = 1500015;                               /* A、B 各自视图（含 A 注入） */
+    var a = await wA.slotSettle(bA.txn.id, 100 + pool, bA.txn.id, { jpPay: pool, jpBase: JP_BASE });
+    t("FI-8a A 认领成功、池重置", a && a.ok === true && (await wA.jackpot()) === JP_BASE, "");
+    var b = await wB.slotSettle(null, 100, "fbB", { jpPay: pool, jpBase: JP_BASE });  /* B 携旧池值 */
+    t("FI-8b B 旧池值派发 → epoch_stale 拒绝、余额不变",
+      b && b.ok === false && b.already === "epoch_stale" &&
+      (await st8.balances()).credits === 100000 - 1000 + 100 + pool &&   /* A 已收 100+整池；B 拒绝未入账 */
+      (await wB.jackpot()) === JP_BASE,
+      JSON.stringify({ already: b && b.already, ok: b && b.ok,
+                       bal: (await st8.balances()).credits, jp: await wB.jackpot(),
+                       wBbal: wB.balance() }));
+    var b2 = await wB.slotSettle(null, 100, "fbB", { jpPay: JP_BASE, jpBase: JP_BASE });
+    t("FI-8c 新世代按当前池值正常派发", b2 && b2.ok === true && b2.jpepoch >= 2, "");
+  }
+
+  /* ================= FI-9 recover 重放幂等 ================= */
+  await reset();
+  {
+    var w = new CC.Wallet("slot"); await w.ready;
+    await w.setTo(100000, "TOPUP");
+    await w.slotBet(1000, BETOPT);
+    localStorage.removeItem("slot_hb_slot");
+    var r1 = await (await (function(){ var x = new CC.Wallet("slot"); return x.ready.then(function(){ return x; }); })())
+      .recover({ game: "slot", minAgeMs: 0 });
+    var bal1 = w.balance();
+    var r2 = await (await (function(){ var x = new CC.Wallet("slot"); return x.ready.then(function(){ return x; }); })())
+      .recover({ game: "slot", minAgeMs: 0 });
+    t("FI-9 recover 重放只退一次", r1 >= 1 && r2 === 0 && w.balance() === bal1 && bal1 === 100000,
+      "r1=" + r1 + " r2=" + r2 + " bal=" + bal1);
+  }
+
+  /* ================= FI-10 全程资金守恒（含注入与回滚） ================= */
+  await reset();
+  {
+    var w = new CC.Wallet("slot"); await w.ready;
+    await w.setTo(100000, "TOPUP");
+    var st10 = await CC.IdbStore.open();
+    await st10.setJackpot(JP_BASE);
+    var b = await w.slotBet(1000, BETOPT);                    /* -1000, 池 +15 */
+    await w.slotRefund(b.txn.id);                             /* +1000, 池 -15 */
+    var b2 = await w.slotBet(1000, BETOPT);                   /* -1000, 池 +15 */
+    var jpNow = await w.jackpot();
+    var s = await w.slotSettle(b2.txn.id, 500 + jpNow, b2.txn.id, { jpPay: jpNow, jpBase: JP_BASE }); /* +500, 池重置 */
+    var fs = await w.slotSettle(null, 800, "fi10-free", { jpPay: 0, jpBase: JP_BASE });               /* +800 */
+    var bal = w.balance(), jp = await w.jackpot();
+    t("FI-10 全链守恒（余额/奖池）：bet+refund+bet+settle(含整池)+free",
+      bal === 100000 - 1000 + (500 + jpNow) + 800 && jp === JP_BASE &&
+      s && s.ok === true && fs && fs.ok === true,
+      "bal=" + bal + " jp=" + jp);
+  }
+
+  unpatchAll();
+  var dom = document.getElementById("out");
+  if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");
+  return results;
+};
+</script>
+</body>
+</html>
