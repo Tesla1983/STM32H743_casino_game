@@ -1738,6 +1738,7 @@
 <script src="core/random.js"></script>
 <script src="core/idb_store.js"></script>
 <script src="core/wallet.js"></script>
+<script src="core/round_store.js"></script>
 <script src="engines/baccarat_engine.js"></script>
 <script>
 (function(){
@@ -1952,6 +1953,24 @@
   }
 
   // 取 n 字节（服务端单次上限 4096）；失败 → 清缓存 → 强制重探 → 再取一次
+  /* P0-4 strict 熵门：桥处于 strict 且熵源降级（离线快照 / 板子不在线不健康）→ 禁止下注。
+     服务端 /rnd 会 503 兜底，这里在 UI 入口前置拦截，不等到取数失败才退款。 */
+  function entropyStrictDenied(){
+    for (var _gm in _bridgeCache){
+      var _gh = _bridgeCache[_gm];
+      if (_gh && _gh.st && _gh.st.strict && !(_gh.st.mode === "online" && _gh.st.ok)) return true;
+    }
+    return false;
+  }
+  /* P0-4 strict 熵门：桥处于 strict 且熵源降级（离线快照 / 板子不在线不健康）→ 禁止下注。
+     服务端 /rnd 会 503 兜底，这里在 UI 入口前置拦截，不等到取数失败才退款。 */
+  function entropyStrictDenied(){
+    for (var _gm in _bridgeCache){
+      var _gh = _bridgeCache[_gm];
+      if (_gh && _gh.st && _gh.st.strict && !(_gh.st.mode === "online" && _gh.st.ok)) return true;
+    }
+    return false;
+  }
   function bridgeBytes(mode, n){
     mode = mode || "online";
     n = Math.max(1, Math.min(n, 2048));
@@ -2120,7 +2139,7 @@
       "src.msg.autoSwitch":"已自动切换到 {mode}","src.msg.onlineShort":"H743 在线","src.msg.offlineShort":"H743 离线",
       "msg.shuffle":"牌靴余量不足 · 正在用 H743 熵重新洗牌…","msg.norand":"随机源不可用，本手未扣分，请稍后再试",
       "msg.resume":"已接回刷新前的那一手 · 牌序与注额按牌靴原样结算","msg.void":"上一手的存档不可用 · 注额已原额退回",
-      "msg.nobet":"请先下注再发牌","msg.cleared":"已清空下注",
+      "msg.nobet":"请先下注再发牌","msg.cleared":"已清空下注","msg.srcDenied":"随机源为 strict 模式且已降级（离线快照/板子离线）——已禁止下注，请切换在线健康熵源","msg.srcDenied":"随机源为 strict 模式且已降级（离线快照/板子离线）——已禁止下注，请切换在线健康熵源",
       "reset.title":"重新开始？","reset.body":"将清空当前积分并重置为初始 20000 积分。路纸与历史统计不受影响。",
       "reset.amountLbl":"当前积分","reset.cancel":"取消","reset.confirm":"确认清空",
       "bk.title":"你已经破产了","bk.sub":"点「重新开始」领取 20000 积分",
@@ -2241,7 +2260,7 @@
       "src.msg.autoSwitch":"switched to {mode}","src.msg.onlineShort":"H743 live","src.msg.offlineShort":"H743 offline",
       "msg.shuffle":"Shoe low · reshuffling with H743 entropy…","msg.norand":"Random source unavailable - no bet taken",
       "msg.resume":"Resumed the interrupted hand - same shoe, same bet, settled as dealt","msg.void":"Previous hand state was unreadable - bet refunded",
-      "msg.nobet":"Place a bet first","msg.cleared":"Bets cleared",
+      "msg.nobet":"Place a bet first","msg.cleared":"Bets cleared","msg.srcDenied":"Entropy source is strict-degraded (offline snapshot / board down) - betting disabled; switch to a healthy online source","msg.srcDenied":"Entropy source is strict-degraded (offline snapshot / board down) - betting disabled; switch to a healthy online source",
       "reset.title":"Restart?","reset.body":"Credits reset to 20000. Road and statistics are kept.",
       "reset.amountLbl":"Credits","reset.cancel":"Cancel","reset.confirm":"Reset",
       "bk.title":"YOU ARE BUST","bk.sub":"Hit Restart to get 20000 credits",
@@ -3018,31 +3037,12 @@
 
   /* 「进行中的一手」存档：注额 + 牌 + 是否已结算。刷新后全靠它把这手补完。 */
   /* ================= 牌局存档双写（IDB 权威备份） =================
-   * 镜像同步写仍是恢复主源（同步、必达）；IDB rounds 后台写是权威备份。
-   * doc.t 时间戳供启动合并：IDB 与镜像取更新者，镜像丢失/损坏可从 IDB 找回。 */
-  function roundPersist(game, key, doc){
-    doc.t = Date.now();
-    try{ localStorage.setItem(key, JSON.stringify(doc)); }catch(e){}
-    if (window.CasinoCore && CasinoCore.IdbStore)
-      CasinoCore.IdbStore.open().then(function(st){ return st.saveRound(game, doc); }).catch(function(){});
-  }
-  function roundClear(game, key){
-    try{ localStorage.removeItem(key); }catch(e){}
-    if (window.CasinoCore && CasinoCore.IdbStore)
-      CasinoCore.IdbStore.open().then(function(st){ return st.clearRound(game); }).catch(function(){});
-  }
-  function roundMerge(game, key){
-    if (!(window.CasinoCore && CasinoCore.IdbStore)) return Promise.resolve();
-    return CasinoCore.IdbStore.open().then(function(st){
-      return st.loadRound(game).then(function(idb){
-        var m = null;
-        try{ m = JSON.parse(lsLoadStr(key, "")); }catch(e){}
-        var mt = (m && m.t) || 0, it = (idb && idb.doc && idb.doc.t) || 0;
-        if (idb && idb.doc && it > mt){ try{ localStorage.setItem(key, JSON.stringify(idb.doc)); }catch(e){} }
-        else if (m && !idb){ st.saveRound(game, m).catch(function(){}); }   /* 首次升级：镜像迁入 IDB */
-      });
-    }).catch(function(){});
-  }
+   * 已收敛到 core/round_store.js（CasinoCore.RoundStore）：
+   * 镜像同步写仍是恢复主源（同步、必达）；IDB rounds 后台写是权威备份；
+   * doc.t 时间戳供启动合并取更新者——镜像丢失/损坏可从 IDB 找回。 */
+  function roundPersist(game, key, doc){ CasinoCore.RoundStore.persist(game, key, doc); }
+  function roundClear(game, key){ CasinoCore.RoundStore.clear(game, key); }
+  function roundMerge(game, key){ return CasinoCore.RoundStore.merge(game, key); }
   function saveHand(h){ roundPersist("baccarat:hand", LS.hand, { v:1, h:h }); }
   function clearHand(){ roundClear("baccarat:hand", LS.hand); }
   function loadHand(){
@@ -3270,6 +3270,8 @@
 
   async function doDeal(){
     if (dealing) return;
+    if (entropyStrictDenied()){ setHintKey("msg.srcDenied"); return; }
+    if (entropyStrictDenied()){ setHintKey("msg.srcDenied"); return; }
     var total = betSum();
     if (total < 1){ setHintKey("msg.nobet"); return; }
     if (total > credits){ showNotEnough(); return; }

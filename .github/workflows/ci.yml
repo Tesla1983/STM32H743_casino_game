@@ -59,6 +59,8 @@ jobs:
         run: |
           python -m py_compile rng_audit.py trng_server.py start_casino.py \
             slot/entropy.py slot/drbg_py.py slot/seedpool.py slot/analyze.py
+      - name: 固件协议模拟桩 fuzz（行状态机 + 严格解析，4000 轮）
+        run: python tools/verify/fw_protocol_sim.py
       - name: 审计工具自证（偏置流必须被拦下，退出码必须 == 1）
         run: |
           set +e
