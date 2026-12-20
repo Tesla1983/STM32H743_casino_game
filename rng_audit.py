@@ -1191,6 +1191,183 @@ def render_markdown(rep: dict, findings: list[Finding]) -> str:
 
 
 # ============================================================== 主流程
+# ============================================================== 检验：映射完整性（游戏映射层）
+def t_mapping_integrity(data: bytes, rounds: int, alpha: float) -> list[Finding]:
+    """拒绝采样映射本身的完整性：把随机流按游戏同款 16bit 拒绝采样映射到
+    k=2（单双币）/ k=3（骰宝大小背后的三分类）/ k=6（骰子），核对结果均匀性。
+    若映射有偏（取模尾巴处理错误），即使熵流完美也会在这里现形。"""
+    findings = []
+    buf = data
+    if len(buf) < 1 << 20:
+        buf = buf + chacha20_generate(hashlib.sha256(data).digest(), (1 << 20) - len(buf))
+    pos = [0]
+
+    def ensure(need):
+        nonlocal buf, pos
+        if pos[0] + need <= len(buf):
+            return
+        more = chacha20_generate(hashlib.sha256(buf).digest(), max(need, 1 << 20))
+        buf = buf + more
+
+    cases = [(2, "MAP-BIT", "k=2 币面映射均匀性"),
+             (3, "MAP-TRI", "k=3 三分类映射均匀性"),
+             (6, "MAP-DIE", "k=6 骰面映射均匀性")]
+    for k, fid, name in cases:
+        cnt = [0] * k
+        rejected = 0
+        for _ in range(rounds):
+            ensure(64)
+            before = pos[0]
+            v = rnd_int_from_bytes(buf, k, pos)
+            if v < 0:                       # 拒绝采样耗尽当前块：补一批再来
+                ensure(4096)
+                v = rnd_int_from_bytes(buf, k, pos)
+            rejected += (pos[0] - before)   # 粗略：本值消耗的字节数（含拒绝重试）
+            cnt[v] += 1
+        exp = rounds / k
+        chi2 = sum((c - exp) ** 2 / exp for c in cnt)
+        p = chi2_sf(chi2, k - 1)
+        sev = severity_from_p(p, alpha)
+        findings.append(Finding(
+            fid, "映射完整性", name,
+            "按游戏同款 16bit 拒绝采样映射（丢掉 65536 % k 尾巴后取模），结果分布 vs 均匀（卡方）。",
+            f"χ²={chi2:.2f}", f"p={p:.3e}", f"p≥{alpha} 合格",
+            "PASS" if p >= alpha else "FAIL", sev,
+            f"k={k}，抽样 {rounds} 次，计数={cnt}",
+            "若不合格：拒绝采样映射实现有偏（尾巴处理错误），须核对 rndInt 实现。" if sev in ("HIGH", "CRITICAL") else ""))
+    return findings
+
+
+def run_audit_game_layer(data: bytes, meta: dict, alpha: float, rounds: int) -> list[Finding]:
+    """游戏映射层：检验「随机字节 → 游戏结果」的映射与赔付实现，
+    与熵源质量无关（熵源质量归 raw 层，DRBG 扩展归 drbg 层）。"""
+    findings = []
+    findings.extend(t_game_fairness(data, rounds, alpha))
+    findings.extend(t_mapping_integrity(data, max(20000, rounds // 5), alpha))
+    findings.append(t_reproducibility(meta))
+    return findings
+
+
+# ============================================================== 检验：重播种链（重播种层）
+def run_audit_reseed(data: bytes, meta: dict, alpha: float,
+                     seg_bytes: int = 65536, n_seg: int = 5) -> list[Finding]:
+    """重播种层：模拟「世代递增的重播种链」（与离线快照模式同构：
+    seed_i = SHA256(主熵材料 ‖ 世代号)），审计各世代段的独立性与质量。
+    检的是 DRBG 状态转移机制，不是某次具体运行的真机重播种计数——
+    真机计数可从桥 /status 的 reseeds / reseed_misses / reseed_bytes 读取。"""
+    findings = []
+    segs = []
+    base = hashlib.sha256(data).digest()
+    for g in range(n_seg):
+        seed = hashlib.sha256(base + struct.pack("<Q", g)).digest()
+        segs.append(chacha20_generate(seed, seg_bytes))
+
+    # RS-SEED：不同世代必须产出不同流（头 32 字节两两不同）
+    heads = [s[:32] for s in segs]
+    dup = sum(1 for i in range(n_seg) for j in range(i + 1, n_seg) if heads[i] == heads[j])
+    findings.append(Finding(
+        "RS-SEED", "重播种链", "世代种子唯一性",
+        "各世代段头 32 字节两两比对；世代号进入种子派生，不同世代不得复用同一流。",
+        f"重复头={dup}", "重复=0 合格", "重复=0 合格",
+        "PASS" if dup == 0 else "FAIL", "CRITICAL" if dup else "INFO",
+        f"{n_seg} 个世代 × {seg_bytes:,} 字节/段",
+        "若不合格：世代号未参与种子派生，重启会重放同一条随机流。" if dup else ""))
+    findings.extend(_reseed_segment_checks(segs, alpha))
+    return findings
+
+
+def _reseed_segment_checks(segs: list[bytes], alpha: float) -> list[Finding]:
+    findings = []
+    n_seg = len(segs)
+    seg_bytes = len(segs[0])
+
+    # RS-UNIF：每段字节均匀性
+    worst_p, worst_i = 1.0, -1
+    for i, s in enumerate(segs):
+        c = [0] * 256
+        for b in s:
+            c[b] += 1
+        exp = seg_bytes / 256.0
+        chi2 = sum((v - exp) ** 2 / exp for v in c)
+        p = chi2_sf(chi2, 255)
+        if p < worst_p:
+            worst_p, worst_i = p, i
+    sev = severity_from_p(worst_p, alpha)
+    findings.append(Finding(
+        "RS-UNIF", "重播种链", "各世代段字节均匀性",
+        "每个世代段独立做 256 桶卡方；取最差段判定。",
+        f"最差段χ²#{worst_i+1}", f"p={worst_p:.3e}", f"p≥{alpha} 合格",
+        "PASS" if worst_p >= alpha else "FAIL", sev,
+        f"{n_seg} 段 × {seg_bytes:,} 字节",
+        "若不合格：某世代产出分布异常，检查该世代种子派生。" if sev in ("HIGH", "CRITICAL") else ""))
+
+    # RS-DUP：跨段 32 字节块重复（撞库 vs 生日期望）
+    seen = set()
+    dups = 0
+    for s in segs:
+        for off in range(0, seg_bytes - 32, 4096):   # 抽样步进，控制内存
+            blk = s[off:off + 32]
+            if blk in seen:
+                dups += 1
+            seen.add(blk)
+    exp = len(seen) * (len(seen) - 1) / 2 / 256 ** 32   # 生日期望≈0
+    sev = "CRITICAL" if dups > 0 else "INFO"
+    findings.append(Finding(
+        "RS-DUP", "重播种链", "跨世代 32 字节块重复",
+        "跨段抽样比对 32 字节块；理想 DRBG 重复概率约等于零（生日界）。",
+        f"重复块={dups}", "重复=0 合格", "重复=0 合格",
+        "PASS" if dups == 0 else "FAIL", sev,
+        f"抽样 {len(seen):,} 块（步进 4096）",
+        "若不合格：不同世代产出相同内容，状态转移未生效。" if dups else ""))
+
+    # RS-XCOR：相邻段 XOR 均匀性（跨段独立性）
+    worst_p, worst_i = 1.0, -1
+    for i in range(n_seg - 1):
+        m = min(seg_bytes, 65536)
+        x = bytes(a ^ b for a, b in zip(segs[i][:m], segs[i + 1][:m]))
+        c = [0] * 256
+        for b in x:
+            c[b] += 1
+        exp = m / 256.0
+        chi2 = sum((v - exp) ** 2 / exp for v in c)
+        p = chi2_sf(chi2, 255)
+        if p < worst_p:
+            worst_p, worst_i = p, i
+    sev = severity_from_p(worst_p, alpha)
+    findings.append(Finding(
+        "RS-XCOR", "重播种链", "相邻世代 XOR 独立性",
+        "相邻两段逐字节 XOR 后应完全均匀（128 桶→256 桶卡方）；不均匀即两段相关。",
+        f"最差边界χ²#{worst_i+1}", f"p={worst_p:.3e}", f"p≥{alpha} 合格",
+        "PASS" if worst_p >= alpha else "FAIL", sev,
+        f"{n_seg-1} 个世代边界 × {min(seg_bytes, 65536):,} 字节",
+        "若不合格：相邻世代状态相关，重播种未真正更换状态。" if sev in ("HIGH", "CRITICAL") else ""))
+
+    # RS-BOUND：跨世代边界 lag-1 自相关
+    zs = []
+    for i in range(n_seg - 1):
+        a, b = segs[i][-64:], segs[i + 1][:64]
+        xs = list(a) + list(b)
+        n = len(xs)
+        if n < 3:
+            continue
+        mean = sum(xs) / n
+        num = sum((xs[i] - mean) * (xs[i + 1] - mean) for i in range(n - 1))
+        den = sum((x - mean) ** 2 for x in xs)
+        r = num / den if den else 0.0
+        zs.append(r * math.sqrt(n))
+    worst = max((abs(z) for z in zs), default=0.0)
+    p = norm_two_sided_p(worst)
+    sev = severity_from_z(worst)
+    findings.append(Finding(
+        "RS-BOUND", "重播种链", "世代边界 lag-1 自相关",
+        "相邻世代交界处（段尾 64B + 段头 64B）lag-1 自相关 z 检验，取最大 |z|。",
+        f"max|z|={worst:.2f}", f"p={p:.3e}", "|z|<3 合格",
+        "PASS" if abs(worst) < 3 else "FAIL", sev,
+        f"{n_seg-1} 个边界",
+        "若不合格：世代交界处存在序列相关。" if sev in ("HIGH", "CRITICAL") else ""))
+    return findings
+
+
 def run_audit(data: bytes, meta: dict, alpha: float, game_sim: bool, rounds: int) -> list[Finding]:
     findings = []
     # 均匀性 / 无偏性
@@ -1240,8 +1417,10 @@ def main(argv=None) -> int:
     ap.add_argument("--source", choices=["auto", "raw", "snapshot", "game"], default="auto")
     ap.add_argument("--expand", type=int, default=0,
                     help="把输入经 ChaCha20 DRBG 扩展成 N 字节后再审计（默认 0=不扩展）")
-    ap.add_argument("--layer", choices=["raw", "drgb", "all"], default="raw",
-                    help="审计层：raw=原始流；drgb=ChaCha20 扩展流（DRBG 层）；all=两层各出一份报告。"
+    ap.add_argument("--layer", choices=["raw", "drgb", "game", "reseed", "all"], default="raw",
+                    help="审计层：raw=原始熵流；drgb=ChaCha20 扩展流（DRBG 层）；"
+                         "game=游戏映射与赔付层（骰宝映射 + 拒绝采样完整性）；"
+                         "reseed=世代重播种链独立性；all=四层各出一份报告。"
                          "drgb/all 的 --expand 缺省取 1000000")
     ap.add_argument("--game", choices=["none", "dice"], default="none",
                     help="把随机流仿真成游戏结果（当前支持 dice 骰宝）")
@@ -1292,19 +1471,46 @@ def main(argv=None) -> int:
         else:
             data, meta = load_raw(a.input)
 
-    if a.layer in ("drgb", "all") and a.expand <= 0:
+    if a.expand <= 0:
         a.expand = 1000000
 
-    game_sim = (a.game == "dice") or (a.expand and a.game == "none" and meta.get("source_type", "").startswith("snapshot"))
-    if a.game == "dice":
-        game_sim = True
+    def run_raw():
+        gs = (a.game == "dice")
+        f = run_audit(data, dict(meta), a.alpha, gs, a.sim_rounds)
+        return (build_report(data, dict(meta), f,
+                             {"game_sim": gs, "rounds": a.sim_rounds,
+                              "alpha": a.alpha, "layer": "raw"}), f)
 
-    def audit_one(data_x: bytes, meta_x: dict, layer: str):
-        findings_x = run_audit(data_x, meta_x, a.alpha, game_sim, a.sim_rounds)
-        rep_x = build_report(data_x, meta_x, findings_x,
-                             {"game_sim": game_sim, "rounds": a.sim_rounds,
-                              "alpha": a.alpha, "layer": layer})
-        return rep_x, findings_x
+    def run_drgb():
+        d2 = chacha20_generate(hashlib.sha256(data).digest(), a.expand)
+        m2 = dict(meta)
+        m2["expanded_bytes"] = a.expand
+        m2["source_type"] = meta.get("source_type", "raw") + "+DRBG"
+        gs = (a.game == "dice")
+        f = run_audit(d2, m2, a.alpha, gs, a.sim_rounds)
+        return (build_report(d2, m2, f,
+                             {"game_sim": gs, "rounds": a.sim_rounds,
+                              "alpha": a.alpha, "layer": "drgb"}), f)
+
+    def run_game():
+        f = run_audit_game_layer(data, dict(meta), a.alpha, a.sim_rounds)
+        return (build_report(data, dict(meta), f,
+                             {"game_sim": True, "rounds": a.sim_rounds,
+                              "alpha": a.alpha, "layer": "game"}), f)
+
+    def run_reseed():
+        n_seg, seg_bytes = 5, 65536
+        f = run_audit_reseed(data, dict(meta), a.alpha, seg_bytes=seg_bytes, n_seg=n_seg)
+        m2 = dict(meta)
+        m2["source_type"] = meta.get("source_type", "raw") + "+RESEED-CHAIN"
+        m2["reseed_segments"] = n_seg
+        m2["segment_bytes"] = seg_bytes
+        return (build_report(b"", m2, f,
+                             {"game_sim": False, "rounds": 0,
+                              "alpha": a.alpha, "layer": "reseed"}), f)
+
+    table = {"raw": run_raw, "drgb": run_drgb, "game": run_game, "reseed": run_reseed}
+    keys = ["raw", "drgb", "game", "reseed"] if a.layer == "all" else [a.layer]
 
     def emit(rep_x, findings_x, suffix: str) -> int:
         if not a.quiet:
@@ -1324,23 +1530,12 @@ def main(argv=None) -> int:
                 print(f"[md]   已写出: {p}")
         return code
 
-    layers = []
-    if a.layer in ("raw", "all"):
-        layers.append(("raw", data, dict(meta)))
-    if a.layer in ("drgb", "all"):
-        seed = hashlib.sha256(data).digest()
-        d2 = chacha20_generate(seed, a.expand)
-        m2 = dict(meta)
-        m2["expanded_bytes"] = a.expand
-        m2["source_type"] = meta.get("source_type", "raw") + "+DRBG"
-        layers.append(("drgb", d2, m2))
-
     exit_code = 0
-    for lname, ld, lm in layers:
-        rep_x, findings_x = audit_one(ld, lm, lname)
-        if not a.quiet and len(layers) > 1:
-            print(f"\n########## 审计层: {lname} ##########")
-        exit_code = max(exit_code, emit(rep_x, findings_x, "" if len(layers) == 1 else lname))
+    for i, key in enumerate(keys):
+        rep_x, findings_x = table[key]()
+        if not a.quiet and len(keys) > 1:
+            print(f"\n########## 审计层: {key} ##########")
+        exit_code = max(exit_code, emit(rep_x, findings_x, "" if len(keys) == 1 else key))
 
     # 退出码：任一层有 HIGH/CRITICAL 风险返回 1（便于 CI 门禁）
     return exit_code

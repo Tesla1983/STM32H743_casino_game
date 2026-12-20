@@ -38,6 +38,12 @@ jobs:
       - name: 审计工具自证（偏置流必须被拦下，退出码=1）
         run: |
           python rng_audit.py --demo >/dev/null 2>&1 && { echo "偏置流未被拦截"; exit 1; } || exit 0
+      - name: 重播种层自证（世代链独立性）
+        run: python rng_audit.py --demo --layer reseed --quiet
+      - name: 游戏映射层自证（均匀流 → 映射/赔付检验）
+        run: |
+          python -c "import os; open('audit_ci_stream.bin','wb').write(os.urandom(200000))"
+          python rng_audit.py audit_ci_stream.bin --source raw --layer game --sim-rounds 20000 --quiet
 
   firmware:
     name: 固件交叉编译（STM32H743 RNG dongle）
