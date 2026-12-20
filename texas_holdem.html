@@ -917,7 +917,6 @@
       "msg.srcBusy":"随机源检测中 · 请稍候再操作",
       "msg.srcFail":"随机源取数失败 · 已尝试另一路，本次操作取消、未扣款",
       "msg.srcDenied":"随机源为 strict 模式且已降级（离线快照/板子离线）——已禁止下注，请切换在线健康熵源",
-      "msg.srcDenied":"随机源为 strict 模式且已降级（离线快照/板子离线）——已禁止下注，请切换在线健康熵源",
       "msg.dataBad":"数据异常 · 熵源字节或牌局数据校验失败，本次操作取消、未扣款",
       "msg.walletBad":"全局钱包数据异常 · 已按安全值处理，请检查存档后再下注",
       "msg.walletSync":"全局钱包已被其它游戏页更新 · 已同步最新余额",
@@ -984,7 +983,6 @@
       "msg.noSrc":"Entropy source unavailable · action cancelled, wallet unchanged",
       "msg.srcBusy":"Detecting entropy source · please wait",
       "msg.srcFail":"Entropy fetch failed · tried the other source, action cancelled, wallet unchanged",
-      "msg.srcDenied":"Entropy source is strict-degraded (offline snapshot / board down) - betting disabled; switch to a healthy online source",
       "msg.srcDenied":"Entropy source is strict-degraded (offline snapshot / board down) - betting disabled; switch to a healthy online source",
       "msg.dataBad":"Data error · entropy bytes or hand data failed validation, action cancelled",
       "msg.walletBad":"Shared wallet data error · safe fallback applied, check storage before betting",
@@ -1413,15 +1411,6 @@
     }
     return false;
   }
-  /* P0-4 strict 熵门：桥处于 strict 且熵源降级（离线快照 / 板子不在线不健康）→ 禁止下注。
-     服务端 /rnd 会 503 兜底，这里在 UI 入口前置拦截，不等到取数失败才退款。 */
-  function entropyStrictDenied(){
-    for (var _gm in _bridgeCache){
-      var _gh = _bridgeCache[_gm];
-      if (_gh && _gh.st && _gh.st.strict && !(_gh.st.mode === "online" && _gh.st.ok)) return true;
-    }
-    return false;
-  }
   function bridgeBytes(mode, n){
     mode = mode || "online";
     n = Math.max(1, Math.min(n, 2048));
@@ -1687,7 +1676,8 @@
     phase:"preflop", board:[], pot:0, toCall:0, highBet:0, minRaise:BLINDS.bb,
     button:0, actor:-1, busy:false, paused:false, autoHero:false, showdown:false,
     seats:[], deck:[], handNo:0, timer:null, dealErr:null, started:false,
-    heroTxs:[]   /* 统一钱包：本手英雄注金流水 id，取消/结算按 id 幂等收口 */
+    heroTxs:[],  /* 统一钱包：本手英雄注金流水 id，取消/结算按 id 幂等收口 */
+    roundKey:""  /* P1-1：整局结算登记键（IDB settlements 幂等） */
   };
   var raiseVal = 800;
   var hintEl = document.getElementById("hint");
@@ -2082,7 +2072,7 @@
     }
     /* 统一钱包收口：本手全部注金流水一次结清（award/退款已含本金返还；全输也收口成 SETTLED） */
     var _ret = _heroAward + _heroBack;
-    credits = await wallet.closeRound(G.heroTxs, _ret);
+    credits = await wallet.closeRound(G.heroTxs, _ret, G.roundKey);
     var _hs = G.seats[heroIdx()];
     if (_hs && _ret > 0) _hs.stack = credits;
     saveCredits();
@@ -2167,7 +2157,8 @@
         acted:!!s.acted, callOnly:!!s.callOnly, hole:(s.hole || []).slice(), lastAct:s.lastAct || "", won:!!s.won };
       }),
       result:_lastResult || null,
-      heroTxs:(G.heroTxs || []).slice()
+      heroTxs:(G.heroTxs || []).slice(),
+      roundKey:G.roundKey || ""
     };
   }
   /* ================= 牌局存档双写（IDB 权威备份） =================
@@ -2262,6 +2253,7 @@
     G.deck = FULL_DECK.filter(function(c){ return used.indexOf(c) < 0; });
     G.dealErr = null; G.started = true;
     G.heroTxs = Array.isArray(d.heroTxs) ? d.heroTxs : [];
+    G.roundKey = d.roundKey || "";
     _lastResult = d.result || null;
     renderAll();
     renderVerdict(_lastResult);
@@ -2286,7 +2278,6 @@
   /* ---------------- 新的一局（初始发牌 + 盲注） ---------------- */
   async function startHand(){
     if (G.busy) return;
-    if (entropyStrictDenied()){ setHint("msg.srcDenied", null, { warn:true, kind:"fail" }); return; }
     if (entropyStrictDenied()){ setHint("msg.srcDenied", null, { warn:true, kind:"fail" }); return; }
     G.busy = true; clearTimeout(G.timer);
     try {
@@ -2313,6 +2304,7 @@
       });
       G.board = []; G.pot = 0; G.highBet = 0; G.minRaise = BLINDS.bb; G.dealErr = null;
       G.heroTxs = [];
+      G.roundKey = "rk" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);                       /* 每手唯一结算登记键；随快照落盘 */
       var hole = await dealCards(12);                  // 先取牌：失败则本手不推进（handNo / 按钮位不变）
       G.handNo += 1;
       G.button = (G.handNo === 1) ? 0 : (G.button + 1) % 6;

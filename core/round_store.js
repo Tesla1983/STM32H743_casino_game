@@ -31,23 +31,28 @@ window.CasinoCore = window.CasinoCore || {};
     return null;
   }
 
-  /* 保存牌局存档：doc 会被打上 t 时间戳 */
+  /* 保存牌局存档：doc 会被打上 t 时间戳。IDB 写失败显式告警（不再静默吞掉）。 */
   function persist(game, key, doc) {
     doc.t = Date.now();
     lset(key, JSON.stringify(doc));
     var st = store();
-    if (st) st.then(function (s) { return s.saveRound(game, doc); }).catch(function () {});
+    if (st) st.then(function (s) { return s.saveRound(game, doc); })
+      .catch(function (e) { if (console && console.warn) console.warn("[roundstore] IDB 存档写入失败:", e); });
   }
 
-  /* 清除牌局存档（手局结束/作废） */
+  /* 清除牌局存档（手局结束/作废）——P1-4：先写 IDB 墓碑再清镜像。
+     崩溃窗口只剩「IDB 有墓碑、镜像残留」→ merge 识别 closed 清镜像；
+     反过来（镜像先删、IDB 旧档复活）被墓碑阻断。 */
   function clear(game, key) {
-    ldel(key);
     var st = store();
-    if (st) st.then(function (s) { return s.clearRound(game); }).catch(function () {});
+    var tomb = { closed: true, t: Date.now() };
+    if (st) st.then(function (s) { return s.saveRound(game, tomb); })
+      .catch(function (e) { if (console && console.warn) console.warn("[roundstore] 墓碑写入失败:", e); });
+    ldel(key);
   }
 
-  /* 启动合并：IDB 与镜像按 doc.t 取更新者回写镜像；镜像独有时迁入 IDB。
-     返回 Promise<null>（纯副作用，解析值无意义）。 */
+  /* 启动合并：IDB 与镜像按 doc.t 取更新者；closed 墓碑永远不复活旧牌局；
+     镜像比 IDB 新时反向回写 IDB（备份不落后）。 */
   function merge(game, key) {
     var st = store();
     if (!st) return Promise.resolve(null);
@@ -56,10 +61,14 @@ window.CasinoCore = window.CasinoCore || {};
         var m = null;
         try { m = JSON.parse(lstr(key)); } catch (e) {}
         var mt = (m && m.t) || 0, it = (idb && idb.doc && idb.doc.t) || 0;
-        if (idb && idb.doc && it > mt) {
+        if (idb && idb.doc && idb.doc.closed) {
+          ldel(key);                                 /* 已关闭的牌局：清镜像，不复活 */
+        } else if (idb && idb.doc && it > mt) {
           lset(key, JSON.stringify(idb.doc));        /* IDB 更新：镜像找回 */
         } else if (m && !idb) {
           s.saveRound(game, m).catch(function () {}); /* 首次升级：镜像迁入 IDB */
+        } else if (m && idb && idb.doc && mt > it && !idb.doc.closed) {
+          s.saveRound(game, m).catch(function () {}); /* 镜像更新：反向回写 IDB */
         }
         return null;
       });

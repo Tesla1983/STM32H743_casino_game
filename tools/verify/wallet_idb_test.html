@@ -251,6 +251,35 @@ window.runIdbTests = async function () {
   var pendMine = snapP.txns.filter(function (x) { return x.status === "PENDING" && x.amount === 7; });
   t("14d 压力操作无遗留 PENDING", pendMine.length === 0, "mine=" + pendMine.length);
 
+  /* 15) P1-1 roundKey 结算登记：同 key 重复收口 no-op；空 id 无 key 拒绝非零 */
+  await w.setTo(5000, "RKEY");
+  var rA = await w.bet(100), rB = await w.bet(50);
+  var b1 = await w.closeRound([rA.id, rB.id], 400, "rk1");
+  var b2 = await w.closeRound([rA.id, rB.id], 400, "rk1");
+  t("15a 同 roundKey 重复收口 no-op", b1 === 5250 && b2 === 5250, b1 + "/" + b2);
+  var b3 = await w.closeRound([], 500);
+  t("15b 空 ids 无 roundKey 非零结算被拒", b3 === 5250, b3);
+  var b4 = await w.closeRound([], 0);
+  t("15c 空 ids 零返还收口放行（无资金变化）", b4 === 5250, b4);
+  var b5 = await w.closeRound([], 300, "rk2");
+  var b6 = await w.closeRound([], 300, "rk2");
+  t("15d 空 ids + roundKey 幂等登记", b5 === 5550 && b6 === 5550, b5 + "/" + b6);
+
+  /* 17) P2-5 心跳租约：另一标签页活跃时 recover 拒绝退款；心跳过期/本人接管则放行 */
+  await w.setTo(8000, "HB");
+  var hbTx = await w.bet(20);                       /* w 的操作刷新 hb（tab=w） */
+  var wOther = new CC.Wallet("dice");
+  await wOther.ready;
+  var rBlocked = await wOther.recover({ game: "dice", activeWindowMs: 12000 });
+  var hbEntry = await w.byId(hbTx.id);
+  t("17a 另一活跃标签页在场 → recover 拦截", rBlocked === 0 && hbEntry.status === "PENDING",
+    "rec=" + rBlocked + " status=" + (hbEntry && hbEntry.status));
+  localStorage.setItem("slot_hb_dice", JSON.stringify({ tab: w._tabId, t: Date.now() - 60000 }));
+  var rGone = await new CC.Wallet("dice").recover({ game: "dice" });
+  var hbAfter = await w.byId(hbTx.id);
+  t("17b 心跳过期 → 遗留 PENDING 正常退款", rGone >= 1 && hbAfter.status === "REFUNDED",
+    "rec=" + rGone);
+
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");
   return results;

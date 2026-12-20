@@ -205,6 +205,20 @@ function t(name, ok, detail) {
     t("legacy 跨游戏攻击拒绝（settle/refund/closeRound）", true);
   }
 
+  /* ---------- P1-1 legacy roundKey 幂等 ---------- */
+  {
+    makeLS();
+    const C7 = loadCore();
+    localStorage.setItem("slot_credits", "3000");
+    const wL = new C7.Wallet("holdem");
+    const b1 = await wL.closeRound([], 500, "k1");
+    const b2 = await wL.closeRound([], 500, "k1");
+    assert(b1 === 3500 && b2 === 3500, "同 roundKey 不重复派彩");
+    const b3 = await wL.closeRound([], 999);
+    assert(b3 === 3500, "空 id 无 key 非零结算拒绝");
+    t("legacy closeRound roundKey 幂等", true);
+  }
+
   /* ---------- sicbo 引擎 ---------- */
   {
     const S = C.sicbo;

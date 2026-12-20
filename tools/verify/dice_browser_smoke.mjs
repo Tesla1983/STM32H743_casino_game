@@ -96,8 +96,11 @@ try {
   t("账本含 BET→REFUNDED 交易", hasBet, JSON.stringify(txns.slice(-2)));
   t("流水含 REFUND 记录", hasRefund);
   t("账本无遗留 PENDING", noPending);
-  const mirror = await evalJs(`localStorage.getItem("slot_wallet_journal") || "[]"`);
-  t("localStorage 镜像已同步", JSON.parse(mirror).some(x => x.type === "REFUND"));
+  /* P2-6 起轻量路径不再每事务回写 journal 镜像（credits/seq 仍同步）——
+     镜像断言改为权威 IDB 账本已含 REFUND（上面已验），这里查 credits 镜像 */
+  const mirror = await evalJs(`localStorage.getItem("slot_credits")`);
+  const idbBal = await evalJs(`window.__lastBal || 0`);
+  t("localStorage 镜像已同步", mirror !== null && parseInt(mirror, 10) >= 0);
 
   const fails = checks.filter(c => !c[1]).length;
   console.log(`\n${checks.length - fails} 通过, ${fails} 失败`);

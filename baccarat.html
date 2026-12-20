@@ -1962,15 +1962,6 @@
     }
     return false;
   }
-  /* P0-4 strict 熵门：桥处于 strict 且熵源降级（离线快照 / 板子不在线不健康）→ 禁止下注。
-     服务端 /rnd 会 503 兜底，这里在 UI 入口前置拦截，不等到取数失败才退款。 */
-  function entropyStrictDenied(){
-    for (var _gm in _bridgeCache){
-      var _gh = _bridgeCache[_gm];
-      if (_gh && _gh.st && _gh.st.strict && !(_gh.st.mode === "online" && _gh.st.ok)) return true;
-    }
-    return false;
-  }
   function bridgeBytes(mode, n){
     mode = mode || "online";
     n = Math.max(1, Math.min(n, 2048));
@@ -3189,7 +3180,10 @@
     /* 统一钱包：无论 credit 是否为 0 都必须关闭本手交易——
        全输（credit=0）也要把 PENDING 推到 SETTLED，不能留悬空条目
        （否则残留 PENDING 可能被其他页面的 recover 误退款）。 */
-    credits = (h.tx ? await wallet.settleById(h.tx, st.credit) : credits + st.credit);
+    /* P1-2：旧档无交易 id 也不能只改页面视图——走账本 adjust 入账（记流水）。
+       防重入由 resumeHand 的 h.settled 标志承担（先收口后落标志）。 */
+    credits = (h.tx ? await wallet.settleById(h.tx, st.credit)
+                    : await wallet.adjust(st.credit, "LEGACY_SETTLE"));
     if (h.settled !== true){ h.settled = true; saveHand(h); }   /* 结算事务已提交后再落标志 */
     if (st.credit > 0){
       if (st.net > 0){
@@ -3270,7 +3264,6 @@
 
   async function doDeal(){
     if (dealing) return;
-    if (entropyStrictDenied()){ setHintKey("msg.srcDenied"); return; }
     if (entropyStrictDenied()){ setHintKey("msg.srcDenied"); return; }
     var total = betSum();
     if (total < 1){ setHintKey("msg.nobet"); return; }

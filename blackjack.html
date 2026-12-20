@@ -1816,6 +1816,8 @@
   var wallet = new CasinoCore.Wallet("blackjack", { seed: credits });
   var roundTxs = [];
   var roundSettled = false;
+  var roundKey = "";             /* P1-1：整局结算登记键（IDB settlements 幂等）——
+                                    局开始生成并随快照持久化，崩溃恢复后同 key 不重复派彩 */
   var placedTxs = [];            /* 下注阶段逐筹码下注的流水 id（PENDING，未开牌） */
   wallet.ready.then(function () {
     credits = wallet.balance(); cardBalance = wallet.cardBalance();
@@ -1925,15 +1927,6 @@
   }
 
   // 取 n 字节（服务端单次上限 4096）；失败 → 清缓存 → 强制重探 → 再取一次
-  /* P0-4 strict 熵门：桥处于 strict 且熵源降级（离线快照 / 板子不在线不健康）→ 禁止下注。
-     服务端 /rnd 会 503 兜底，这里在 UI 入口前置拦截，不等到取数失败才退款。 */
-  function entropyStrictDenied(){
-    for (var _gm in _bridgeCache){
-      var _gh = _bridgeCache[_gm];
-      if (_gh && _gh.st && _gh.st.strict && !(_gh.st.mode === "online" && _gh.st.ok)) return true;
-    }
-    return false;
-  }
   /* P0-4 strict 熵门：桥处于 strict 且熵源降级（离线快照 / 板子不在线不健康）→ 禁止下注。
      服务端 /rnd 会 503 兜底，这里在 UI 入口前置拦截，不等到取数失败才退款。 */
   function entropyStrictDenied(){
@@ -2632,6 +2625,8 @@
   function bettingOpen(){ return phase === "bet" && !dealing; }
   async function placeBet(){
     if (!bettingOpen()){ setHintKey("msg.inplay"); return; }
+    /* P1-3：strict 熵门必须在扣款之前——先押注后拦截会留 PENDING 等恢复机制兜底 */
+    if (entropyStrictDenied()){ setHintKey("msg.srcDenied"); return; }
     var d = CHIP_TIERS[chipIdx];
     if (bet.main + d > MAX_SPOT){
       setHintKey("bet.max");
@@ -2676,7 +2671,6 @@
   async function deal(){
     if (dealing) return;
     if (entropyStrictDenied()){ setHintKey("msg.srcDenied"); return; }
-    if (entropyStrictDenied()){ setHintKey("msg.srcDenied"); return; }
     // insMask/结算弹层打开时禁止重入（Space 直接调 deal() 不走 dealBtn.disabled）
     var insMaskOpen = document.getElementById("insMask");
     if (insMaskOpen && insMaskOpen.classList.contains("show")) return;
@@ -2686,6 +2680,8 @@
        守卫放在这里而不是只靠按钮置灰 —— 空格键是直接调 deal() 的，绕得过 disabled。 */
     if (phase === "player" || phase === "dealer"){ setHintKey("msg.inplay"); return; }
     if (bet.main <= 0){ setHintKey("msg.nobet"); return; }
+    roundKey = "rk" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);   /* 每局唯一结算登记键；随 saveHand 落盘 */
+    saveHand();
 
     // 切牌点 75%（规则卡 rules.shoe.1 / 引擎 CFG.PENETRATION）：牌靴用到约 234 张后，
     // 下一局开始前整靴重洗；12 张下限保证一手（最多 11 张）不会中途见底。
@@ -2762,7 +2758,7 @@
 
     }catch(e){
       // 随机源不可用等异常：本轮全部注金流水一次性收口退回，清掉本手快照后恢复下注态
-      credits = await wallet.closeRound(roundTxs, bet.main + insBet);
+      credits = await wallet.closeRound(roundTxs, bet.main + insBet, roundKey);
       bet.main = 0; insBet = 0;
       roundClear("blackjack:hand", LS.hand);
       updateHUD();
@@ -3215,7 +3211,7 @@
     /* 统一钱包收口（IDB 原子账本版）：先做结算事务（账本内整局幂等），
        再落 roundSettled 标志。若在两者间崩溃：resume 会再跑 settleRound →
        closeRound 命中全部已 SETTLED 成 no-op → 再落标志，不漏派彩也不重派。 */
-    credits = await wallet.closeRound(roundTxs, ret);
+    credits = await wallet.closeRound(roundTxs, ret, roundKey);
     roundSettled = true; saveHand();
     var totalNet = net + insNet;
     if (totalNet > 0){
@@ -3296,7 +3292,7 @@
       v:2, phase:phase, bet:bet.main, insBet:insBet,
       playerHands:playerHands, activeHand:activeHand,
       dealerCards:dealerCards, holeHidden:holeHidden,
-      txs:roundTxs, settled:roundSettled
+      txs:roundTxs, settled:roundSettled, roundKey:roundKey
     });
   }
   function loadHand(){
@@ -3342,6 +3338,9 @@
     insBet = Math.max(0, Math.floor(raw.insBet || 0));
     roundTxs = Array.isArray(raw.txs) ? raw.txs : [];
     roundSettled = raw.settled === true;
+    /* v3 起 roundKey 随局持久化；v1/v2 旧档生成新 key（roundTxs 有 id 时幂等仍由
+       交易状态保证；roundTxs 丢失的病态旧档由 closeRound 拒绝非零空收口兜底） */
+    roundKey = raw.roundKey || ("rk" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
     if (phase === "player"){
       resumePlayer();
     } else if (phase === "bet"){
@@ -3358,7 +3357,7 @@
         return;
       }
       var back = bet.main + insBet;
-      if (back > 0){ credits = await wallet.closeRound(roundTxs, back); }
+      if (back > 0){ credits = await wallet.closeRound(roundTxs, back, roundKey); }
       bet.main = 0; insBet = 0; updateHUD();
       roundClear("blackjack:hand", LS.hand);
     } else {

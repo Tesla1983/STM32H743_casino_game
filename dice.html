@@ -894,15 +894,6 @@
     }
     return false;
   }
-  /* P0-4 strict 熵门：桥处于 strict 且熵源降级（离线快照 / 板子不在线不健康）→ 禁止下注。
-     服务端 /rnd 会 503 兜底，这里在 UI 入口前置拦截，不等到取数失败才退款。 */
-  function entropyStrictDenied(){
-    for (var _gm in _bridgeCache){
-      var _gh = _bridgeCache[_gm];
-      if (_gh && _gh.st && _gh.st.strict && !(_gh.st.mode === "online" && _gh.st.ok)) return true;
-    }
-    return false;
-  }
   function bridgeBytes(mode, n){
     mode = mode || "online";
     n = Math.max(1, Math.min(n, 2048));
@@ -1646,7 +1637,6 @@
 
   async function doRoll(){
     if (rolling) return;
-    if (entropyStrictDenied()){ setHintKey("msg.srcDenied", null, true); return; }
     if (entropyStrictDenied()){ setHintKey("msg.srcDenied", null, true); return; }
     if (credits < MIN_BET && betSum() === 0){
       // 死锁保护：积分见底时补给一次（语义同其它两页的「重新开始」）

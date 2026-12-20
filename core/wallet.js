@@ -100,6 +100,7 @@ window.CasinoCore = window.CasinoCore || {};
     this._seedCard = opts.cardSeed;
     this.journal = loadJournal();          /* legacy 后端的内存副本（与 _st.journal 同引用） */
     this._st = null;                       /* legacy 内存状态 {credits, card, journal}，懒加载 */
+    this._tabId = uid();                   /* P2-5：会话心跳的持有者标识 */
     this.backend = "pending";              /* "idb" | "legacy" */
     this._store = null;
     var self = this;
@@ -111,11 +112,14 @@ window.CasinoCore = window.CasinoCore || {};
           var sc = (self._seed != null) ? self._seed : loadNum(self.creditsKey, NaN);
           var sk = (self._seedCard != null) ? self._seedCard : loadNum(self.cardKey, NaN);
           return store.bootstrap(isFinite(sc) ? sc : null, isFinite(sk) ? sk : null)
-            .then(function () { return store.snapshot(); })
-            .then(function (snap) {
-              /* 以 IDB 为权威重建镜像（覆盖崩溃时镜像落后一拍的残留窗口） */
-              self._mirrorFrom(snap);
-              return "idb";
+            .then(function () { return store.balances(); })
+            .then(function (b) {
+              return store.recentLog(200).then(function (logs) {
+                /* P2-6：以 IDB 为权威重建镜像——只读余额 + 最近 200 条日志游标 */
+                b.log = logs;
+                self._mirrorFrom(b);
+                return "idb";
+              });
             });
         })
       : Promise.reject(new Error("no IdbStore")))
@@ -153,9 +157,19 @@ window.CasinoCore = window.CasinoCore || {};
     return Math.max(0, Math.floor(loadNum(this.cardKey, 0)));
   };
 
-  /* IDB 事务成功后刷新镜像并广播给别的标签页，再解析出操作结果 */
+  /* IDB 事务成功后刷新镜像并广播给别的标签页，再解析出操作结果。
+     P2-6：写事务自带 balance/seq——轻量更新镜像，不再为改一个余额全量搬运账本；
+     无 seq 的兜底路径才走 snapshot。 */
   Wallet.prototype._afterIdb = function (res) {
     var self = this;
+    if (res && res.seq != null) {
+      var m = { credits: (res.balance != null) ? res.balance : res.credits, seq: res.seq };
+      if (res.card != null) m.card = res.card;
+      self._mirrorFrom(m);
+      self._touchHb();
+      notifyOthers(self.game, { credits: m.credits, card: (m.card != null) ? m.card : self.cardBalance(), seq: m.seq });
+      return Promise.resolve(res);
+    }
     return this._store.snapshot().then(function (snap) {
       self._mirrorFrom(snap);
       notifyOthers(self.game, snap);
@@ -314,19 +328,24 @@ window.CasinoCore = window.CasinoCore || {};
     return this.refund(id);
   };
 
-  Wallet.prototype.closeRound = function (ids, totalReturn) {
+  Wallet.prototype.closeRound = function (ids, totalReturn, roundKey) {
     var self = this;
     ids = ids || [];
     totalReturn = Math.max(0, Math.floor(totalReturn || 0));
     return this.ready.then(function () {
       if (self.backend === "idb") {
-        return self._store.closeRound(ids, totalReturn, self.game).then(function (r) {
+        return self._store.closeRound(ids, totalReturn, self.game, roundKey).then(function (r) {
           return self._afterIdb(r).then(function () { return self.balance(); });
         });
       }
-      return self._locked(function () { self._sync(); var _r = self._legacyCloseRound(ids, totalReturn); self._notifyLegacy(); return _r; })
+      return self._locked(function () { self._sync(); var _r = self._legacyCloseRound(ids, totalReturn, roundKey); self._notifyLegacy(); return _r; })
           .then(function (r) { return (r === undefined) ? self.balance() : r; });
     });
+  };
+
+  /* P2-5：每次资金操作后刷新本游戏心跳（另一标签页 recover 据此拦截） */
+  Wallet.prototype._touchHb = function () {
+    try { localStorage.setItem("slot_hb_" + this.game, JSON.stringify({ tab: this._tabId, t: Date.now() })); } catch (e) {}
   };
 
   Wallet.prototype.recover = function (opt) {
@@ -334,7 +353,8 @@ window.CasinoCore = window.CasinoCore || {};
     opt = opt || {};
     return this.ready.then(function () {
       if (self.backend === "idb") {
-        return self._store.recover(opt.game, opt.minAgeMs, opt.skipIds).then(function (r) {
+        return self._store.recover(opt.game, opt.minAgeMs, opt.skipIds, self._tabId,
+                                   opt.activeWindowMs).then(function (r) {
           return self._afterIdb(r).then(function () { return r.count; });
         });
       }
@@ -414,11 +434,13 @@ window.CasinoCore = window.CasinoCore || {};
     try { raw = JSON.parse(localStorage.getItem(STATE_KEY)); } catch (e) {}
     if (raw && raw.v === 2 && isFinite(raw.credits)) {
       this.journal = Array.isArray(raw.journal) ? raw.journal : [];
-      this._st = { credits: Math.max(0, Math.floor(raw.credits)), card: Math.max(0, Math.floor(raw.card || 0)), journal: this.journal };
+      this._st = { credits: Math.max(0, Math.floor(raw.credits)), card: Math.max(0, Math.floor(raw.card || 0)), journal: this.journal,
+                   settlements: (raw.settlements && typeof raw.settlements === "object") ? raw.settlements : {} };
     } else {
       this.journal = loadJournal();
       this._st = { credits: Math.max(0, Math.floor(loadNum(this.creditsKey, 0))),
-                   card: Math.max(0, Math.floor(loadNum(this.cardKey, 0))), journal: this.journal };
+                   card: Math.max(0, Math.floor(loadNum(this.cardKey, 0))), journal: this.journal,
+                   settlements: {} };
     }
     return this._st;
   };
@@ -428,7 +450,7 @@ window.CasinoCore = window.CasinoCore || {};
      （页面初始化 / 其它实现直接读 slot_credits 等键仍工作）。 */
   Wallet.prototype._commitLegacy = function () {
     var st = this._legacyEnsure();
-    try { localStorage.setItem(STATE_KEY, JSON.stringify({ v: 2, credits: st.credits, card: st.card, journal: st.journal.slice(-JCAP) })); } catch (e) {}
+    try { localStorage.setItem(STATE_KEY, JSON.stringify({ v: 2, credits: st.credits, card: st.card, journal: st.journal.slice(-JCAP), settlements: st.settlements || {} })); } catch (e) {}
     save(this.creditsKey, st.credits);
     save(this.cardKey, st.card);
     saveJournal(st.journal);
@@ -537,6 +559,12 @@ window.CasinoCore = window.CasinoCore || {};
     if (opt.skipIds) for (var s = 0; s < opt.skipIds.length; s++) skip[opt.skipIds[s]] = 1;
     var now = Date.now();
     var minAge = Math.max(0, +opt.minAgeMs || 0);
+    /* P2-5：legacy 同样尊重心跳租约 */
+    try {
+      var hb = JSON.parse(localStorage.getItem("slot_hb_" + this.game));
+      var aw = Math.max(0, +opt.activeWindowMs || 12000);
+      if (hb && hb.t && !(this._tabId && hb.tab === this._tabId) && (now - hb.t) < aw) return 0;
+    } catch (e) {}
     this._legacyEnsure();
     var n = 0;
     for (var i = 0; i < this.journal.length; i++) {
@@ -553,9 +581,13 @@ window.CasinoCore = window.CasinoCore || {};
     return n;
   };
 
-  Wallet.prototype._legacyCloseRound = function (ids, totalReturn) {
+  Wallet.prototype._legacyCloseRound = function (ids, totalReturn, roundKey) {
     ids = ids || [];
     var st = this._legacyEnsure();
+    st.settlements = st.settlements || {};
+    var skey = roundKey ? (this.game + "|" + roundKey) : null;
+    if (skey && st.settlements[skey] != null) return st.credits;    /* P1-1：同 roundKey no-op */
+    if (!ids.length && !skey && totalReturn > 0) return st.credits; /* 空 id 无 key：拒绝非零结算 */
     var pending = [], wrong = false;
     for (var i = 0; i < ids.length; i++) {
       var e = this._lookup(ids[i]);
@@ -573,6 +605,7 @@ window.CasinoCore = window.CasinoCore || {};
       amount: totalReturn, before: before, after: after,
       status: "SETTLED", t: Date.now()
     });
+    if (skey) st.settlements[skey] = { total: totalReturn, t: Date.now() };
     this._commitLegacy();
     return after;
   };

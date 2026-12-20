@@ -13,6 +13,8 @@
  *  结构（DB `casino_wallet` v2）：
  *    accounts  out-of-line key：`"credits"`/`"card"` → 整数余额；`"seq"` → 全局序号
  *    rounds    out-of-line key：`game` → {doc, t}（牌局存档：手局/牌靴/座位快照）
+ *    settlements out-of-line key：`game|roundKey` → {total, t}（整局结算登记，
+ *              同 roundKey 重复 closeRound 一律 no-op——交易 id 丢失也能防重复派彩）
  *    txns      keyPath `id`：每笔交易当前状态
  *              { id, game, type:"BET", amount, before, after, status, t,
  *                payout?, note?, round? }
@@ -36,7 +38,7 @@ window.CasinoCore = window.CasinoCore || {};
   "use strict";
 
   var DB_NAME = "casino_wallet";
-  var DB_VER = 2;
+  var DB_VER = 3;
   var LOG_CAP = 200;
 
   /* P1-1：交易 ID 与游戏随机性明确分离——优先 crypto 128bit；
@@ -78,6 +80,7 @@ window.CasinoCore = window.CasinoCore || {};
         if (!db.objectStoreNames.contains("txns")) db.createObjectStore("txns", { keyPath: "id" });
         if (!db.objectStoreNames.contains("log")) db.createObjectStore("log", { autoIncrement: true });
         if (!db.objectStoreNames.contains("rounds")) db.createObjectStore("rounds");
+        if (!db.objectStoreNames.contains("settlements")) db.createObjectStore("settlements");
       };
       req.onsuccess = function () { resolve(req.result); };
       req.onerror = function () { reject(req.error || new Error("idb open error")); };
@@ -91,9 +94,11 @@ window.CasinoCore = window.CasinoCore || {};
 
   /* 每个写事务把全局序号 accounts["seq"] +1：localStorage 镜像回写据此判新旧，
      防止「较慢的旧快照」覆盖掉「较新的镜像」（跨标签页并发的经典回退竞态）。 */
-  function nextSeq(acc) {
+  function nextSeq(acc, tx) {
     acc.get("seq").onsuccess = function (e) {
-      acc.put(Math.max(0, Math.floor(e.target.result || 0)) + 1, "seq");
+      var v = Math.max(0, Math.floor(e.target.result || 0)) + 1;
+      acc.put(v, "seq");
+      if (tx) tx._seq = v;           /* P2-6：写事务自带新序号，调用方免全量 snapshot */
     };
   }
 
@@ -104,9 +109,9 @@ window.CasinoCore = window.CasinoCore || {};
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
-      nextSeq(acc);
+      nextSeq(acc, tx);
       var result = null;
-      tx.oncomplete = function () { resolve(result); };
+      tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
       if (!(amount > 0)) { result = { ok: false, balance: 0 }; return; }
       acc.get("credits").onsuccess = function (e) {
@@ -131,9 +136,9 @@ window.CasinoCore = window.CasinoCore || {};
       if (!(amount > 0)) { resolve({ ok: false, balance: 0 }); return; }
       var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
-      nextSeq(acc);
+      nextSeq(acc, tx);
       var result = null;
-      tx.oncomplete = function () { resolve(result); };
+      tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
       acc.get("credits").onsuccess = function (e) {
         var bal = Math.max(0, Math.floor(e.target.result || 0));
@@ -155,9 +160,9 @@ window.CasinoCore = window.CasinoCore || {};
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
-      nextSeq(acc);
+      nextSeq(acc, tx);
       var result = null;
-      tx.oncomplete = function () { resolve(result); };
+      tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
       acc.get("credits").onsuccess = function (e) {
         var bal = Math.max(0, Math.floor(e.target.result || 0));
@@ -184,9 +189,9 @@ window.CasinoCore = window.CasinoCore || {};
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
-      nextSeq(acc);
+      nextSeq(acc, tx);
       var result = null;
-      tx.oncomplete = function () { resolve(result); };
+      tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
       acc.get("credits").onsuccess = function (e) {
         var bal = Math.max(0, Math.floor(e.target.result || 0));
@@ -208,61 +213,97 @@ window.CasinoCore = window.CasinoCore || {};
 
   /* 整局收口：事务内先全量预检——所有 id 存在、归属同一 game、均可关闭；
      任一失败（missing / wrong_game / 已终态）整事务不变，绝不部分关闭。
-     预检通过才统一 PENDING→SETTLED + 余额加 totalReturn + 记一条 SETTLE。 */
-  Store.prototype.closeRound = function (ids, totalReturn, game) {
+     P1-1：roundKey 给定时写 settlements 登记——同 key 重复 closeRound 一律
+     no-op（交易 id 丢失也能防重复派彩）；空 ids + 无 roundKey + 非零返还拒绝。 */
+  Store.prototype.closeRound = function (ids, totalReturn, game, roundKey) {
     totalReturn = Math.max(0, Math.floor(totalReturn || 0));
     ids = ids || [];
     var self = this;
     return new Promise(function (resolve, reject) {
-      var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
+      var tx = self.db.transaction(["accounts", "txns", "log", "settlements"], "readwrite");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
-      nextSeq(acc);
+      var settlements = tx.objectStore("settlements");
+      nextSeq(acc, tx);
       var result = null;
-      tx.oncomplete = function () { resolve(result); };
+      tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
+      var skey = roundKey ? (game + "|" + roundKey) : null;
       acc.get("credits").onsuccess = function (e) {
         var bal = Math.max(0, Math.floor(e.target.result || 0));
-        if (!ids.length) {
-          var after0 = bal + totalReturn, now0 = Date.now();
-          if (after0 !== bal) acc.put(after0, "credits");
-          log.add({ id: uid(), game: game, type: "SETTLE", amount: totalReturn, before: bal, after: after0, status: "SETTLED", t: now0 });
-          result = { ok: true, balance: after0 };
+        function checkSettled(then) {
+          if (!skey) { then(); return; }
+          settlements.get(skey).onsuccess = function (se) {
+            if (se.target.result) { result = { ok: false, already: "settled", balance: bal }; return; }
+            then();
+          };
+        }
+        function doClose() {
+          if (!ids.length) {
+            var after0 = bal + totalReturn, now0 = Date.now();
+            if (after0 !== bal) acc.put(after0, "credits");
+            if (skey) settlements.put({ total: totalReturn, t: now0 }, skey);
+            log.add({ id: uid(), game: game, type: "SETTLE", amount: totalReturn, before: bal, after: after0, status: "SETTLED", t: now0 });
+            result = { ok: true, balance: after0 };
+            return;
+          }
+          txns.getAll().onsuccess = function (e2) {
+            var map = {};
+            (e2.target.result || []).forEach(function (t) { map[t.id] = t; });
+            var fail = null, targets = [];
+            for (var i = 0; i < ids.length; i++) {
+              var t = map[ids[i]];
+              if (!t) { fail = fail || "missing"; continue; }
+              if (game && t.game !== game) { fail = fail || "wrong_game"; continue; }
+              if (t.status !== "PENDING") { fail = fail || t.status; continue; }
+              targets.push(t);
+            }
+            if (fail) { result = { ok: false, already: fail, balance: bal }; return; }  /* 整事务不变 */
+            var now = Date.now(), after = bal + totalReturn;
+            targets.forEach(function (t) { t.status = "SETTLED"; t.closedAt = now; txns.put(t); });
+            if (after !== bal) acc.put(after, "credits");
+            if (skey) settlements.put({ total: totalReturn, t: now }, skey);
+            log.add({ id: uid(), game: game, type: "SETTLE", amount: totalReturn, before: bal, after: after, status: "SETTLED", t: now });
+            result = { ok: true, balance: after };
+          };
+        }
+        if (!ids.length && !skey && totalReturn > 0) {
+          /* P1-1：空交易 id + 无 roundKey 的非零结算 = 无法防重复派彩，拒绝 */
+          result = { ok: false, already: "missing_round_key", balance: bal };
           return;
         }
-        txns.getAll().onsuccess = function (e2) {
-          var map = {};
-          (e2.target.result || []).forEach(function (t) { map[t.id] = t; });
-          var fail = null, targets = [];
-          for (var i = 0; i < ids.length; i++) {
-            var t = map[ids[i]];
-            if (!t) { fail = fail || "missing"; continue; }
-            if (game && t.game !== game) { fail = fail || "wrong_game"; continue; }
-            if (t.status !== "PENDING") { fail = fail || t.status; continue; }
-            targets.push(t);
-          }
-          if (fail) { result = { ok: false, already: fail, balance: bal }; return; }  /* 整事务不变 */
-          var now = Date.now(), after = bal + totalReturn;
-          targets.forEach(function (t) { t.status = "SETTLED"; t.closedAt = now; txns.put(t); });
-          if (after !== bal) acc.put(after, "credits");
-          log.add({ id: uid(), game: game, type: "SETTLE", amount: totalReturn, before: bal, after: after, status: "SETTLED", t: now });
-          result = { ok: true, balance: after };
-        };
+        checkSettled(doClose);
       };
     });
   };
 
+  /* P2-5：会话心跳租约——读 localStorage slot_hb_<game>（{tab, t}）。
+     hb 新鲜（距今 < activeWindowMs）且 tab 不是自己 → 另一标签页活跃 → 拦截退款。
+     tab 是自己（本页重启接管）或 hb 过期 → 放行，交给 minAgeMs 判断。 */
+  Store.prototype._otherTabActive = function (game, ownTab, activeWindowMs) {
+    if (!activeWindowMs) return false;
+    try {
+      var hb = JSON.parse(localStorage.getItem("slot_hb_" + game));
+      if (!hb || !hb.t) return false;
+      if (ownTab && hb.tab === ownTab) return false;   /* 自己留下的心跳：重启接管 */
+      return (Date.now() - hb.t) < activeWindowMs;
+    } catch (e) { return false; }
+  };
+
   /* 会话恢复：只退「本游戏 + 已过租约」的 PENDING（单个事务内完成） */
-  Store.prototype.recover = function (game, minAgeMs, skipIds) {
+  Store.prototype.recover = function (game, minAgeMs, skipIds, ownTab, activeWindowMs) {
     var now = Date.now(), minAge = Math.max(0, +minAgeMs || 0);
     var skip = {};
     (skipIds || []).forEach(function (x) { skip[x] = 1; });
     var self = this;
+    if (this._otherTabActive(game, ownTab, activeWindowMs)) {
+      return Promise.resolve({ count: 0, balance: 0, blocked: "active_session" });
+    }
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
-      nextSeq(acc);
+      nextSeq(acc, tx);
       var result = null;
-      tx.oncomplete = function () { resolve(result); };
+      tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("tx failed")); };
       acc.get("credits").onsuccess = function (e) {
         var bal = Math.max(0, Math.floor(e.target.result || 0));
@@ -300,7 +341,23 @@ window.CasinoCore = window.CasinoCore || {};
     });
   };
 
-  /* 全量快照（重建 localStorage 镜像 / 测试用） */
+  /* 最近 n 条流水（游标反向遍历——P2-6：镜像重建不再 getAll 全量日志） */
+  Store.prototype.recentLog = function (n) {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var out = [];
+      var tx = self.db.transaction(["log"], "readonly");
+      var req = tx.objectStore("log").openCursor(null, "prev");
+      req.onsuccess = function (e) {
+        var c = e.target.result;
+        if (c && out.length < n) { out.push(c.value); c.continue(); }
+      };
+      tx.oncomplete = function () { resolve(out.reverse()); };
+      tx.onerror = function () { reject(tx.error || new Error("recentLog error")); };
+    });
+  };
+
+  /* 全量快照（测试用；钱包常规路径已不再调用） */
   Store.prototype.snapshot = function () {
     var self = this;
     return new Promise(function (resolve, reject) {
@@ -353,7 +410,7 @@ window.CasinoCore = window.CasinoCore || {};
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts"], "readwrite");
       var acc = tx.objectStore("accounts");
-      nextSeq(acc);
+      nextSeq(acc, tx);
       tx.oncomplete = function () { resolve(true); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("bootstrap failed")); };
       acc.get("credits").onsuccess = function (e) {
@@ -377,9 +434,9 @@ window.CasinoCore = window.CasinoCore || {};
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts", "log"], "readwrite");
       var acc = tx.objectStore("accounts"), log = tx.objectStore("log");
-      nextSeq(acc);
+      nextSeq(acc, tx);
       var result = null;
-      tx.oncomplete = function () { resolve(result); };
+      tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("adjust failed")); };
       acc.get("credits").onsuccess = function (e) {
         var bal = Math.max(0, Math.floor(e.target.result || 0));
@@ -400,9 +457,9 @@ window.CasinoCore = window.CasinoCore || {};
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts", "log"], "readwrite");
       var acc = tx.objectStore("accounts"), log = tx.objectStore("log");
-      nextSeq(acc);
+      nextSeq(acc, tx);
       var result = null;
-      tx.oncomplete = function () { resolve(result); };
+      tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("setTo failed")); };
       acc.get("credits").onsuccess = function (e) {
         var bal = Math.max(0, Math.floor(e.target.result || 0));
@@ -420,9 +477,9 @@ window.CasinoCore = window.CasinoCore || {};
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts", "log"], "readwrite");
       var acc = tx.objectStore("accounts"), log = tx.objectStore("log");
-      nextSeq(acc);
+      nextSeq(acc, tx);
       var result = null;
-      tx.oncomplete = function () { resolve(result); };
+      tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("transfer failed")); };
       acc.get("credits").onsuccess = function (e) {
         var cr = Math.max(0, Math.floor(e.target.result || 0));
@@ -488,11 +545,12 @@ window.CasinoCore = window.CasinoCore || {};
   Store.prototype.clearAll = function () {
     var self = this;
     return new Promise(function (resolve, reject) {
-      var tx = self.db.transaction(["accounts", "txns", "log", "rounds"], "readwrite");
+      var tx = self.db.transaction(["accounts", "txns", "log", "rounds", "settlements"], "readwrite");
       tx.objectStore("accounts").clear();
       tx.objectStore("txns").clear();
       tx.objectStore("log").clear();
       tx.objectStore("rounds").clear();
+      tx.objectStore("settlements").clear();
       tx.oncomplete = function () { resolve(true); };
       tx.onerror = function () { reject(tx.error || new Error("clear error")); };
     });
