@@ -26,6 +26,12 @@
  *   FI-8  双页并发认领奖池               → 一个世代只认领一次（epoch_stale）
  *   FI-9  recover 重放                   → 只退一次（幂等）
  *   FI-10 全程资金守恒                   → 注入-回滚-派发全链守恒
+ *   FI-11 before-call 矩阵（slotBet/slotSettle/setTo/adjustOnce/slotRefund）
+ *        调用前崩溃 → 事务未发生，状态零变化、交易仍 PENDING
+ *   FI-12 after-commit 矩阵（slotRefund/slotSettle/setTo）
+ *        落账后崩溃 → 重启保持已完成状态、重放 no-op
+ *   FI-13 存档矩阵（clearRound 提交后崩 → 镜像为恢复主源；nextRev 提交后崩 → 单调不回退）
+ *   FI-14 adjustOnce 提交后崩 → 入账 + 登记保持、重放 no-op
  * ========================================================================== */
 window.runFaultTests = async function () {
   var results = [];
@@ -275,6 +281,119 @@ window.runFaultTests = async function () {
       bal === 100000 - 1000 + (500 + jpNow) + 800 && jp === JP_BASE &&
       s && s.ok === true && fs && fs.ok === true,
       "bal=" + bal + " jp=" + jp);
+  }
+
+  /* ================= FI-11~14：钩子铺满资金/存档方法（参数化注入矩阵） ================= */
+
+  /* FI-11 资金方法 before-call 崩溃：事务未发生 → 状态零变化、无 PENDING 残留 */
+  await reset();
+  {
+    var w = new CC.Wallet("slot"); await w.ready;
+    await w.setTo(100000, "TOPUP");
+    var st = await CC.IdbStore.open();
+    await st.setJackpot(JP_BASE);
+    var cases = [
+      ["slotBet",     function () { return w.slotBet(1000, BETOPT); }],
+      ["slotSettle",  function () { return w.slotSettle(null, 10, "fi11-s", { jpPay: 0, jpBase: JP_BASE }); }],
+      ["setTo",       function () { return w.setTo(999999, "TOPUP"); }],
+      ["adjustOnce",  function () { return w.adjustOnce("fi11-key", 50, "LEGACY_SETTLE"); }],
+    ];
+    for (var ci = 0; ci < cases.length; ci++) {
+      var bal0 = (await st.balances()).credits, jp0 = await w.jackpot();
+      patchBeforeCall(SP, cases[ci][0], "FI-11:" + cases[ci][0]);
+      var c = await crashCatch(cases[ci][1]());
+      unpatchAll();
+      var bal1 = (await st.balances()).credits, jp1 = await w.jackpot();
+      t("FI-11." + (ci + 1) + " " + cases[ci][0] + " before-call 崩溃 → 零变化",
+        c.crashed && bal1 === bal0 && jp1 === jp0,
+        "crash=" + c.crashed + " dBal=" + (bal1 - bal0) + " dJp=" + (jp1 - jp0));
+    }
+    /* 11.5 slotRefund before-call：先正常下注取得 PENDING，快照后注入——refund 未执行，状态零变化 */
+    var b11 = await w.slotBet(100, BETOPT);
+    var balA = (await st.balances()).credits, jpA = await w.jackpot();
+    patchBeforeCall(SP, "slotRefund", "FI-11:slotRefund");
+    var c11 = await crashCatch(w.slotRefund(b11.txn.id));
+    unpatchAll();
+    var balB = (await st.balances()).credits, jpB = await w.jackpot();
+    t("FI-11.5 slotRefund before-call 崩溃 → 零变化（交易仍 PENDING）",
+      c11.crashed && balB === balA && jpB === jpA &&
+      (await w.byId(b11.txn.id)).status === "PENDING",
+      "crash=" + c11.crashed + " dBal=" + (balB - balA) + " dJp=" + (jpB - jpA));
+  }
+
+  /* FI-12 资金方法 after-commit 崩溃：账本已落账 → 重启保持、重放 no-op */
+  await reset();
+  {
+    var w = new CC.Wallet("slot"); await w.ready;
+    await w.setTo(100000, "TOPUP");
+    var st = await CC.IdbStore.open();
+    await st.setJackpot(JP_BASE);
+    /* 12.1 slotRefund 提交后崩溃：退款已落账，重启余额保持、终态唯一 */
+    var b = await w.slotBet(1000, BETOPT);
+    patchAfterCommit(SP, "slotRefund", "FI-12.1");
+    var c1 = await crashCatch(w.slotRefund(b.txn.id));
+    unpatchAll();
+    var rb = await reboot("slot");
+    t("FI-12.1 slotRefund 提交后崩溃 → 退款保持、重放 no-op",
+      c1.crashed && rb.w.balance() === 100000 && rb.rec === 0 &&
+      (await rb.w.byId(b.txn.id)).status === "REFUNDED", "bal=" + rb.w.balance());
+    /* 12.2 slotSettle（非池）提交后崩溃：派彩已落账 */
+    var b2 = await w.slotBet(1000, BETOPT);
+    patchAfterCommit(SP, "slotSettle", "FI-12.2");
+    var c2 = await crashCatch(w.slotSettle(b2.txn.id, 300, "fi12-k", { jpPay: 0, jpBase: JP_BASE }));
+    unpatchAll();
+    var again = await w.slotSettle(b2.txn.id, 300, "fi12-k", { jpPay: 0, jpBase: JP_BASE });
+    t("FI-12.2 slotSettle 提交后崩溃 → 派彩保持 300、重放 no-op",
+      c2.crashed && again && again.ok === false && again.already === "settled" && w.balance() === 99300,
+      "bal=" + w.balance());
+    /* 12.3 setTo 提交后崩溃：目标值已生效 */
+    patchAfterCommit(SP, "setTo", "FI-12.3");
+    var c3 = await crashCatch(w.setTo(77777, "TOPUP"));
+    unpatchAll();
+    var rb3 = await reboot("slot");
+    t("FI-12.3 setTo 提交后崩溃 → 目标余额保持", c3.crashed && rb3.w.balance() === 77777,
+      "bal=" + rb3.w.balance());
+  }
+
+  /* FI-13 存档方法矩阵：clearRound 提交后崩溃 / nextRev 提交后崩溃 */
+  await reset();
+  {
+    var RS = CC.RoundStore;
+    var st = await CC.IdbStore.open();
+    localStorage.setItem("fi13:hand", JSON.stringify({ v: 1, mark: "a13", rev: 1 }));
+    await st.saveRound("fi13:hand", { v: 1, mark: "a13", rev: 1 });
+    /* 13.1 clearRound 提交后崩溃（Store 层）：IDB 已删 → merge 无档可复活 */
+    patchAfterCommit(SP, "clearRound", "FI-13.1");
+    await crashCatch(st.clearRound("fi13:hand"));
+    unpatchAll();
+    await RS.merge("fi13:hand", "fi13:hand");
+    var got = await st.loadRound("fi13:hand");
+    /* 注：clearRound 是 Store 层直接删除（合成注入）；页面 clear() 走墓碑路径，由 FI-6 覆盖。
+       本场景下 merge 依「镜像为恢复主源」把未删的镜像迁回 IDB——恢复语义一致。 */
+    t("FI-13.1 clearRound 提交后崩溃 → 镜像为恢复主源，merge 迁回 IDB（状态一致可恢复）",
+      got && got.doc && got.doc.mark === "a13" && localStorage.getItem("fi13:hand") !== null, "");
+    /* 13.2 nextRev 提交后崩溃：计数器已增 → 重启后继续严格单调（不回退复用） */
+    patchAfterCommit(SP, "nextRev", "FI-13.2");
+    var c = await crashCatch(st.nextRev());
+    unpatchAll();
+    var r1 = await st.nextRev(), r2 = await st.nextRev();
+    t("FI-13.2 nextRev 提交后崩溃 → 计数保持单调递增不回退",
+      c.crashed && r2 > r1 && r1 > 0, "r1=" + r1 + " r2=" + r2);
+  }
+
+  /* FI-14 adjustOnce 提交后崩溃：入账 + 登记已落账 → 重放 no-op */
+  await reset();
+  {
+    var w = new CC.Wallet("slot"); await w.ready;
+    await w.setTo(50000, "TOPUP");
+    patchAfterCommit(SP, "adjustOnce", "FI-14");
+    var c = await crashCatch(w.adjustOnce("fi14-key", 250, "LEGACY_SETTLE"));
+    unpatchAll();
+    var rb = await reboot("slot");
+    var again = await rb.w.adjustOnce("fi14-key", 250, "LEGACY_SETTLE");
+    t("FI-14 adjustOnce 提交后崩溃 → 入账保持 50250、重放 no-op",
+      c.crashed && rb.w.balance() === 50250 && again === 50250,
+      "bal=" + rb.w.balance());
   }
 
   unpatchAll();
