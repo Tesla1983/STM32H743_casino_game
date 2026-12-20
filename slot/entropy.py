@@ -543,6 +543,8 @@ def capture_snapshot(path: str, n: int = 4096, port: str | None = None, log=prin
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(doc, f)
+        f.flush()
+        os.fsync(f.fileno())               # P1-4：断电不留半截文件
     os.replace(tmp, path)                  # 原子落盘，别留下半个文件
     log(f"[snapshot] {path}  {len(data)} B  来自 {used}  sha256 {doc['sha256'][:16]}…")
     return doc
@@ -595,6 +597,8 @@ def _load_or_init_state(snapshot_path: str) -> tuple[int, bytes]:
             json.dump({"generation": gen, "install_salt": salt_hex,
                        "updated": time.time(),
                        "updated_iso": time.strftime("%Y-%m-%d %H:%M:%S")}, f)
+            f.flush()
+            os.fsync(f.fileno())           # P1-4：状态丢失 = 重放随机流，必须落盘可靠
         os.replace(tmp, st_path)
     except Exception as e:
         # 持久化失败必须 fail-fast：若旧 .state 仍在而新一代没写进去，
