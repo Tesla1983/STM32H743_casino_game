@@ -136,3 +136,22 @@ recover() 通用退款：credits +1000（jackpot 保持 +15）
 
 **回归结果**：core 14、bj 36、baccarat 11、fairness 18、IDB 冒烟 77、dice 冒烟 7、五页加载冒烟、协议模拟 4000 轮 fuzz、seedpool 锁、strict——全部通过。
 **边界**：本轮基于源码与 CI，未连接真实 H743；服务端 `/rnd` strict 仍为最终资金安全判据。
+
+
+---
+
+## 6. 第七轮审计落地记录（追加）
+
+审计基准：`537fa13`。第七轮 7 项意见逐条核对**全部属实**，全部落地：
+
+| 项 | 落地内容 | 新增用例 |
+|----|---------|---------|
+| P1-A 免费转读取修复 | 新增 `lsLoadStr`（原字符串读取，绕过 parseFloat 数值读取缺陷）；`loadBonus` 校验 `v===BONUS_VER` 与字段；left=0 仅允许带 pending | — |
+| P1-A 在途状态机 | pending 三阶段落盘：{idx}（消耗时）→ +pos（停位到手）→ +win/jp（RESULT_READY）；结算成功清 pending。掉线退回同步 bonus.left；恢复：有 win 直接账本幂等入账（不重转），无 win 归还次数重转 | 回归 17-jp11~13 |
+| P1-B 墓碑重试 | merge 补齐**等待**提交成功才删本地墓碑；失败保留继续重试；墓碑只用自身 rev 做 CAS（防 nextRev 抬版本覆盖另一页新局）；CAS stale 时本地墓碑过期丢弃 | 12o（连续失败保留）、12p（恢复后补齐） |
+| P1-C 奖池原子认领 | `accounts.jpepoch` 世代；slotBet 记录 txn.jpepoch；slotSettle 派发校验 `jpPay === 当前权威池值`（不等 → epoch_stale 拒绝），成功后世代 +1；slotRefund/recover 仅同世代扣池；页面被拒时取权威池值同步视图。修复关键 bug：afterNoKey 原先在池校验**前**改交易状态（拒绝会 SETTLED 无派彩——资金丢失） | 17-jp14~16（A 认领、B 旧值拒绝、新世代正常） |
+| P2-D 存档 CAS | 新增 `saveRoundCas`：单 readwrite 事务内比较 rev，仅更大 rev 覆盖；persist/clear/merge 全部改走 CAS | 12 系回归 |
+| P2-E 德州锁定 | `G.dataError` + `phase="data_error"`；startHand 拒绝开局；快照/恢复往返携带标志 | 五页冒烟 |
+| 其他 | 测试 stub 从 saveRound 换 saveRoundCas；测试改用 setJackpot 强制设池（ensureJackpot 不覆盖已有值） | — |
+
+**回归**：core 14 / fairness 18 / bj 36 / baccarat 11 / IDB 冒烟 82 / dice 7 / 五页冒烟 / 协议 fuzz / strict / 锁测试——全绿。

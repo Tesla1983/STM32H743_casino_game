@@ -799,10 +799,11 @@ window.CasinoCore = window.CasinoCore || {};
     /* P2-7（R6）：注入额取整，与退款原值回滚等值 */
     var jpAdded = Math.min(jpMax, jp0 + Math.floor(amount * rate)) - jp0;
     var jp1 = jp0 + jpAdded;
+    var ep = Math.max(0, Math.floor(st.jpepoch || 0));   /* P1-C（R7）：下注记录所属世代 */
     var before = st.credits, after = before - amount, id = uid(), t = Date.now();
     st.credits = after; st.jackpot = jp1;
     var obj = { id: id, game: this.game, type: "BET", amount: amount, before: before, after: after,
-                status: "PENDING", t: t, jpAdded: jpAdded };
+                status: "PENDING", t: t, jpAdded: jpAdded, jpepoch: ep };
     st.journal.push(obj);
     this._commitLegacy();
     return { ok: true, txn: obj, balance: after, jackpot: jp1, jpAdded: jpAdded };
@@ -816,7 +817,10 @@ window.CasinoCore = window.CasinoCore || {};
     if (this.game && e.game && e.game !== this.game) return { ok: false, already: "wrong_game", balance: st.credits };
     if (e.status !== "PENDING") return { ok: false, already: e.status, balance: st.credits };
     var bal = st.credits, jp0 = Math.max(0, Math.floor(st.jackpot || 0));
-    var back = Math.floor(e.jpAdded || 0), jp1 = Math.max(0, jp0 - back);
+    /* P1-C（R7）：仅同世代扣池 */
+    var ep = Math.max(0, Math.floor(st.jpepoch || 0));
+    var back = (e.jpepoch === undefined || e.jpepoch === ep) ? Math.floor(e.jpAdded || 0) : 0;
+    var jp1 = Math.max(0, jp0 - back);
     e.status = "REFUNDED"; e.closedAt = Date.now();
     st.credits = bal + e.amount; st.jackpot = jp1;
     st.journal.push({ id: id, game: this.game, type: "REFUND", amount: e.amount, before: bal,
@@ -839,10 +843,14 @@ window.CasinoCore = window.CasinoCore || {};
       if (e.status !== "PENDING") return { ok: false, already: e.status, balance: st.credits };
     }
     var bal = st.credits, jp0 = Math.max(0, Math.floor(st.jackpot || 0)), jp1 = jp0;
+    /* P1-C（R7）原子认领：派发金额必须等于当前权威池值（双标签页只允许一次认领） */
+    if (opt.jpPay > 0 && Math.floor(opt.jpPay) !== jp0)
+      return { ok: false, already: "epoch_stale", balance: bal, jackpot: jp0 };
     if (opt.jackpotTarget != null) jp1 = Math.max(0, Math.floor(opt.jackpotTarget));
     if (opt.jpPay > 0) jp1 = Math.max(0, Math.floor(opt.jpBase || 0));
     if (e) { e.status = "SETTLED"; e.payout = payout; e.closedAt = Date.now(); }
     st.credits = bal + payout; st.jackpot = jp1;
+    if (opt.jpPay > 0) st.jpepoch = Math.max(0, Math.floor(st.jpepoch || 0)) + 1;
     st.journal.push({ id: id || uid(), game: this.game, type: "SETTLE", amount: payout, before: bal,
                       after: st.credits, status: "SETTLED", t: Date.now(), round: roundKey || null });
     if (skey) st.settlements[skey] = { total: payout, t: Date.now(), jpPay: Math.floor(opt.jpPay || 0) };

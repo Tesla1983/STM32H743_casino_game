@@ -2009,8 +2009,10 @@
       }
       if (badSeat){
         logEvent("error", "msg.dataBad", { seat: badSeat.name, idx: badSeat.idx });
-        setHint("msg.dataBad", {}, { keep:true, warn:true, kind:"unavailable" });
-        G.busy = false; G.showdown = false; G.phase = "bet";
+        /* P2-E（R7）：进入独立 data_error 锁定态——不回普通下注阶段，避免玩家
+           操作与未结清的旧牌局混账。底池、注金流水、牌局快照全部保留待人工处理。 */
+        G.dataError = true;
+        G.busy = false; G.showdown = false; G.phase = "data_error";
         saveGame();                  /* 保留牌局快照与本手注金流水（不结算、不退款） */
         renderAll();
         return;
@@ -2123,6 +2125,7 @@
       v:1, handNo:G.handNo, phase:G.phase, button:G.button, actor:G.actor,
       highBet:G.highBet, minRaise:G.minRaise, pot:G.pot,
       board:G.board.slice(), showdown:!!G.showdown, paused:!!G.paused,
+      dataError:!!G.dataError,   /* P2-E（R7）：异常锁定态随存档往返 */
       seats:G.seats.map(function(s){ return {
         stack:s.stack, bet:s.bet, total:s.total, folded:!!s.folded, allIn:!!s.allIn,
         acted:!!s.acted, callOnly:!!s.callOnly, hole:(s.hole || []).slice(), lastAct:s.lastAct || "", won:!!s.won };
@@ -2210,6 +2213,7 @@
     G.handNo = d.handNo | 0; G.phase = d.phase; G.button = d.button | 0; G.actor = d.actor | 0;
     G.highBet = d.highBet | 0; G.minRaise = d.minRaise | 0; G.pot = d.pot | 0;
     G.board = d.board.slice(); G.showdown = !!d.showdown; G.paused = false; G.busy = false;  // 刷新不继承暂停（页面无恢复控件），避免续局永久停滞
+    G.dataError = !!d.dataError;   /* P2-E（R7）：异常锁定态随存档恢复，防刷新绕过锁定 */
     G.seats.forEach(function(s, i){
       var x = d.seats[i];
       s.stack = s.hero ? (isFinite(credits) ? credits : x.stack) : x.stack;  // HERO 筹码以全局钱包为准
@@ -2249,6 +2253,8 @@
   /* ---------------- 新的一局（初始发牌 + 盲注） ---------------- */
   async function startHand(){
     if (G.busy) return;
+    /* P2-E（R7）：data_error 锁定态禁止开新局——旧牌局底池/注金未结清，不得混账 */
+    if (G.dataError){ setHint("msg.dataBad", {}, { keep:true, warn:true, kind:"unavailable" }); return; }
     if (entropyStrictDenied()){ setHint("msg.srcDenied", null, { warn:true, kind:"fail" }); return; }
     G.busy = true; clearTimeout(G.timer);
     try {

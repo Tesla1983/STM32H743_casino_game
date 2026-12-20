@@ -223,12 +223,12 @@ window.runIdbTests = async function () {
   var g1 = await stR.nextRev(), g2 = await stR.nextRev();
   t("12l nextRev 严格递增（全局共享计数器）", g2 > g1 && g1 > 0, "g1=" + g1 + " g2=" + g2);
   /* 模拟 IDB 墓碑写失败：stub saveRound 抛错，仅本地墓碑生效 */
-  var origSave = stR.saveRound;
+  var origSave = stR.saveRoundCas;
   localStorage.setItem("rs4:hand", JSON.stringify({ v: 1, n: "old-alive", rev: 1 }));
   await stR.saveRound("rs4:hand", { v: 1, n: "old-alive", rev: 1 });   /* IDB 有旧档 */
-  stR.saveRound = function () { return Promise.reject(new Error("simulated IDB tombstone failure")); };
+  stR.saveRoundCas = function () { return Promise.reject(new Error("simulated IDB tombstone failure")); };
   var failClear = await RS.clear("rs4:hand", "rs4:hand");
-  stR.saveRound = origSave;
+  stR.saveRoundCas = origSave;
   var localTomb = JSON.parse(localStorage.getItem("rs4:hand"));
   t("12m 墓碑写失败 → 保留本地墓碑（不删恢复记录）",
     failClear === false && localTomb && localTomb.closed === true,
@@ -241,6 +241,30 @@ window.runIdbTests = async function () {
     localStorage.getItem("rs4:hand") === null,
     "idb=" + JSON.stringify(afterMergeIdb && afterMergeIdb.doc));
   await stR.clearRound("rs4:hand"); localStorage.removeItem("rs4:hand");
+
+  /* 12o) P1-B（R7）墓碑重试仍失败：merge 不删本地墓碑，下次启动继续重试 */
+  localStorage.setItem("rs5:hand", JSON.stringify({ v: 1, n: "old-alive2", rev: 1 }));
+  await stR.saveRound("rs5:hand", { v: 1, n: "old-alive2", rev: 1 });
+  var origCas = stR.saveRoundCas;
+  stR.saveRoundCas = function () { return Promise.reject(new Error("IDB down")); };
+  await RS.clear("rs5:hand", "rs5:hand");                 /* 第一次失败 → 本地墓碑 */
+  await RS.merge("rs5:hand", "rs5:hand");                 /* 重试仍失败 → 必须保留 */
+  await new Promise(function (r) { setTimeout(r, 50); }); /* 等 merge 内部异步落地 */
+  var tombStill = JSON.parse(localStorage.getItem("rs5:hand"));
+  var idbStill = null;
+  stR.saveRoundCas = origCas;
+  idbStill = await stR.loadRound("rs5:hand");
+  t("12o 墓碑重试连续失败 → 本地墓碑保留（旧档不复活、不吞错）",
+    tombStill && tombStill.closed === true && idbStill && idbStill.doc && idbStill.doc.n === "old-alive2",
+    "mirror=" + JSON.stringify(tombStill) + " idb=" + (idbStill && idbStill.doc && idbStill.doc.n));
+  /* 恢复后第三次 merge：补齐 IDB 墓碑并清镜像 */
+  await RS.merge("rs5:hand", "rs5:hand");
+  await new Promise(function (r) { setTimeout(r, 50); });
+  var idbHealed = await stR.loadRound("rs5:hand");
+  t("12p IDB 恢复后 merge 补齐墓碑并清镜像",
+    idbHealed && idbHealed.doc && idbHealed.doc.closed === true && localStorage.getItem("rs5:hand") === null,
+    "idb=" + JSON.stringify(idbHealed && idbHealed.doc));
+  await stR.clearRound("rs5:hand"); localStorage.removeItem("rs5:hand");
 
   /* 13) P0-1 跨游戏攻击回归：settle/refund/closeRound 一律拒绝，账本不变 */
   var wDice = new CC.Wallet("dice");
@@ -350,10 +374,12 @@ window.runIdbTests = async function () {
   t("17-jp3 退款回滚奖池（幽灵投注不喂池）", sr && sr.balance === 100000 && sr.jackpot === 1250000,
     JSON.stringify(sr && { b: sr.balance, j: sr.jackpot }));
   /* 结算 + 奖池派发同事务：派发整池则重置回池底 */
-  await wS.ensureJackpot(1300000);
+  await stR.setJackpot(1300000);   /* P1-C（R7）：强制设池（ensureJackpot 已有值时不覆盖） */
   var sb2 = await wS.slotBet(1000, { jpBase: 1250000, jpMax: 9999999, rate: 0.015 });
   var pay = 1300000;
-  var sst = await wS.slotSettle(sb2.txn.id, 500 + pay, sb2.txn.id, { jpPay: pay, jpBase: 1250000 });
+  /* P1-C（R7）：派发金额 = 当前权威池值（含本注注入 15）——账本校验一致性 */
+  var payNow = 1300015;
+  var sst = await wS.slotSettle(sb2.txn.id, 500 + pay, sb2.txn.id, { jpPay: payNow, jpBase: 1250000 });
   t("17-jp4 结算派彩 + 奖池重置同事务", sst && sst.jackpot === 1250000,
     JSON.stringify(sst && { b: sst.balance, j: sst.jackpot }));
   var sst2 = await wS.slotSettle(sb2.txn.id, 500 + pay, sb2.txn.id, { jpPay: pay, jpBase: 1250000 });
@@ -405,6 +431,26 @@ window.runIdbTests = async function () {
   var f3 = await wS.slotSettle(null, 700, "fbtest1#1", { jpPay: 0, jpBase: 1250000 });
   t("17-jp13 下一转不同序号正常入账", f3 && f3.ok === true && wS.balance() === b0 + 1200,
     JSON.stringify(f3 && { b: f3.balance }));
+
+  /* 17-jp14~16) P1-C（R7）JACKPOT 原子认领：派发金额必须等于当前权威池值；
+     A 派发并重置后，B 携旧池值派发 → epoch_stale 拒绝，一个世代只认领一次。 */
+  await wS.setTo(90000, "TOPUP4");
+  await stR.setJackpot(1500000);
+  var pa = 1500000;                                    /* A、B 都看到 1,500,000 */
+  var sbA = await wS.slotBet(1000, { jpBase: 1250000, jpMax: 9999999, rate: 0.015 });
+  /* A 认领时报的是含本注注入的当前池（页面 payoutJackpot 视图已被 slotBet 返回体刷新） */
+  var paNow = pa + 15;
+  var claimA = await wS.slotSettle(sbA.txn.id, 100 + paNow, sbA.txn.id, { jpPay: paNow, jpBase: 1250000 });
+  t("17-jp14 A 正常认领整池并重置", claimA && claimA.ok === true && claimA.jackpot === 1250000,
+    JSON.stringify(claimA && { ok: claimA.ok, jp: claimA.jackpot, ep: claimA.jpepoch }));
+  var claimB = await wS.slotSettle(null, 100, "fb-old-b", { jpPay: pa, jpBase: 1250000 });   /* B 旧池值 */
+  t("17-jp15 B 携旧池值派发 → epoch_stale 拒绝（无双认领）",
+    claimB && claimB.ok === false && claimB.already === "epoch_stale" && (await wS.jackpot()) === 1250000,
+    JSON.stringify(claimB && { ok: claimB.ok, already: claimB.already }));
+  var claimB2 = await wS.slotSettle(null, 100, "fb-old-b", { jpPay: 1250000, jpBase: 1250000 });
+  t("17-jp16 新世代以当前池值正常派发（世代已推进）",
+    claimB2 && claimB2.ok === true && claimB2.jpepoch >= 2 && (await wS.jackpot()) === 1250000,
+    JSON.stringify(claimB2 && { ok: claimB2.ok, ep: claimB2.jpepoch }));
 
   /* 18) P2-5 心跳租约：另一标签页活跃时 recover 拒绝退款；心跳过期/本人接管则放行
      注意（R5）：tabId 现由 sessionStorage 提供，同源同标签页内多个 Wallet 实例共享同一 id，

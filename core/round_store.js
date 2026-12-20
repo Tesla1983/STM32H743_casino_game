@@ -72,7 +72,7 @@ window.CasinoCore = window.CasinoCore || {};
         var rev = (typeof grev === "number" && grev > 0) ? grev : nextRev();
         obsRev(rev);
         localWrite(rev);
-        return s.saveRound(game, doc).then(function () { return true; })
+        return s.saveRoundCas(game, doc).then(function () { return true; })
           .catch(function (e) {
             if (console && console.warn) console.warn("[roundstore] IDB 存档写入失败:", e);
             return false;
@@ -100,7 +100,13 @@ window.CasinoCore = window.CasinoCore || {};
       return s.nextRev().then(function (grev) {
         var rev = (typeof grev === "number" && grev > 0) ? grev : nextRev();
         obsRev(rev);
-        return s.saveRound(game, { closed: true, t: Date.now(), rev: rev }).then(function () {
+        return s.saveRoundCas(game, { closed: true, t: Date.now(), rev: rev }).then(function (r) {
+          if (r && r.written === false) {
+            /* CAS stale：IDB 已有更高 rev 的记录（如另一页刚开的新牌局）——
+               低版本墓碑不得覆盖新局，本地镜像也一并清除（新局是权威）。 */
+            ldel(key);
+            return true;
+          }
           ldel(key);                       /* 墓碑已提交，删镜像才安全 */
           return true;
         }).catch(function (e) {
@@ -134,16 +140,21 @@ window.CasinoCore = window.CasinoCore || {};
         if (idbDoc && idbDoc.closed) {
           ldel(key);                                 /* IDB 墓碑：清镜像，不复活 */
         } else if (m && m.closed) {
-          /* 本地墓碑（IDB 墓碑曾写失败）：重试补齐 IDB，然后清镜像——旧档不复活 */
-          s.saveRound(game, { closed: true, t: m.t || Date.now(), rev: Math.max(nextRev(), mv) })
-            .catch(function () {});
-          ldel(key);
+          /* 本地墓碑（IDB 墓碑曾写失败）：**等待** IDB 墓碑提交成功后才清镜像（P1-B/R7）。
+             墓碑只用自身 rev 做 CAS——绝不能用 nextRev() 抬版本，否则会覆盖另一页
+             刚开的更高版本新牌局。CAS stale（IDB 已有更新记录）→ 本地墓碑过期，直接丢弃；
+             写失败则保留本地墓碑，下次启动继续重试。 */
+          s.saveRoundCas(game, { closed: true, t: m.t || Date.now(), rev: mv })
+            .then(function (r) { ldel(key); })   /* 写成功或 stale 都说明本地记录可弃 */
+            .catch(function (e) {
+              if (console && console.warn) console.warn("[roundstore] 墓碑补齐仍失败，保留本地墓碑:", e);
+            });
         } else if (idbDoc && iv > mv) {
           lset(key, JSON.stringify(idbDoc));         /* IDB 更新：镜像找回 */
         } else if (m && !idbDoc) {
-          s.saveRound(game, m).catch(function () {}); /* 首次升级：镜像迁入 IDB */
+          s.saveRoundCas(game, m).catch(function () {}); /* 首次升级：镜像迁入 IDB（CAS 防旧盖新） */
         } else if (m && idbDoc && mv > iv) {
-          s.saveRound(game, m).catch(function () {}); /* 镜像更新：反向回写 IDB */
+          s.saveRoundCas(game, m).catch(function () {}); /* 镜像更新：反向回写 IDB（CAS 防旧盖新） */
         }
         return null;
       });

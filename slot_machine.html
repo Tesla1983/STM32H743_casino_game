@@ -1484,16 +1484,36 @@
   }).then(function (jp) {
     if (typeof jp === "number"){ jackpot = jp; renderJackpot(false); }
     return wallet.recover({ game: "slot", minAgeMs: 8000 });
-  }).then(function (rec) {
+  }).then(async function (rec) {
     if (rec){ credits = wallet.balance(); if (typeof updateHUD === "function") updateHUD(); }
     /* P1-1（R6）：崩溃恢复若回滚了本局的奖池注入份额，视图必须同步权威值 */
     if (wallet.lastRecoverJackpot != null){ jackpot = wallet.lastRecoverJackpot; renderJackpot(false); }
     wallet.heartbeat();   /* P2-5（R5）：活动期持续续期，别的标签页据此识别本游戏仍活跃 */
-    /* P2-3（R6）：恢复免费转链——刷新/崩溃前若整段未走完，据持久化状态续转 */
+    /* P2-3（R6）/P1-A（R7）：恢复免费转链——含在途转（pending）：
+       win 已算出 → 直接走账本幂等入账（不重转）；win 未算出 → 归还该转次数重转。 */
     bonus = loadBonus();
     if (bonus){
+      if (bonus.pending && typeof bonus.pending.win === "number"){
+        var _pw = bonus.pending, _pk = bonus.id + "#" + _pw.idx;
+        var _pr = await wallet.slotSettle(null, _pw.win, _pk,
+                        { jpPay: _pw.jp || 0, jpBase: JACKPOT_BASE });
+        bonus.pending = null;
+        bonus.settledIdx = _pw.idx; bonus.paid += _pw.win; bonus.idx = _pw.idx + 1;
+        bonus.left = Math.max(0, bonus.left);   /* 该转已在减后计数中，不再归还 */
+        saveBonus();
+        if (_pr){
+          credits = _pr.balance;
+          if (typeof _pr.jackpot === "number"){ jackpot = _pr.jackpot; }
+        } else {
+          credits = await wallet.adjust(_pw.win, "FREESPIN_RECOVER");   /* legacy 兜底 */
+        }
+        if (typeof updateHUD === "function") updateHUD();
+      } else if (bonus.pending){
+        /* 在途但未出结果（取数前/计算前崩溃）：归还该转次数，重转该序号 */
+        bonus.left = bonus.left + 1; bonus.pending = null; saveBonus();
+      }
       syncFreeFromBonus();
-      updateHUD();
+      if (typeof updateHUD === "function") updateHUD();
       setTimeout(function(){ if (freeSpinsLeft > 0 && !spinning) doSpin(); }, 600);
     }
   });
@@ -1522,15 +1542,23 @@
   // 免费转冻结：触发那一手锁定线数/每线注，期间所有派彩按快照值（真实机规则）
   var frozenLines = 0, frozenCoin = 0, frozenDenom = 0;
 
-  /* P2-3（R6）：免费转链持久化——把「剩余次数 / 冻结注额 / 序号 / 已结算序号 / 累计派彩」
+  /* P2-3（R6）/P1-A（R7）：免费转链持久化——把「剩余次数 / 冻结注额 / 序号 / 已结算序号 / 累计派彩」
      落盘（slot_bonus）。刷新/崩溃后据此续转，且每转结算键 = bonusId#spinIndex
-     经账本幂等登记，绝不重复派彩。freeSpinsLeft 是内存镜像，始终与 bonus.left 同步。 */
+     经账本幂等登记，绝不重复派彩。freeSpinsLeft 是内存镜像，始终与 bonus.left 同步。
+     R7 修复：读取必须用字符串原文（lsLoad 是 parseFloat 数值读取，读 JSON 永远失败）；
+     left=0 的在途最后一转也保留记录（pending 恢复），掉线退回时同步落盘。 */
   var LS_BONUS = "slot_bonus";
-  var bonus = null;   /* {id,left,lines,coin,denom,idx,settledIdx,paid} | null */
+  var BONUS_VER = 1;
+  var bonus = null;   /* {v,id,left,lines,coin,denom,idx,settledIdx,paid,pending:{pos,cfg}|null} | null */
+  function lsLoadStr(key){
+    try { return localStorage.getItem(key); } catch(e){ return null; }
+  }
   function loadBonus(){
     try {
-      var raw = JSON.parse(lsLoad(LS_BONUS, ""));
-      if (raw && raw.left > 0 && typeof raw.id === "string") return raw;
+      var raw = JSON.parse(lsLoadStr(LS_BONUS) || "null");
+      if (raw && raw.v === BONUS_VER && typeof raw.id === "string" &&
+          typeof raw.left === "number" && raw.left >= 0 &&
+          (raw.left > 0 || raw.pending)) return raw;   /* left=0 仅允许带在途 pending */
     } catch(e){}
     return null;
   }
@@ -3523,8 +3551,9 @@
       hasClick = true;
     } else {
       freeSpinsLeft--;
-      /* P2-3（R6）：每消耗一次免费转即刻落盘剩余次数，刷新/崩溃后据此续转 */
-      if (bonus){ bonus.left = freeSpinsLeft; saveBonus(); }
+      /* P1-A（R7）：每消耗一次免费转即刻落盘剩余次数 + 在途标记（pending，未结算的
+         该转序号）。崩溃/掉线后恢复据此归还或直接入账，不丢转、不重复派彩。 */
+      if (bonus){ bonus.left = freeSpinsLeft; bonus.pending = { idx: bonus.idx }; saveBonus(); }
     }
     clearTimeout(_settleT);        // 上一局的落定定时器作废，避免它提前解除本局的 settling
     settling = false;
@@ -3552,11 +3581,15 @@
         lsSave(LS_LOST, statLost);
       } else {
         freeSpinsLeft++;           // 免费转同样退回：这一转没真正用掉，不能白扣
+        /* P1-A（R7）：掉线退回的免费转必须同步落盘——否则刷新后持久化记录少一次 */
+        if (bonus){ bonus.left = freeSpinsLeft; bonus.pending = null; saveBonus(); }
       }
       spinning = false; spinBtn.disabled = false; updateHUD();
       notifySourceDrop();
       return;
     }
+    /* P1-A（R7）：停位已到手——落盘在途转的停位（RESULT_READY 前身），崩溃后可确定性结算 */
+    if (isFree && bonus && bonus.pending){ bonus.pending.pos = pos; saveBonus(); }
 
     // 免费转整体加速：滚轮时长与续转间隔同步缩短，节奏更紧凑
     var spd = isFree ? FREE_SPEED : 1;
@@ -3611,6 +3644,11 @@
          同事务提交，崩溃则两者都不生效，恢复后仍可正常派发。
          roundKey = 本局注金流水 id（唯一）；免费转用 bonusId#spinIndex 作幂等键（P2-3/R6）。 */
       var totalWin = normalWin + jpPaid;
+      /* P1-A（R7）：RESULT_READY——结果已算出但未入账，落盘。崩溃恢复按此直接
+         走账本幂等入账（键 bonusId#idx），不重转、不重复派彩。 */
+      if (isFree && bonus && bonus.pending){
+        bonus.pending.win = totalWin; bonus.pending.jp = jpPaid; saveBonus();
+      }
       if (!isFree){
         if (spinTx){
           var _st1 = await wallet.slotSettle(spinTx.id, totalWin, spinTx.id,
@@ -3620,6 +3658,8 @@
             if (typeof _st1.jackpot === "number"){ jackpot = _st1.jackpot; renderJackpot(true); }
           } else {
             credits = await wallet.settleById(spinTx.id, totalWin);   // 兜底（理论不达）
+            /* P1-C（R7）：结算被拒/兜底时奖池视图取权威值（可能已被另一标签页派发） */
+            if (jpPaid > 0){ jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true); }
           }
         } else {
           credits = credits + totalWin;
@@ -3634,13 +3674,16 @@
           if (typeof _sf.jackpot === "number"){ jackpot = _sf.jackpot; renderJackpot(true); }
         } else {
           credits = await wallet.adjust(totalWin, "FREESPIN");
-          if (jpPaid > 0){ jackpot = JACKPOT_BASE; renderJackpot(true); }
+          /* P1-C（R7）：派发被拒（epoch_stale，另一标签页已认领）→ 视图取权威池值，
+             绝不能按本页旧值手动重置（那会把池子覆盖成池底而真实池未派）。 */
+          if (jpPaid > 0){ jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true); }
         }
-        /* P2-3（R6）：本免费转已结算——推进序号、累计派彩并落盘（幂等键随之前进） */
+        /* P2-3（R6）：本免费转已结算——推进序号、累计派彩、清在途标记并落盘（幂等键随之前进） */
         if (bonus){
           bonus.settledIdx = bonus.idx;
           bonus.paid += totalWin;
           bonus.idx = (bonus.idx || 0) + 1;
+          bonus.pending = null;
           saveBonus();
         }
       }
@@ -3664,9 +3707,10 @@
         /* P2-3（R6）：免费转链持久化——首次触发建 bonus 记录（新链则新 id）；
            续转（免费转中再触发）沿用同一 bonus，仅累加次数。 */
         if (!bonus){
-          bonus = { id: "fb" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+          bonus = { v: BONUS_VER,
+                    id: "fb" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
                     left: 0, lines: frozenLines, coin: frozenCoin, denom: frozenDenom,
-                    idx: 0, settledIdx: 0, paid: 0 };
+                    idx: 0, settledIdx: 0, paid: 0, pending: null };
         }
         bonus.left = freeSpinsLeft;
         saveBonus();
