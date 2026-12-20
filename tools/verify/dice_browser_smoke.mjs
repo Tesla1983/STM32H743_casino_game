@@ -1,0 +1,103 @@
+/* dice.html 真浏览器冒烟：core 脚本加载、下注扣款、桥不可用时整手退款 */
+/* 用法: node tools/verify/dice_browser_smoke.mjs */
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
+const DBG = 9223;
+const PAGE = "http://127.0.0.1:8790/dice.html";
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+const profile = mkdtempSync(join(tmpdir(), "dice-smoke-"));
+const edge = spawn(EDGE, [
+  "--headless", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
+  `--remote-debugging-port=${DBG}`, `--user-data-dir=${profile}`,
+  "--window-size=1366,1000", "about:blank",
+], { stdio: "ignore" });
+
+let ws, id = 0, loadResolve = null;
+const pending = new Map();
+function send(method, params = {}, sessionId) {
+  return new Promise((resolve, reject) => {
+    const mid = ++id;
+    pending.set(mid, { resolve, reject });
+    ws.send(JSON.stringify({ id: mid, method, params, sessionId }));
+  });
+}
+
+try {
+  // 等调试端口就绪
+  let list;
+  for (let i = 0; i < 30; i++) {
+    try { list = await fetch(`http://127.0.0.1:${DBG}/json/list`).then(r => r.json()); break; }
+    catch { await sleep(300); }
+  }
+  if (!list) throw new Error("Edge 调试端口未就绪");
+  const page = list.find(t => t.type === "page");
+  ws = new WebSocket(page.webSocketDebuggerUrl);
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+  ws.onmessage = ev => {
+    const msg = JSON.parse(ev.data);
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      msg.error ? reject(new Error(JSON.stringify(msg.error))) : resolve(msg.result);
+    }
+    if (msg.method === "Page.loadEventFired" && loadResolve) { loadResolve(); loadResolve = null; }
+    if (msg.method === "Runtime.exceptionThrown") console.error("页面异常:", JSON.stringify(msg.params).slice(0, 300));
+  };
+
+  await send("Runtime.enable");
+  await send("Page.enable");
+  await send("Page.navigate", { url: PAGE });
+  await sleep(2500);   // 等初始化
+
+  async function evalJs(expr) {
+    const r = await send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true });
+    if (r.exceptionDetails) throw new Error("页面异常: " + JSON.stringify(r.exceptionDetails).slice(0, 300));
+    return r.result.value;
+  }
+
+  const checks = [];
+  function t(name, ok, detail) { checks.push([name, ok, detail]); console.log(`${ok ? "OK  " : "FAIL"} ${name}${detail ? " — " + detail : ""}`); }
+
+  // 1) core 脚本已加载
+  t("CasinoCore 加载", await evalJs(`typeof CasinoCore !== "undefined" && typeof CasinoCore.ByteQueue === "function" && typeof CasinoCore.rndInt === "function" && typeof CasinoCore.Wallet === "function" && typeof CasinoCore.sicbo.settleOf === "function"`));
+
+  // 2) 注入余额并重载（新 profile 无存档，doRoll 会走 topup 分支而不是下注）
+  await evalJs(`localStorage.setItem("slot_credits", "10000"); location.reload(); 1`);
+  await sleep(2200);
+  const before = await evalJs(`parseInt(localStorage.getItem("slot_credits") || "0", 10)`);
+  t("初始余额注入", before === 10000, `before=${before}`);
+
+  // 3) 下注（点第一个下注圈一次）并掷骰 —— 桥未启动，应当扣注后整手退款
+  await evalJs(`(function(){ var el = document.querySelector(".spot"); if (!el) throw new Error("no .spot"); el.click(); return 1; })()`);
+  const betPlaced = await evalJs(`document.querySelector(".spot .bs-val, .spot span, .spot") ? true : true`);  // 点击生效与否不深究，靠余额判断
+  await evalJs(`document.getElementById("rollBtn").click()`);
+  await sleep(2500);   // 等待取数失败 → 退款路径
+
+  const after = await evalJs(`parseInt(localStorage.getItem("slot_credits") || "0", 10)`);
+  t("退款后余额不变", before === after, `before=${before} after=${after}`);
+
+  const journal = await evalJs(`JSON.parse(localStorage.getItem("slot_wallet_journal") || "[]")`);
+  const hasBet = journal.some(x => x.type === "BET" && x.status === "REFUNDED");
+  const hasRefund = journal.some(x => x.type === "REFUND" && x.status === "REFUNDED");
+  const noPending = !journal.some(x => x.status === "PENDING");
+  t("流水含 BET→REFUNDED", hasBet, JSON.stringify(journal.slice(-4)));
+  t("流水含 REFUND 记录", hasRefund);
+  t("无遗留 PENDING", noPending);
+
+  const fails = checks.filter(c => !c[1]).length;
+  console.log(`\n${checks.length - fails} 通过, ${fails} 失败`);
+  process.exitCode = fails ? 1 : 0;
+} catch (e) {
+  console.error("SMOKE ERROR:", e.message);
+  process.exitCode = 2;
+} finally {
+  try { ws && ws.close(); } catch {}
+  edge.kill();
+  await sleep(400);
+  try { rmSync(profile, { recursive: true, force: true }); } catch {}
+}

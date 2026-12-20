@@ -734,6 +734,10 @@
 
 </div>
 
+<script src="core/byte_queue.js"></script>
+<script src="core/random.js"></script>
+<script src="core/wallet.js"></script>
+<script src="engines/sicbo_engine.js"></script>
 <script>
 (function(){
   "use strict";
@@ -801,36 +805,8 @@
   var FACE = { 1:[0,0], 6:[0,180], 3:[0,-90], 4:[0,90], 2:[-90,0], 5:[90,0] };
   var TILT = "rotateX(-20deg) rotateY(-25deg)";   // 静止观察角度，保留立体感
 
-  function settleOf(dice, bets){
-    var a = dice[0], b = dice[1], c = dice[2];
-    var sum = a + b + c;
-    var triple = (a === b && b === c);
-    var odd = (sum % 2) === 1;
-    var payout = 0;                       // 返还额（含本金）；本金在投掷时已扣
-    var hits = {};                        // 供 UI 统计中奖注位
-
-    function win(key, rate){              // rate = 净赔率（1:1 → 1）
-      var v = bets[key] || 0;
-      if (v > 0){ payout += v * (1 + rate); hits[key] = rate; }
-    }
-
-    if (!triple){
-      if (sum >= 4  && sum <= 10) win("small", 1);
-      if (sum >= 11 && sum <= 17) win("large", 1);
-      if (odd) win("odd", 1); else win("even", 1);
-    }
-    for (var n = 1; n <= 6; n++){
-      var cnt = (a === n ? 1 : 0) + (b === n ? 1 : 0) + (c === n ? 1 : 0);
-      if (cnt > 0) win("f" + n, cnt);
-    }
-    if (triple) win("triple", 30);
-    if (sum === 4)  win("sum4", 50);
-    if (sum === 17) win("sum17", 50);
-    if (sum === 5)  win("sum5", 30);
-    if (sum === 16) win("sum16", 30);
-
-    return { dice:[a,b,c], sum:sum, triple:triple, odd:odd, payout:payout, hits:hits };
-  }
+  /* 结算引擎收敛到 engines/sicbo_engine.js（纯函数，可 Node 单测） */
+  var settleOf = CasinoCore.sicbo.settleOf;
 
   /* =====================================================================
    *  2. 随机源（与老虎机 / 百家乐同一批本地桥，逻辑逐字沿用）
@@ -947,34 +923,17 @@
       }, function(){ throw e; });
     });
   }
+  /* 字节队列与拒绝采样收敛到 core/byte_queue.js + core/random.js（CasinoCore）。
+     本页注入字节来源（fetchBytesSafe）与批大小口径（64，与原实现一致）。 */
+  var rndInt = CasinoCore.rndInt;
+  function newQueue(){ return new CasinoCore.ByteQueue(fetchBytesSafe, { minFetch: 64 }); }
 
-  function ByteQueue(){ this.buf = new Uint8Array(0); this.p = 0; }
-  ByteQueue.prototype.ensure = async function(n){
-    if (this.buf.length - this.p >= n) return;
-    var more = await fetchBytesSafe(Math.max(64, n));
-    var rest = this.buf.subarray(this.p);
-    var joined = new Uint8Array(rest.length + more.length);
-    joined.set(rest, 0); joined.set(more, rest.length);
-    this.buf = joined; this.p = 0;
-  };
-  ByteQueue.prototype.u16 = async function(){
-    await this.ensure(2);
-    var v = (this.buf[this.p] << 8) | this.buf[this.p + 1];
-    this.p += 2;
-    return v;
-  };
-  /* 均匀整数 [0,k)：16bit 拒绝采样，丢掉除不尽的尾巴，消除取模偏差。
-   * 512 次上限：随机源恒定吐出被拒绝区间时不再死循环，抛错由 roll 的 catch 整手取消。 */
-  async function rndInt(k, q){
-    var M = 65536 - (65536 % k);
-    for (var guard = 0; guard < 512; guard++){
-      var v = await q.u16();
-      if (v < M) return v % k;
-    }
-    throw new Error("DATA:entropy bias");
-  }
+  var q = newQueue();
 
-  var q = new ByteQueue();
+  /* 统一钱包：交易流水 + 幂等结算；启动时把上次会话遗留的 PENDING 注金退回 */
+  var wallet = new CasinoCore.Wallet("dice");
+  var _recovered = wallet.recover();
+  if (_recovered) lsSave(LS.credits, wallet.balance());
 
   /* ---------------- 随机源状态行 ---------------- */
   var srcLineEl = document.getElementById("srcline");
@@ -1666,8 +1625,11 @@
     playSfx("roll");          // 骰子落桌音：必须紧跟用户手势，不能放到 await 之后
     stage.classList.add("rolling");   // 投掷期间落影变淡（骰子离桌）
 
-    credits -= total;                     // 先扣注，结算后按赔付返还
-    lsSave(LS.credits, credits);
+    /* 统一钱包：扣注入流水（PENDING），结算/退款闭环，防重复结算与悬空注金 */
+    var tx = wallet.bet(total);
+    if (!tx){ setHintKey("msg.noCredit", null, true); rolling = false; rollBtn.disabled = false;
+      clearBtn.disabled = false; Array.prototype.forEach.call(document.querySelectorAll(".spot"), function(el){ el.disabled = false; }); return; }
+    credits = wallet.balance();          // 以存储为准同步视图
     updateHUD();
 
     try{
@@ -1675,8 +1637,7 @@
       await Promise.all([spinTo(dice[0], d[0]), spinTo(dice[1], d[1]), spinTo(dice[2], d[2])]);
 
       var r = settleOf(d, bet);
-      credits += r.payout;
-      lsSave(LS.credits, credits);
+      credits = wallet.settle(tx, r.payout);   // 幂等结算（含本金返还）
       hands += 1;
       lastWin = r.payout - total;         // 净额
       profileStat.won  += Math.max(0, Math.floor(r.payout));
@@ -1690,9 +1651,8 @@
       if (hits.length) setHintKey("msg.win", { n: hits.length, p: fmt(r.payout) });
       else setHintKey("msg.lose", null, true);
     }catch(e){
-      // 随机源不可用：整手退回，不扣分
-      credits += total;
-      lsSave(LS.credits, credits);
+      // 随机源不可用：整手退回，不扣分（wallet.refund 幂等）
+      credits = wallet.refund(tx);
       updateHUD();
       resultline.className = "resultline";
       _lastResult = null;

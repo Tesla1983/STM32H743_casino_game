@@ -881,6 +881,8 @@
   </div>
 </div>
 
+<script src="core/byte_queue.js"></script>
+<script src="core/random.js"></script>
 <script>
 (function(){
   "use strict";
@@ -1422,30 +1424,10 @@
       }, function(){ throw e; });
     });
   }
-  function ByteQueue(){ this.buf = new Uint8Array(0); this.p = 0; }
-  ByteQueue.prototype.ensure = async function(n){
-    if (this.buf.length - this.p >= n) return;
-    var more = await fetchBytesSafe(Math.max(64, n));
-    var rest = this.buf.subarray(this.p);
-    var joined = new Uint8Array(rest.length + more.length);
-    joined.set(rest, 0); joined.set(more, rest.length);
-    this.buf = joined; this.p = 0;
-  };
-  ByteQueue.prototype.u16 = async function(){
-    await this.ensure(2);
-    var v = (this.buf[this.p] << 8) | this.buf[this.p + 1];
-    this.p += 2;
-    return v;
-  };
-  /* 16bit 拒绝采样；加尝试上限，避免恒定字节（数据异常）把页面拖进死循环 */
-  async function rndInt(k, q){
-    var M = 65536 - (65536 % k);
-    for (var guard = 0; guard < 512; guard++){
-      var v = await q.u16();
-      if (v < M) return v % k;
-    }
-    throw new Error("DATA:entropy bias");
-  }
+  /* 字节队列与拒绝采样收敛到 core/byte_queue.js + core/random.js（CasinoCore）。
+     本页注入字节来源（fetchBytesSafe）与批大小口径（64，与原实现一致）。 */
+  var rndInt = CasinoCore.rndInt;
+  function newQueue(){ return new CasinoCore.ByteQueue(fetchBytesSafe, { minFetch: 64 }); }
 
   async function detectSrc(){
     var seq = ++_srcSeq;                          // 记录本轮序号：快速切源时只认最新一轮
@@ -1710,7 +1692,7 @@
 
   /* ---------------- 发牌（H743 随机链；两源皆不可用则取消本手，绝不使用本地随机） ---------------- */
   async function dealCards(n){
-    var q = new ByteQueue();
+    var q = newQueue();
     return await drawCards(q, G.deck, n);   // 失败直接抛出 → 由 cancelHand() 取消本手并原额退款
   }
 
