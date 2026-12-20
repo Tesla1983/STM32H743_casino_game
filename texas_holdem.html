@@ -1308,6 +1308,7 @@
       if (typeof syncHeroStack === "function" && G && G.seats && G.seats.length && G.started) syncHeroStack();
       if (typeof renderAll === "function") renderAll();
     }
+    wallet.heartbeat();   /* P2-5（R5）：活动期持续续期，别的标签页据此识别本游戏仍活跃 */
   });
   function updatePeak(){
     var total = credits + cardBalance - START_CREDITS;    // 项目统一口径：总资产 − 起始资金
@@ -1404,13 +1405,12 @@
     }).catch(function(){});
   }
   /* P0-4 strict 熵门：桥处于 strict 且熵源降级（离线快照 / 板子不在线不健康）→ 禁止下注。
-     服务端 /rnd 会 503 兜底，这里在 UI 入口前置拦截，不等到取数失败才退款。 */
+     服务端 /rnd 会 503 兜底，这里在 UI 入口前置拦截，不等到取数失败才退款。
+     P2-6（R5）：只检查**当前选中**的那座桥（srcState.mode）——未选中的降级桥不得误阻健康源。 */
   function entropyStrictDenied(){
-    for (var _gm in _bridgeCache){
-      var _gh = _bridgeCache[_gm];
-      if (_gh && _gh.st && _gh.st.strict && !(_gh.st.mode === "online" && _gh.st.ok)) return true;
-    }
-    return false;
+    var _sel = (srcState && srcState.mode === "online") ? "online" : "offline";
+    var _h = _bridgeCache[_sel];
+    return !!(_h && _h.st && _h.st.strict && !(_h.st.mode === "online" && _h.st.ok));
   }
   function bridgeBytes(mode, n){
     mode = mode || "online";
@@ -1519,14 +1519,18 @@
   function bestOf(codes){ return CasinoCore.holdem.bestOf(codes); }
   // 与 bestOf 同一套穷举逻辑，但额外返回组成最佳牌型的那 5 张原始牌码（字符串数组），
   // 用于结算弹窗展示「玩家 / 对手各自的最佳五张牌」。无合法 5 张组合时返回 null。
+  // P2-9（R5）：与 bestOf 同样严格——非法牌码或重复物理牌一律返回 null，不静默跳过。
   function bestCards(codes){
-    var cs = [];
+    if (!codes || codes.length < 5 || codes.length > 7) return null;
+    var cs = [], seen = {};
     for (var k = 0; k < codes.length; k++){
-      if (!codes[k]) continue;
-      try { cs.push({ code:codes[k], c:parseCard(codes[k]) }); } catch(e){ /* 跳过非法牌码 */ }
+      var code = codes[k];
+      if (typeof code !== "string" || !CARD_RE.test(code)) return null;
+      if (seen[code]) return null;
+      seen[code] = 1;
+      cs.push({ code:code, c:parseCard(code) });
     }
     var n = cs.length;
-    if (n < 5) return null;
     var best = null, bestArr = null;
     for (var mask = 0; mask < (1 << n); mask++){
       var bits = 0, five = [];
@@ -2086,7 +2090,7 @@
     G.phase = "showdown"; G.showdown = false; G.busy = false; G.started = false;
     G.dealErr = G.dealErr || (hintKey || "msg.srcFail");
     _lastResult = null; renderVerdict(null);
-    roundClear("holdem:state", LS.state);     // 本手作废，不落存档
+    await roundClear("holdem:state", LS.state);     // 本手作废，不落存档（P1-4/R5：等墓碑提交）
     setHint(hintKey || "msg.srcFail", null, { warn:true, keep:true, kind:"cancel" });
     logEvent("cancel", hintKey || "msg.srcFail");
     renderAll();
@@ -2118,7 +2122,7 @@
    * 镜像同步写仍是恢复主源（同步、必达）；IDB rounds 后台写是权威备份；
    * doc.t 时间戳供启动合并取更新者——镜像丢失/损坏可从 IDB 找回。 */
   function roundPersist(game, key, doc){ CasinoCore.RoundStore.persist(game, key, doc); }
-  function roundClear(game, key){ CasinoCore.RoundStore.clear(game, key); }
+  function roundClear(game, key){ return CasinoCore.RoundStore.clear(game, key); }   /* P1-4/R5：返回 Promise，调用方可 await */
   function roundMerge(game, key){ return CasinoCore.RoundStore.merge(game, key); }
   function saveGame(){
     var snap = snapshotGame(); if (!snap) return;

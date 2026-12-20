@@ -1839,6 +1839,8 @@
   wallet.ready.then(function () {
     credits = wallet.balance(); cardBalance = wallet.cardBalance();
     if (typeof updateHUD === "function") updateHUD();
+    /* P2-5（R5）：本页在活动期间持续续期心跳，别的标签页 recover 据此识别"本游戏仍在用" */
+    wallet.heartbeat();
   });
 
   // 注位：p/b/t 是主注，pp/bp/l6 是附加注（闲对 / 庄对 / 幸运六）
@@ -1954,13 +1956,13 @@
 
   // 取 n 字节（服务端单次上限 4096）；失败 → 清缓存 → 强制重探 → 再取一次
   /* P0-4 strict 熵门：桥处于 strict 且熵源降级（离线快照 / 板子不在线不健康）→ 禁止下注。
-     服务端 /rnd 会 503 兜底，这里在 UI 入口前置拦截，不等到取数失败才退款。 */
+     服务端 /rnd 会 503 兜底，这里在 UI 入口前置拦截，不等到取数失败才退款。
+     P2-6（R5）：只检查**当前选中**的那座桥——未选中的降级桥不得误阻健康源。
+     注意：每笔下注前 fetchPositionsSafe 会重探所选桥，缓存足够新鲜。 */
   function entropyStrictDenied(){
-    for (var _gm in _bridgeCache){
-      var _gh = _bridgeCache[_gm];
-      if (_gh && _gh.st && _gh.st.strict && !(_gh.st.mode === "online" && _gh.st.ok)) return true;
-    }
-    return false;
+    var _sel = useTrng ? "online" : "offline";
+    var _h = _bridgeCache[_sel];
+    return !!(_h && _h.st && _h.st.strict && !(_h.st.mode === "online" && _h.st.ok));
   }
   function bridgeBytes(mode, n){
     mode = mode || "online";
@@ -3032,10 +3034,10 @@
    * 镜像同步写仍是恢复主源（同步、必达）；IDB rounds 后台写是权威备份；
    * doc.t 时间戳供启动合并取更新者——镜像丢失/损坏可从 IDB 找回。 */
   function roundPersist(game, key, doc){ CasinoCore.RoundStore.persist(game, key, doc); }
-  function roundClear(game, key){ CasinoCore.RoundStore.clear(game, key); }
+  function roundClear(game, key){ return CasinoCore.RoundStore.clear(game, key); }   /* P1-4/R5：返回 Promise，调用方可 await */
   function roundMerge(game, key){ return CasinoCore.RoundStore.merge(game, key); }
   function saveHand(h){ roundPersist("baccarat:hand", LS.hand, { v:1, h:h }); }
-  function clearHand(){ roundClear("baccarat:hand", LS.hand); }
+  function clearHand(){ return roundClear("baccarat:hand", LS.hand); }   /* P1-4/R5：返回 Promise */
   function loadHand(){
     var raw;
     try{ raw = JSON.parse(lsLoadStr(LS.hand, "")); }catch(e){ return null; }
@@ -3056,7 +3058,10 @@
     if (p.length < 2 || b.length < 2 || p.length > 3 || b.length > 3) return null;
     return { plays:h.plays.map(function(s){ return { side:s.side, code:s.code }; }),
              p:p, b:b, pt:handTotal(p), bt:handTotal(b),
-             bet:bs, cf:(h.cf === 1 ? 1 : 0), settled:h.settled === true };
+             bet:bs, cf:(h.cf === 1 ? 1 : 0), settled:h.settled === true,
+             /* P1-1（R5）：整局结算幂等键随存档往返，旧档缺则 null（resume 时补齐落盘） */
+             skey:(typeof h.skey === "string" && h.skey) ? h.skey : null,
+             rkey:(typeof h.rkey === "string" && h.rkey) ? h.rkey : null };
   }
 
   /* 日志格式：闲 <补牌前> (补 X → <补牌后>)。刷新前后共用它，牌面相同则文字相同。 */
@@ -3180,10 +3185,16 @@
     /* 统一钱包：无论 credit 是否为 0 都必须关闭本手交易——
        全输（credit=0）也要把 PENDING 推到 SETTLED，不能留悬空条目
        （否则残留 PENDING 可能被其他页面的 recover 误退款）。 */
-    /* P1-2：旧档无交易 id 也不能只改页面视图——走账本 adjust 入账（记流水）。
-       防重入由 resumeHand 的 h.settled 标志承担（先收口后落标志）。 */
-    credits = (h.tx ? await wallet.settleById(h.tx, st.credit)
-                    : await wallet.adjust(st.credit, "LEGACY_SETTLE"));
+    /* P1-2/R5：旧档无交易 id 时改走幂等 adjustOnce——
+       结算编号 skey 持久化在存档里，即使「入账成功、h.settled 未落盘」后崩溃，
+       再次恢复携同一 skey 重放也命中 settlements 登记成 no-op，绝不重复派彩。
+       新档有 h.tx 时仍走 settleById（交易状态幂等），两条路径都原子。 */
+    if (h.tx){
+      credits = await wallet.settleById(h.tx, st.credit);
+    } else {
+      if (!h.skey){ h.skey = "bh" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); saveHand(h); }
+      credits = await wallet.adjustOnce(h.skey, st.credit, "LEGACY_SETTLE");
+    }
     if (h.settled !== true){ h.settled = true; saveHand(h); }   /* 结算事务已提交后再落标志 */
     if (st.credit > 0){
       if (st.net > 0){
@@ -3209,7 +3220,7 @@
     try{ localStorage.setItem(LS.road, JSON.stringify(road)); }catch(e){}
     renderRoad(true);
 
-    clearHand();       // 这手到此为止，下次刷新不该把它当成"未结算"
+    await clearHand(); // 这手到此为止，下次刷新不该把它当成"未结算"（P1-4：等墓碑提交）
 
     // 收尾：留出看牌时间，再判断破产 / 续玩
     clearTimeout(_settleT);
@@ -3232,11 +3243,17 @@
          （h.settled 先落盘、同一个同步块里派彩再 clearHand），这里不分青红皂白再退一次，
          同一手就赔了两遍。 */
       if (h.settled !== true){
-        credits = (h.tx ? await wallet.refundById(h.tx) : credits + betSum(h.bet));
+        if (h.tx){
+          credits = await wallet.refundById(h.tx);
+        } else {
+          /* P1-1/R5：旧档无交易 id 的退注同样要幂等——用存档里的稳定退款键 */
+          if (!h.rkey){ h.rkey = "br" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); saveHand(h); }
+          credits = await wallet.adjustOnce(h.rkey, betSum(h.bet), "LEGACY_REFUND");
+        }
         persist(); updateHUD();
         setHintKey("msg.void");
       }
-      clearHand();
+      await clearHand();
       return;
     }
     clearTable();
@@ -3255,7 +3272,7 @@
       renderTlog(h, st0, h.bet);
       renderVerdictText();
       setWin(0);
-      clearHand();
+      await clearHand();
       return;
     }
     await applySettle(h, { silent:true });
@@ -3305,6 +3322,8 @@
     // 台面模式在这里定格：这一手之后无论怎么切台型，结算口径都按发牌时的 cf 走
     h.cf = commFree ? 1 : 0;
     h.settled = false;
+    h.skey = null;            /* P1-1/R5：新一手不复用上一手的结算幂等键 */
+    h.rkey = null;            /* P1-1/R5：退注幂等键同样每手重置 */
     saveShoe();
     saveHand(h);
 

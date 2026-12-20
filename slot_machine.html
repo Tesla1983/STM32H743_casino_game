@@ -1394,6 +1394,7 @@
 <script src="core/idb_store.js"></script>
 <script src="core/wallet.js"></script>
 <script src="engines/slot_engine.js"></script>
+<script src="engines/slot_round_engine.js"></script>
 <script>
 (function(){
   "use strict";
@@ -1415,8 +1416,11 @@
   var LINES_N = CasinoCore.slot.LINES_N;
   var PAY = CasinoCore.slot.PAY;
   var SCAT_PAY = CasinoCore.slot.SCAT_PAY;
-  var FREE_TRIGGER = 15;             // 3+ scatter -> 15 次免费转（真机常见 10~15）
-  var FREE_MULT = 3;                 // 免费转期间线奖 ×3（真机常见 2~5 倍乘数）
+  /* P2-7（R5）：规则参数改由 slot_round_engine.js 单一来源导出（页面与测试共用，
+     杜绝两处维护一套规则）；引擎缺失时兜底为原字面值。 */
+  var _SR = CasinoCore.slotRound || {};
+  var FREE_TRIGGER = _SR.FREE_TRIGGER != null ? _SR.FREE_TRIGGER : 15;   // 3+ scatter -> 15 次免费转
+  var FREE_MULT = _SR.FREE_MULT != null ? _SR.FREE_MULT : 3;             // 免费转期间线奖 ×3
 
   var ROW_H = 120;
   var LAND_N = 40;            // 停稳后中行所在 cell 索引 (LAND_N+1)
@@ -1474,9 +1478,15 @@
     credits = wallet.balance();
     if (typeof cardBalance === "number") cardBalance = wallet.cardBalance();
     if (typeof updateHUD === "function") updateHUD();
+    /* P1-3（R5）：奖池一次性迁移——账本无记录则用页面旧 localStorage 值播种，
+       已有权威值则以账本为准（多标签页不会互相覆盖）。 */
+    return wallet.ensureJackpot(jackpot);
+  }).then(function (jp) {
+    if (typeof jp === "number"){ jackpot = jp; renderJackpot(false); }
     return wallet.recover({ game: "slot", minAgeMs: 8000 });
   }).then(function (rec) {
     if (rec){ credits = wallet.balance(); if (typeof updateHUD === "function") updateHUD(); }
+    wallet.heartbeat();   /* P2-5（R5）：活动期持续续期，别的标签页据此识别本游戏仍活跃 */
   });
   // 下注档位也持久化（越界/脏数据回落默认），刷新后保持上次的线数/币数/面额
   var coinIdx = (function(){
@@ -1576,13 +1586,12 @@
 
   // 并行探测全部候选端口，任一匹配立即返回；失败后进入冷却期
   /* P0-4 strict 熵门：桥处于 strict 且熵源降级（离线快照 / 板子不在线不健康）→ 禁止下注。
-     服务端 /rnd 会 503 兜底，这里在 UI 入口前置拦截，不等到取数失败才退款。 */
+     服务端 /rnd 会 503 兜底，这里在 UI 入口前置拦截，不等到取数失败才退款。
+     P2-6（R5）：只检查**当前选中**的那座桥——未选中的降级桥不得误阻健康源。 */
   function entropyStrictDenied(){
-    for (var _gm in _bridgeCache){
-      var _gh = _bridgeCache[_gm];
-      if (_gh && _gh.st && _gh.st.strict && !(_gh.st.mode === "online" && _gh.st.ok)) return true;
-    }
-    return false;
+    var _sel = useTrng ? "online" : "offline";
+    var _h = _bridgeCache[_sel];
+    return !!(_h && _h.st && _h.st.strict && !(_h.st.mode === "online" && _h.st.ok));
   }
   function probeBridge(wantMode, force){
     wantMode = wantMode || "online";
@@ -2461,16 +2470,21 @@
   var JACKPOT_RATE = 0.015;     // 每笔投注累积比例（贴近真机 1~2%）
   var JACKPOT_MAX  = 9999999;   // 7 位翻轮上限
   var JACKPOT_MUSTHIT = 3000000; // 必出上限：池子达到此值后，下一局必派发（本机单级奖池）
-  var MAX_WIN_MULT = 5000;       // 单局封顶 = 5000 × 总注（JACKPOT 全额另计，不受此限）
+  var MAX_WIN_MULT = _SR.MAX_WIN_MULT != null ? _SR.MAX_WIN_MULT : 5000;   /* P2-7：由引擎统一导出 */
   var MAX_GAMBLE_ROUNDS = 5;     // 猜大小最多连猜次数
+  /* P1-3（R5）：奖池不再由页面独立读写 localStorage，而是并入 IDB 原子账本。
+     jackpot 变量仅作**视图镜像**，权威值在账本 accounts.jackpot；下注/退款/结算
+     全部经 wallet.slotBet/slotRefund/slotSettle 在单事务内完成（见 spin 流程）。
+     初始值用 localStorage 旧值做一次性迁移 seed（ensureJackpot 幂等）。 */
   var jackpot = (function(){
     var v = lsLoad(LS_JACKPOT, JACKPOT_BASE);
     // 脏数据防护：低于池底（被改坏/被清）或非有限值一律回池底
     if (!isFinite(v) || v < JACKPOT_BASE) return JACKPOT_BASE;
     return Math.min(JACKPOT_MAX, v);
   })();
-  /* credits 镜像由统一账本维护（IDB 事务后回写）；此处只落奖池与银行卡 */
-  function persistWallet(){ lsSave(LS_JACKPOT, jackpot); lsSave(LS_CARD, cardBalance); }
+  /* 兼容旧调用：奖池已在账本事务内落盘，这里只回写银行卡镜像（credits 由账本维护）。
+     保留函数名避免调用点全改；奖池的 lsSave 分支已移除（改由账本持久化）。 */
+  function persistWallet(){ lsSave(LS_CARD, cardBalance); }
 
   /* 共通钱袋：百家乐页（另一个标签页）改了积分 / 银行卡 / 破产次数时同步过来。
      不这么做的话，本页内存里留着旧余额，下一次下注会把对方刚赢的分覆盖掉。
@@ -2556,22 +2570,22 @@
       if (!animate){ void r.offsetHeight; r.style.transition = ""; }
     }
   }
+  /* P1-3（R5）：以下两个函数已不再是资金入口——奖池累积/回滚改由
+     wallet.slotBet/slotRefund 在账本事务内完成。保留它们仅用于本地视图镜像更新
+     （renderJackpot 动画），避免调用点大改；真正的持久化在事务里。 */
   function addToJackpot(wager){
     var before = jackpot;
     jackpot = Math.min(JACKPOT_MAX, jackpot + wager * JACKPOT_RATE);
     renderJackpot(true);
-    persistWallet();
-    // 返回"本次实际注入量"：奖金池有上限 JACKPOT_MAX，可能被截断；
-    // 本局若因随机源掉线而退款，必须按这个精确值原样扣回，不能按 wager*RATE 盲扣。
     return jackpot - before;
   }
   // 下注作废（随机源未就绪 / 取数掉线）时，把已注入奖金池的那一份等额退回。
   // 与 credits 退款必须成对出现，否则池子会被"幽灵投注"白喂。
+  // P1-3（R5）：真正的回滚在 wallet.slotRefund 事务内；这里只同步视图镜像。
   function revertJackpot(delta){
     if (!(delta > 0)) return;
     jackpot = Math.max(JACKPOT_BASE, jackpot - delta);
     renderJackpot(true);
-    persistWallet();
   }
   // 派发门槛：最大注（9 线 × 10 币 × 面额 25）+ 任意激活线五连 7
   function isMaxBet(){
@@ -2772,11 +2786,12 @@
 
   // 派发整池并重置回池底，返回派发金额
   var jpPayingOut = false;   // 派发动画期间临时解除冻结态，保证金光能播
+  /* P1-3（R5）：此函数不再直接改奖池与落盘——只计算并演出派发动画。
+     真正的「奖池扣减 + 玩家入账 + 结算登记」在随后的 wallet.slotSettle 单事务内完成。
+     这样故障 B（派发后崩溃）不会造成"池子清了、玩家没收到钱"。 */
   function payoutJackpot(){
     var paid = Math.floor(jackpot);
-    jackpot = JACKPOT_BASE;
-    renderJackpot(true);
-    persistWallet();
+    // 视图先按"即将重置"演出（真实值结算后由账本返回体写回，保持一致）
     usdRain();               // 全屏美元雨（持续，直到按键/点旋转）
     playJackpotSfx();        // airhorn → party 接力
     if (jackpotCardEl){
@@ -2814,23 +2829,26 @@
   //   __jackpot.add(10000)  手动注入；__jackpot.payout()  直接派发整个池子
   window.__jackpot = {
     value: function(){ return jackpot; },
-    // 调试注入：直接给池子加绝对值（不走 1.5% 投注累积）
+    // 调试注入：直接给池子加绝对值（不走 1.5% 投注累积）——P1-3：走账本事务
     add: function(v){
-      jackpot = Math.min(JACKPOT_MAX, jackpot + Math.max(0, Math.floor(v || 10000)));
-      renderJackpot(true);
-      persistWallet();
+      var add = Math.max(0, Math.floor(v || 10000));
+      var target = Math.min(JACKPOT_MAX, jackpot + add);
+      jackpot = target; renderJackpot(true);
+      wallet.slotSettle(null, 0, null, { jackpotTarget: target }).catch(function(){});
       return jackpot;
     },
     // 调试派发：与真实流程一致——整池（含底池）入账到 credits，池子重置回底池
     payout: async function(){
       var paid = payoutJackpot();
-      credits = await wallet.adjust(paid, "JACKPOT");   /* 账本原子入账 */
-      persistWallet();
+      /* P1-3（R5）：派彩入账 + 奖池重置同事务（id=null 无注金） */
+      var _r = await wallet.slotSettle(null, paid, null, { jpPay: paid, jpBase: JACKPOT_BASE });
+      if (_r){ credits = _r.balance; if (typeof _r.jackpot === "number"){ jackpot = _r.jackpot; renderJackpot(true); } }
+      else { credits = await wallet.adjust(paid, "JACKPOT"); jackpot = JACKPOT_BASE; renderJackpot(true); }
       updateHUD();
       setSrcMsg("调试派发 +" + paid.toLocaleString("en-US") + "（奖池已重置回底池）");
       return paid;
     },
-    reset: function(){ jackpot = JACKPOT_BASE; renderJackpot(true); persistWallet(); return jackpot; }
+    reset: function(){ jackpot = JACKPOT_BASE; renderJackpot(true); return wallet.slotSettle(null, 0, null, { jackpotTarget: JACKPOT_BASE }).then(function(){ return jackpot; }); }
   };
   // 清空存档（模拟"首次打开"，积分/奖池/统计/注档全部归位）
   window.__slotReset = function(){
@@ -3456,16 +3474,19 @@
         return;
       }
       wager = betVal();
-      /* 统一钱包：注金走流水（PENDING）；跨页竞争导致余额不足时按原提示路径返回 */
-      var _bt = await wallet.bet(wager);
+      /* P1-3（R5）：注金走账本流水，且**奖池累积同事务**完成（slotBet）。
+         返回体给出权威余额与实际注入量 jpAdded：故障 A（下注后崩溃）不再让池子
+         白吃幽灵投注——账本要么同时落"扣款+累积"，要么都不落。 */
+      var _bt = await wallet.slotBet(wager, { jpBase: JACKPOT_BASE, jpMax: JACKPOT_MAX, rate: JACKPOT_RATE });
       if (!_bt){
         shakeSpin();
         showNotEnoughDialog(betVal(), credits);
         return;
       }
-      spinTx = _bt;
-      credits = wallet.balance();
-      jpAdded = addToJackpot(wager);   // 每笔投注按比例注入奖金池（返回实际注入量）
+      spinTx = _bt.txn;
+      credits = _bt.balance;
+      if (typeof _bt.jackpot === "number"){ jackpot = _bt.jackpot; renderJackpot(true); }
+      jpAdded = _bt.jpAdded;           /* 实际注入量（封顶截断后），退款按此精确回滚 */
       statLost += wager;               // 累计输分 = 累计投注额（免费转不扣注，故不计）
       lsSave(LS_LOST, statLost);
       playSfx("click");            // 旋转按钮（收银机 kaching）：仅正常下注启动时响
@@ -3484,11 +3505,17 @@
       pos = await fetchPositionsSafe();
       setSrcMsgKey(useTrng ? "src.msg.trng" : "src.msg.offline", { t: new Date().toLocaleTimeString() });
     } catch(e){
-      // 本局作废：积分与「注入奖金池」必须成对回滚。只退积分会让奖池白吃本局 1.5%，
-      // 且 addToJackpot 已 persistWallet 落盘，不回滚等于永久损失、越掉线池子越肥。
+      // 本局作废：积分与「注入奖金池」必须成对回滚。P1-3（R5）下二者同处一个账本
+      // 事务（slotRefund）——退注与奖池扣减一起提交，随机源掉线也不再让池子白吃本局 1.5%。
       if (!isFree){
-        credits = (spinTx ? await wallet.refundById(spinTx.id) : credits + wager);  // 退还本局下注额（幂等）
-        revertJackpot(jpAdded);    // 扣回本局注入奖金池的那一份
+        var _rf = spinTx ? await wallet.slotRefund(spinTx.id) : null;
+        if (_rf){
+          credits = _rf.balance;
+          if (typeof _rf.jackpot === "number"){ jackpot = _rf.jackpot; renderJackpot(true); }
+        } else {
+          credits = (spinTx ? await wallet.refundById(spinTx.id) : credits + wager);  // legacy 兜底
+          revertJackpot(jpAdded);    // 兜底路径：视图镜像回滚（真正回滚已在账本内）
+        }
         statLost = Math.max(0, statLost - wager);   // 累计输分同步回滚，否则掉线会白记一次输
         lsSave(LS_LOST, statLost);
       } else {
@@ -3546,13 +3573,35 @@
       // 单局封顶（不含 JACKPOT，奖池全额另派）
       var cap = MAX_WIN_MULT * betVal(), capped = false;
       if (normalWin > cap){ normalWin = cap; capped = true; }
-      var totalWin = normalWin + jpPaid;
 
-      /* 统一钱包：非免费转无论输赢都必须关闭本局交易（含 totalWin=0 全输） */
+      /* P1-3（R5）：单局结算 + 奖池派发并入一个账本事务（slotSettle）。
+         故障 B（派发后崩溃）在账本里不可能发生——「玩家派彩入账 + 奖池重置回池底」
+         同事务提交，崩溃则两者都不生效，恢复后仍可正常派发。
+         roundKey = 本局注金流水 id（唯一），免费转无注金则为 null。 */
+      var totalWin = normalWin + jpPaid;
       if (!isFree){
-        credits = (spinTx ? await wallet.settleById(spinTx.id, totalWin) : credits + totalWin);
-      } else if (totalWin > 0){
-        credits = await wallet.adjust(totalWin, "FREESPIN");   /* 免费转无注金：账本直接入账 */
+        if (spinTx){
+          var _sr = await wallet.slotSettle(spinTx.id, totalWin, spinTx.id,
+                        { jpPay: jpPaid, jpBase: JACKPOT_BASE });
+          if (_sr){
+            credits = _sr.balance;
+            if (typeof _sr.jackpot === "number"){ jackpot = _sr.jackpot; renderJackpot(true); }
+          } else {
+            credits = await wallet.settleById(spinTx.id, totalWin);   // 兜底（理论不达）
+          }
+        } else {
+          credits = credits + totalWin;
+        }
+      } else if (totalWin > 0 || jpPaid > 0){
+        /* 免费转无注金：直接入账 + 奖池派发同事务（id=null，无 roundKey） */
+        var _sf = await wallet.slotSettle(null, totalWin, null, { jpPay: jpPaid, jpBase: JACKPOT_BASE });
+        if (_sf){
+          credits = _sf.balance;
+          if (typeof _sf.jackpot === "number"){ jackpot = _sf.jackpot; renderJackpot(true); }
+        } else {
+          credits = await wallet.adjust(totalWin, "FREESPIN");
+          if (jpPaid > 0){ jackpot = JACKPOT_BASE; renderJackpot(true); }
+        }
       }
       if (totalWin > 0){
         statWon += totalWin;

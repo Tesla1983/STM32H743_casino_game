@@ -6,6 +6,7 @@
 <pre id="out">running...</pre>
 <script src="../../core/idb_store.js"></script>
 <script src="../../core/wallet.js"></script>
+<script src="../../core/round_store.js"></script>
 <script>
 /* 由 wallet_idb_smoke.mjs 经 CDP 调 window.runIdbTests()，返回结果数组。 */
 window.runIdbTests = async function () {
@@ -186,6 +187,36 @@ window.runIdbTests = async function () {
   await stR.clearRound("merge_test2");
   localStorage.removeItem("merge_test2");
 
+  /* 12f~12h) P1-4（R5）RoundStore：墓碑严格先后提交 + 单调 revision */
+  var RS = CC.RoundStore;
+  t("12f RoundStore 已导出 persist/clear/merge", !!(RS && RS.persist && RS.clear && RS.merge), "");
+  /* clear 返回 Promise，且 await 后 IDB 墓碑已提交、镜像已清 */
+  localStorage.setItem("rs:hand", JSON.stringify({ v: 1, mark: "alive" }));
+  await stR.saveRound("rs:hand", { v: 1, mark: "alive" });
+  var clrP = RS.clear("rs:hand", "rs:hand");
+  t("12g clear 返回 Promise（可等待墓碑提交）", clrP && typeof clrP.then === "function", typeof clrP);
+  await clrP;
+  var rsIdb = await stR.loadRound("rs:hand");
+  t("12h 墓碑已提交且镜像已清", rsIdb && rsIdb.doc && rsIdb.doc.closed === true && localStorage.getItem("rs:hand") === null,
+    JSON.stringify(rsIdb && rsIdb.doc));
+  await stR.clearRound("rs:hand");
+  /* 12i 同毫秒两次 persist：rev 严格递增（旧实现仅靠 t 无法定序） */
+  RS.persist("rs2:hand", "rs2:hand", { v: 1, n: 1 });
+  RS.persist("rs2:hand", "rs2:hand", { v: 1, n: 2 });
+  RS.persist("rs2:hand", "rs2:hand", { v: 1, n: 3 });
+  var m3 = JSON.parse(localStorage.getItem("rs2:hand"));
+  t("12i 同毫秒多次保存 rev 单调递增", m3 && m3.rev > 0 && m3.n === 3, "rev=" + (m3 && m3.rev) + " n=" + (m3 && m3.n));
+  /* 12j 合并取 rev 更高者 */
+  var idbLow = { v: 1, n: "idb-low", rev: 100 };
+  await stR.saveRound("rs3:hand", idbLow);
+  localStorage.setItem("rs3:hand", JSON.stringify({ v: 1, n: "mirror-high", rev: 200 }));
+  await RS.merge("rs3:hand", "rs3:hand");
+  var pick = JSON.parse(localStorage.getItem("rs3:hand"));
+  var idbPicked = await stR.loadRound("rs3:hand");
+  t("12j 合并取 rev 更高者（镜像高→反向回写 IDB）", pick && pick.n === "mirror-high" && idbPicked && idbPicked.doc && idbPicked.doc.n === "mirror-high",
+    "pick=" + (pick && pick.n) + " idb=" + (idbPicked && idbPicked.doc && idbPicked.doc.n));
+  await stR.clearRound("rs3:hand"); localStorage.removeItem("rs3:hand");
+
   /* 13) P0-1 跨游戏攻击回归：settle/refund/closeRound 一律拒绝，账本不变 */
   var wDice = new CC.Wallet("dice");
   await wDice.ready;
@@ -265,20 +296,92 @@ window.runIdbTests = async function () {
   var b6 = await w.closeRound([], 300, "rk2");
   t("15d 空 ids + roundKey 幂等登记", b5 === 5550 && b6 === 5550, b5 + "/" + b6);
 
-  /* 17) P2-5 心跳租约：另一标签页活跃时 recover 拒绝退款；心跳过期/本人接管则放行 */
+  /* 16) P1-1（R5）adjustOnce 幂等调整：同 settlementId 重复调用不得重复入账。
+     模拟「入账成功但结算标志未落盘 → 崩溃 → 恢复重放」的窗口。 */
+  await w.setTo(6000, "ADJONCE");
+  var ao1 = await w.adjustOnce("bj-old-1", 750, "LEGACY_SETTLE");
+  var ao2 = await w.adjustOnce("bj-old-1", 750, "LEGACY_SETTLE");   /* 模拟崩溃后重放 */
+  t("16a adjustOnce 首次入账", ao1 === 6750, String(ao1));
+  t("16b adjustOnce 同键重放 no-op（不重复派彩）", ao2 === 6750, String(ao2));
+  var ao3 = await w.adjustOnce("bj-old-2", 250, "LEGACY_SETTLE");   /* 不同键应正常入账 */
+  t("16c adjustOnce 不同键正常入账", ao3 === 7000, String(ao3));
+  var ao4 = await w.adjustOnce("bj-old-3", -9000, "LEGACY_SETTLE"); /* 余额不足应拒绝 */
+  t("16d adjustOnce 余额不足拒绝且不登记", ao4 === 7000, String(ao4));
+  var ao5 = await w.adjustOnce("bj-old-3", 100, "LEGACY_SETTLE");   /* 前次拒绝不应占用键 */
+  t("16e adjustOnce 被拒键可复用", ao5 === 7100, String(ao5));
+
+  /* 17) P1-3（R5）JACKPOT 并入原子账本：下注累积、退款回滚、派发重置、守恒 */
+  var wS = new CC.Wallet("slot");
+  await wS.ready;
+  await wS.setTo(100000, "TOPUP");
+  await wS.ensureJackpot(1250000);                     /* 池底 */
+  t("17-jp0 奖池播种到池底", (await wS.jackpot()) === 1250000, String(await wS.jackpot()));
+  var sb = await wS.slotBet(1000, { jpBase: 1250000, jpMax: 9999999, rate: 0.015 });
+  t("17-jp1 下注扣款 + 奖池累积同事务", sb && sb.balance === 99000 && sb.jackpot === 1250015 && sb.jpAdded === 15,
+    JSON.stringify(sb && { b: sb.balance, j: sb.jackpot, a: sb.jpAdded }));
+  var atJp = await wS.jackpot();
+  t("17-jp2 奖池权威值已持久化", atJp === 1250015, String(atJp));
+  var sr = await wS.slotRefund(sb.txn.id);              /* 故障 A：下注后崩溃 → 退款同时回滚奖池 */
+  t("17-jp3 退款回滚奖池（幽灵投注不喂池）", sr && sr.balance === 100000 && sr.jackpot === 1250000,
+    JSON.stringify(sr && { b: sr.balance, j: sr.jackpot }));
+  /* 结算 + 奖池派发同事务：派发整池则重置回池底 */
+  await wS.ensureJackpot(1300000);
+  var sb2 = await wS.slotBet(1000, { jpBase: 1250000, jpMax: 9999999, rate: 0.015 });
+  var pay = 1300000;
+  var sst = await wS.slotSettle(sb2.txn.id, 500 + pay, sb2.txn.id, { jpPay: pay, jpBase: 1250000 });
+  t("17-jp4 结算派彩 + 奖池重置同事务", sst && sst.jackpot === 1250000,
+    JSON.stringify(sst && { b: sst.balance, j: sst.jackpot }));
+  var sst2 = await wS.slotSettle(sb2.txn.id, 500 + pay, sb2.txn.id, { jpPay: pay, jpBase: 1250000 });
+  t("17-jp5 同 roundKey 重复结算 no-op", sst2 && sst2.ok === false, JSON.stringify(sst2));
+  /* 守恒核对：余额 = 初始 - 注 + 派彩（退款那笔已回滚） */
+  var balEnd = wS.balance();
+  t("17-jp6 全程资金守恒", balEnd === 100000 - 1000 + (500 + pay), "bal=" + balEnd);
+  /* 免费转无注金结算（id=null）也应能派彩 + 派发奖池 */
+  var ff = await wS.slotSettle(null, 800, null, { jpPay: 0, jpBase: 1250000 });
+  t("17-jp7 免费转无注金结算入账", ff && ff.ok === true && wS.balance() === balEnd + 800, JSON.stringify(ff && { b: ff.balance }));
+
+  /* 18) P2-5 心跳租约：另一标签页活跃时 recover 拒绝退款；心跳过期/本人接管则放行
+     注意（R5）：tabId 现由 sessionStorage 提供，同源同标签页内多个 Wallet 实例共享同一 id，
+     因此模拟"另一个标签页"必须显式改写其 _tabId（真实场景里另一标签页本就是不同 id）。 */
   await w.setTo(8000, "HB");
-  var hbTx = await w.bet(20);                       /* w 的操作刷新 hb（tab=w） */
+  var hbTx = await w.bet(20);                       /* w 的操作刷新 hb（tab=w._tabId） */
   var wOther = new CC.Wallet("dice");
   await wOther.ready;
+  wOther._tabId = "other-tab-xyz";                  /* 模拟另一个标签页 */
   var rBlocked = await wOther.recover({ game: "dice", activeWindowMs: 12000 });
   var hbEntry = await w.byId(hbTx.id);
   t("17a 另一活跃标签页在场 → recover 拦截", rBlocked === 0 && hbEntry.status === "PENDING",
     "rec=" + rBlocked + " status=" + (hbEntry && hbEntry.status));
   localStorage.setItem("slot_hb_dice", JSON.stringify({ tab: w._tabId, t: Date.now() - 60000 }));
-  var rGone = await new CC.Wallet("dice").recover({ game: "dice" });
+  var wOther2 = new CC.Wallet("dice");
+  await wOther2.ready;
+  wOther2._tabId = "other-tab-xyz";
+  var rGone = await wOther2.recover({ game: "dice" });
   var hbAfter = await w.byId(hbTx.id);
   t("17b 心跳过期 → 遗留 PENDING 正常退款", rGone >= 1 && hbAfter.status === "REFUNDED",
     "rec=" + rGone);
+
+  /* 17c~17e) P2-5（R5）：recover 默认租约生效（不传 activeWindowMs 也拦截）+ 稳定 tabId + heartbeat */
+  await w.setTo(9000, "HB2");
+  var hbTx2 = await w.bet(30);                        /* w 的操作刷新 slot_hb_dice（tab=w） */
+  var wOther3 = new CC.Wallet("dice");
+  await wOther3.ready;
+  wOther3._tabId = "other-tab-abc";
+  var rDefault = await wOther3.recover({ game: "dice" });   /* 不传 activeWindowMs */
+  var hbEntry2 = await w.byId(hbTx2.id);
+  t("17c recover 默认租约生效（不传参也拦截活跃会话）", rDefault === 0 && hbEntry2.status === "PENDING",
+    "rec=" + rDefault);
+  /* 稳定 tabId：同源多次构造 Wallet 时 tabId 一致（sessionStorage 持久） */
+  var idA = new CC.Wallet("dice")._tabId, idB = new CC.Wallet("dice")._tabId;
+  t("17d tabId 会话稳定（sessionStorage 持久）", idA === idB && !!idA, idA + "/" + idB);
+  /* heartbeat() 立即写心跳且返回停止函数 */
+  var hbW = new CC.Wallet("holdem");
+  await hbW.ready;
+  var stopHb = hbW.heartbeat();
+  var hbRec = JSON.parse(localStorage.getItem("slot_hb_holdem"));
+  t("17e heartbeat() 立即续期并返回停止函数", hbRec && hbRec.tab === hbW._tabId && typeof stopHb === "function",
+    JSON.stringify(hbRec));
+  stopHb();
 
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");

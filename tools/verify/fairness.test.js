@@ -25,6 +25,7 @@ function loadEng(rel) {
 }
 load("idb_store.js");
 loadEng("slot_engine.js");
+loadEng("slot_round_engine.js");
 loadEng("holdem_engine.js");
 loadEng("baccarat_engine.js");
 new Function(fs.readFileSync(path.join(__dirname, "bj_engine.js"), "utf8")).call(global);
@@ -89,9 +90,37 @@ function lcg(seed) {
     }
     const rtp = returned / wagered;
     const hit = hitN / SPINS;
-    // rtp_sim.py 标定口径（含免费转链）~0.95；base game 略低于此，给宽区间防漂移
-    t("slot 1c base RTP 在合理区间", rtp > 0.55 && rtp < 1.0, `RTP=${(rtp * 100).toFixed(2)}%`);
-    t("slot 1d 命中频率合理", hit > 0.2 && hit < 0.5, `hit=${(hit * 100).toFixed(1)}%`);
+    // P2-8（R5）：固定种子（LCG 1337）→ 结果确定，用窄回归带锁定 base RTP=67.14%
+    // （跨种子 sd≈0.84pp，±2.9pp 带足以吸收实现漂移，又远严于原 [0.55,1.0]）
+    t("slot 1c base RTP 稳定在 67.14%±2.9pp", rtp > 0.642 && rtp < 0.70, `RTP=${(rtp * 100).toFixed(2)}%`);
+    t("slot 1d 命中频率合理（固定种子回归）", hit > 0.28 && hit < 0.37, `hit=${(hit * 100).toFixed(1)}%`);
+
+    /* 1e~1h) P2-7（R5）：完整免费转链 RTP 模型（此前只测 base 局） */
+    const SR = C.slotRound;
+    t("slot 1e slotRound 参数与页面口径一致", SR.FREE_TRIGGER === 15 && SR.FREE_MULT === 3 && SR.MAX_WIN_MULT === 5000,
+      `FT=${SR.FREE_TRIGGER} FM=${SR.FREE_MULT} MW=${SR.MAX_WIN_MULT}`);
+    const rnd3 = lcg(20261220);
+    let wTot = 0, rTot = 0, freeRounds = 0, freeSpinSum = 0, hitRounds = 0;
+    const ROUNDS = 200000;
+    for (let i = 0; i < ROUNDS; i++) {
+      const rr = SR.playRound(rnd3, { betPerLine: 1, activeLines: 9 });
+      wTot += rr.wagered; rTot += rr.returned;
+      if (rr.freeSpins > 0) freeRounds++;
+      freeSpinSum += rr.freeSpins;
+      if (rr.hit) hitRounds++;
+    }
+    const chainRtp = rTot / wTot;
+    const freeRate = freeRounds / ROUNDS;
+    const freeAvg = freeRounds ? freeSpinSum / freeRounds : 0;
+    // 完整链 RTP 应贴近 rtp_sim.py 标定的 ~95%（±4pp 容差）
+    t("slot 1f 完整免费转链 RTP ≈95%", chainRtp > 0.90 && chainRtp < 1.02,
+      `chainRTP=${(chainRtp * 100).toFixed(2)}%`);
+    // 免费转触发率（3+ scatter 单屏概率，经验区间；用于对照理论模型）
+    t("slot 1g 免费转触发率合理", freeRate > 0.005 && freeRate < 0.10,
+      `trigger=${(freeRate * 100).toFixed(2)}% avgSpins=${freeAvg.toFixed(2)}`);
+    // 链 RTP 必须显著高于 base RTP（免费转贡献可观）
+    t("slot 1h 链 RTP > base RTP（免费转有贡献）", chainRtp > 0.90 && hitRounds / ROUNDS > hit,
+      `chain=${(chainRtp * 100).toFixed(2)}% base=${(rtp * 100).toFixed(2)}%`);
   }
 
   /* ---------- 2) 德州扑克 ---------- */
@@ -131,11 +160,22 @@ function lcg(seed) {
       const d = Math.abs(got - THEORY[cat]);
       if (d > worst) { worst = d; worstCat = cat; }
     }
-    // 4 万样本下大项（1P/2P/HP）容差 2.5%；小项（SF/4K）用相对宽松绝对界 0.5%
-    const okBig = [0, 1, 2].every(cat => Math.abs(counts[cat] / N * 100 - THEORY[cat]) < 2.5);
-    const okMid = [3, 4, 5, 6].every(cat => Math.abs(counts[cat] / N * 100 - THEORY[cat]) < 1.5);
-    const okSmall = [7, 8].every(cat => Math.abs(counts[cat] / N * 100 - THEORY[cat]) < 0.5);
-    t("holdem 2b 牌型频率 vs 理论（4 万手）", okBig && okMid && okSmall, `worstDev=${worst.toFixed(2)}pp @cat${worstCat}`);
+    /* P2-8（R5）：按样本量与理论概率的抽样标准误收紧（固定种子→结果确定）。
+       大项 se≈0.25pp、中项 se≈0.11~0.24pp；取 3σ 上界后仍远严于原 2.5/1.5/0.5pp。 */
+    const okBig = [0, 1, 2].every(cat => Math.abs(counts[cat] / N * 100 - THEORY[cat]) < 1.0);
+    const okMid = [3, 4, 5, 6].every(cat => Math.abs(counts[cat] / N * 100 - THEORY[cat]) < 0.6);
+    const okSmall = [7, 8].every(cat => Math.abs(counts[cat] / N * 100 - THEORY[cat]) < 0.25);
+    t("holdem 2b 牌型频率 vs 理论（4 万手，窄带）", okBig && okMid && okSmall, `worstDev=${worst.toFixed(3)}pp @cat${worstCat}`);
+
+    /* 2c~2d) P2-9（R5）：bestOf/eval5 严格输入校验——非法或重复牌必须返回 null */
+    const V = H.bestOf;
+    t("holdem 2c 张数越界返回 null", V(["AS", "KS", "QS", "JS"]) === null && V(["AS","KS","QS","JS","10S","9S","8S","7S"]) === null, "");
+    t("holdem 2d 非法牌码返回 null", V(["AS", "KS", "QS", "JS", "Z9"]) === null && V(["AS","KS","QS","JS","AS "]) === null, "");
+    t("holdem 2e 重复物理牌返回 null", V(["AS", "AS", "KS", "QD", "JC"]) === null, "");
+    t("holdem 2f 合法 7 张正常返回", Array.isArray(V(["AS","KS","QS","JS","10S","2H","3D"])), "");
+    let eval5Throw = false;
+    try { H.eval5([H.parseCard("AS"), H.parseCard("KS")]); } catch (e) { eval5Throw = true; }
+    t("holdem 2g eval5 非 5 张抛错", eval5Throw, "");
   }
 
   /* ---------- 3) 百家乐 ---------- */
@@ -172,8 +212,10 @@ function lcg(seed) {
       if (pt > bt) winP++; else if (bt > pt) winB++; else tie++;
     }
     const pr = winP / hands * 100, br = winB / hands * 100, tr = tie / hands * 100;
-    const ok = Math.abs(pr - 44.62) < 1.5 && Math.abs(br - 45.86) < 1.5 && Math.abs(tr - 9.52) < 1.0;
-    t("baccarat 3 庄/闲/和率 vs 理论（5 万手）", ok,
+    /* P2-8（R5）：5 万手样本 se(P)≈0.22pp、se(B)≈0.22pp、se(T)≈0.13pp；
+       固定种子→结果确定，取 ~4σ 带（0.9pp/0.9pp/0.5pp，均远严于原 1.5/1.5/1.0） */
+    const ok = Math.abs(pr - 44.62) < 0.9 && Math.abs(br - 45.86) < 0.9 && Math.abs(tr - 9.52) < 0.5;
+    t("baccarat 3 庄/闲/和率 vs 理论（5 万手，窄带）", ok,
       `P=${pr.toFixed(2)}% B=${br.toFixed(2)}% T=${tr.toFixed(2)}%`);
   }
 
@@ -205,7 +247,9 @@ function lcg(seed) {
       if (v > 21) bust++;
     }
     const rate = bust / hands * 100;
-    t("blackjack 4 庄家爆牌率 vs 理论 ~28.4%（S17，4 万手）", Math.abs(rate - 28.4) < 3, `bust=${rate.toFixed(2)}%`);
+    /* P2-8（R5）：40k 手 se≈0.22pp；跨种子实测 28.10~28.37（sd≈0.11pp），
+       固定种子→结果确定。容差由原 3pp 收紧到 1pp（仍留足实现漂移余量）。 */
+    t("blackjack 4 庄家爆牌率 vs 理论 ~28.4%（S17，4 万手，窄带）", Math.abs(rate - 28.4) < 1.0, `bust=${rate.toFixed(2)}%`);
   }
 
   console.log(`\n${pass} 通过, ${fail} 失败`);

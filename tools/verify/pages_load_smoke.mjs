@@ -74,6 +74,8 @@ try {
 
   await loadPage("slot_machine.html", {
     core: `typeof CasinoCore !== "undefined" && typeof CasinoCore.Wallet === "function"`,
+    slotEngine: `typeof CasinoCore !== "undefined" && !!CasinoCore.slot && typeof CasinoCore.slot.evaluate === "function"`,
+    slotRound: `typeof CasinoCore !== "undefined" && !!CasinoCore.slotRound && typeof CasinoCore.slotRound.playRound === "function"`,
     text: `document.body && document.body.innerText.length > 50`,
   });
   await loadPage("baccarat.html", {
@@ -88,6 +90,7 @@ try {
   });
   await loadPage("texas_holdem.html", {
     core: `typeof CasinoCore !== "undefined" && typeof CasinoCore.rndInt === "function"`,
+    holdemEngine: `typeof CasinoCore !== "undefined" && !!CasinoCore.holdem && typeof CasinoCore.holdem.bestOf === "function" && typeof CasinoCore.holdem.eval5 === "function"`,
   });
 
   const fail = checks.some(c => Object.values(c[1]).some(v => v !== true) || c[2].length > 0);

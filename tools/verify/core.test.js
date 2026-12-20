@@ -219,6 +219,45 @@ function t(name, ok, detail) {
     t("legacy closeRound roundKey 幂等", true);
   }
 
+  /* ---------- P1-2（R5）旧档 roundKey 稳定迁移：反复恢复不得重复退款 ----------
+     模拟 blackjack resumeHand 的三分支：旧档缺 key 时——
+       ① 有交易 id → 由首交易 id 派生确定性 key（跨恢复恒定）
+       ② 无交易 id → 落盘稳定迁移 key（此处以 localStorage 存档模拟落盘）
+     验收：同一份病态旧档反复恢复，退款只发生一次。 */
+  {
+    makeLS();
+    const C8 = loadCore();
+    localStorage.setItem("slot_credits", "10000");
+    const wB = new C8.Wallet("blackjack");
+    /* 旧档：无 key、无交易 id、需退本金 200（病态旧档） */
+    function deriveKey(raw, firstTxId) {
+      if (raw.roundKey) return raw.roundKey;
+      return firstTxId ? ("rkt" + firstTxId)
+                       : "rkm" + (raw.migKey || "");
+    }
+    /* 第一次恢复：生成迁移 key 并落盘（模拟 saveHand），然后 closeRound 退款 */
+    var rawDoc = { txs: [] };
+    if (!rawDoc.roundKey && !(rawDoc.txs && rawDoc.txs[0])) {
+      rawDoc.migKey = "mig-fixed-123";
+      rawDoc.roundKey = deriveKey(rawDoc, null);
+      localStorage.setItem("blackjack:hand", JSON.stringify(rawDoc));   /* 落盘 */
+    }
+    var rk1 = deriveKey(rawDoc, null);
+    var b1 = await wB.closeRound([], 200, rk1);
+    assert(b1 === 10200, "首次恢复退款一次");
+    /* 第二次恢复：从落盘存档读回同一 key（模拟崩溃后重入），不得再退 */
+    var reloaded = JSON.parse(localStorage.getItem("blackjack:hand"));
+    var rk2 = deriveKey(reloaded, null);
+    assert(rk1 === rk2, "迁移 key 跨恢复稳定（不再随机生成）");
+    var b2 = await wB.closeRound([], 200, rk2);
+    assert(b2 === 10200, "二次恢复不重复退款");
+    /* 反例：若沿用旧的"临时随机 key"，两次会不同并重复派彩 */
+    var bNaive = await wB.closeRound([], 200, "rk" + Math.random());
+    assert(bNaive === 10400, "（对照）随机 key 会重复派彩——说明旧实现确有窗口");
+    t("P1-2 旧档 roundKey 稳定迁移（反复恢复不重复退款）", true,
+      "rk1=" + rk1 + " rk2=" + rk2);
+  }
+
   /* ---------- sicbo 引擎 ---------- */
   {
     const S = C.sicbo;

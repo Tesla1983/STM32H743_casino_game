@@ -70,6 +70,19 @@ window.CasinoCore = window.CasinoCore || {};
   function uid() {
     return "w" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   }
+  /* P2-5（R5）：标签页标识存 sessionStorage——同一标签页刷新后保持不变
+     （否则每次刷新都换 id，另一标签页会把刚接管的心跳误判为"别人"）。
+     新标签页/新会话拿不到旧值则生成；sessionStorage 不可用时退回内存随机值。 */
+  function stableTabId() {
+    var KEY = "casino_tab_id";
+    try {
+      var v = sessionStorage.getItem(KEY);
+      if (v) return v;
+      v = uid();
+      sessionStorage.setItem(KEY, v);
+      return v;
+    } catch (e) { return uid(); }
+  }
   function loadNum(k, d) {
     try {
       var v = parseFloat(localStorage.getItem(k));
@@ -100,7 +113,7 @@ window.CasinoCore = window.CasinoCore || {};
     this._seedCard = opts.cardSeed;
     this.journal = loadJournal();          /* legacy 后端的内存副本（与 _st.journal 同引用） */
     this._st = null;                       /* legacy 内存状态 {credits, card, journal}，懒加载 */
-    this._tabId = uid();                   /* P2-5：会话心跳的持有者标识 */
+    this._tabId = stableTabId();           /* P2-5（R5）：会话稳定的标签页标识（sessionStorage） */
     this.backend = "pending";              /* "idb" | "legacy" */
     this._store = null;
     var self = this;
@@ -328,6 +341,94 @@ window.CasinoCore = window.CasinoCore || {};
     return this.refund(id);
   };
 
+  /* ================= P1-3（R5）：老虎机 JACKPOT 并入原子账本 =================
+   * 下注（扣款+奖池累积）、退款（退回+奖池回滚）、结算（派彩+奖池派发+登记）
+   * 各为单个 IDB 事务；legacy 后端在短租约锁内做内存态原子落盘（降级口径同其它方法）。 */
+
+  /* 老虎机下注：opt = { jpBase, jpMax, rate }。返回 {ok, txn, balance, jackpot, jpAdded} | null。 */
+  Wallet.prototype.slotBet = function (amount, opt) {
+    var self = this;
+    amount = Math.floor(amount);
+    opt = opt || {};
+    if (!(amount > 0)) return Promise.resolve(null);
+    return this.ready.then(function () {
+      if (self.backend === "idb") {
+        return self._store.slotBet(amount, self.game, opt).then(function (r) {
+          return self._afterIdb(r).then(function () { return r.ok ? r : null; });
+        });
+      }
+      return self._locked(function () {
+        self._sync();
+        var r = self._legacySlotBet(amount, opt);
+        self._notifyLegacy();
+        return r;
+      }).then(function (r) { return (r === undefined) ? null : r; });
+    });
+  };
+
+  /* 老虎机退款（含奖池回滚）：与 slotBet 成对。返回 {ok, balance, jackpot} | null。 */
+  Wallet.prototype.slotRefund = function (id) {
+    var self = this;
+    if (!id) return Promise.resolve(null);
+    return this.ready.then(function () {
+      if (self.backend === "idb") {
+        return self._store.slotRefund(id, self.game).then(function (r) {
+          return self._afterIdb(r).then(function () { return r.ok ? r : null; });
+        });
+      }
+      return self._locked(function () {
+        self._sync();
+        var r = self._legacySlotRefund(id);
+        self._notifyLegacy();
+        return r;
+      }).then(function (r) { return (r === undefined) ? null : r; });
+    });
+  };
+
+  /* 老虎机结算（含奖池派发 + 可选注金流水）：opt = { jpPay, jpBase, jackpotTarget }。
+     id 可为 null（免费转无注金流水），此时只做派彩 + 奖池派发，不做交易状态流转。
+     返回 {ok, balance, jackpot}（no-op 时 ok=false）。 */
+  Wallet.prototype.slotSettle = function (id, payout, roundKey, opt) {
+    var self = this;
+    payout = Math.max(0, Math.floor(payout || 0));
+    opt = opt || {};
+    return this.ready.then(function () {
+      if (self.backend === "idb") {
+        return self._store.slotSettle(id, payout, self.game, roundKey, opt).then(function (r) {
+          return self._afterIdb(r).then(function () { return r; });
+        });
+      }
+      return self._locked(function () {
+        self._sync();
+        var r = self._legacySlotSettle(id, payout, roundKey, opt);
+        self._notifyLegacy();
+        return r;
+      }).then(function (r) { return (r === undefined) ? null : r; });
+    });
+  };
+
+  /* 读取奖池权威值（IDB accounts.jackpot；缺失返回 null，由调用方用池底兜底）。 */
+  Wallet.prototype.jackpot = function () {
+    var self = this;
+    return this.ready.then(function () {
+      if (self.backend === "idb") return self._store.getJackpot();
+      return Promise.resolve(self._legacyEnsure().jackpot != null ? self._legacyEnsure().jackpot : null);
+    });
+  };
+
+  /* P1-3（R5）：首次迁移——账本无奖池时用 seed 播种（幂等），返回权威值。
+     legacy 后端把 seed 写入内存态（若尚未有值）。 */
+  Wallet.prototype.ensureJackpot = function (seed) {
+    var self = this;
+    seed = Math.max(0, Math.floor(seed || 0));
+    return this.ready.then(function () {
+      if (self.backend === "idb") return self._store.ensureJackpot(seed);
+      var st = self._legacyEnsure();
+      if (st.jackpot === undefined || st.jackpot === null) { st.jackpot = seed; self._commitLegacy(); }
+      return Promise.resolve(Math.max(0, Math.floor(st.jackpot)));
+    });
+  };
+
   Wallet.prototype.closeRound = function (ids, totalReturn, roundKey) {
     var self = this;
     ids = ids || [];
@@ -348,9 +449,27 @@ window.CasinoCore = window.CasinoCore || {};
     try { localStorage.setItem("slot_hb_" + this.game, JSON.stringify({ tab: this._tabId, t: Date.now() })); } catch (e) {}
   };
 
+  /* P2-5（R5）：公开心跳入口——页面在「活动状态」下定期续期（默认 4s），
+     让另一标签页的 recover 能持续识别"本游戏仍有活跃会话"。
+     返回一个停止函数；页面隐藏时也可手动停/续。 */
+  Wallet.prototype.heartbeat = function () {
+    var self = this;
+    this._touchHb();
+    if (this._hbTimer) return function () {};
+    this._hbTimer = setInterval(function () { self._touchHb(); }, 4000);
+    return function () {
+      if (self._hbTimer) { clearInterval(self._hbTimer); self._hbTimer = null; }
+    };
+  };
+
+  /* P2-5（R5）：recover 默认租约——页面不再需要每处记得传 activeWindowMs。
+     默认 12s：与页面 4s 心跳间隔 + 余量匹配（心跳丢失最多 ~12s 内仍受保护）。 */
+  var DEFAULT_ACTIVE_WINDOW_MS = 12000;
+
   Wallet.prototype.recover = function (opt) {
     var self = this;
     opt = opt || {};
+    if (opt.activeWindowMs == null) opt.activeWindowMs = DEFAULT_ACTIVE_WINDOW_MS;
     return this.ready.then(function () {
       if (self.backend === "idb") {
         return self._store.recover(opt.game, opt.minAgeMs, opt.skipIds, self._tabId,
@@ -384,6 +503,24 @@ window.CasinoCore = window.CasinoCore || {};
         });
       }
       return self._locked(function () { self._sync(); var _r = self._legacyAdjust(delta); self._notifyLegacy(); return _r; })
+          .then(function (r) { return (r === undefined) ? self.balance() : r; });
+    });
+  };
+
+  /* P1-1（R5）：幂等积分调整 → Promise<balance>。
+     settlementId 为整局结算的唯一编号；同一编号重复调用一律 no-op（不重复加钱）。
+     旧档无交易 id 的派彩走这里，即使「入账成功但结算标志未落盘」后崩溃，
+     恢复时携同一 settlementId 重放也不会重复派彩。 */
+  Wallet.prototype.adjustOnce = function (settlementId, amount, type) {
+    var self = this;
+    amount = Math.floor(amount || 0);
+    return this.ready.then(function () {
+      if (self.backend === "idb") {
+        return self._store.adjustOnce(settlementId, amount, type || "ADJUST", self.game).then(function (r) {
+          return self._afterIdb(r).then(function () { return self.balance(); });
+        });
+      }
+      return self._locked(function () { self._sync(); var _r = self._legacyAdjustOnce(settlementId, amount, type); self._notifyLegacy(); return _r; })
           .then(function (r) { return (r === undefined) ? self.balance() : r; });
     });
   };
@@ -435,12 +572,14 @@ window.CasinoCore = window.CasinoCore || {};
     if (raw && raw.v === 2 && isFinite(raw.credits)) {
       this.journal = Array.isArray(raw.journal) ? raw.journal : [];
       this._st = { credits: Math.max(0, Math.floor(raw.credits)), card: Math.max(0, Math.floor(raw.card || 0)), journal: this.journal,
-                   settlements: (raw.settlements && typeof raw.settlements === "object") ? raw.settlements : {} };
+                   settlements: (raw.settlements && typeof raw.settlements === "object") ? raw.settlements : {},
+                   /* P1-3（R5）：奖池并入 legacy 单键状态（旧档无此键则为 null，由页面池底兜底） */
+                   jackpot: (raw.jackpot === undefined || raw.jackpot === null) ? null : Math.max(0, Math.floor(raw.jackpot)) };
     } else {
       this.journal = loadJournal();
       this._st = { credits: Math.max(0, Math.floor(loadNum(this.creditsKey, 0))),
                    card: Math.max(0, Math.floor(loadNum(this.cardKey, 0))), journal: this.journal,
-                   settlements: {} };
+                   settlements: {}, jackpot: null };
     }
     return this._st;
   };
@@ -450,7 +589,7 @@ window.CasinoCore = window.CasinoCore || {};
      （页面初始化 / 其它实现直接读 slot_credits 等键仍工作）。 */
   Wallet.prototype._commitLegacy = function () {
     var st = this._legacyEnsure();
-    try { localStorage.setItem(STATE_KEY, JSON.stringify({ v: 2, credits: st.credits, card: st.card, journal: st.journal.slice(-JCAP), settlements: st.settlements || {} })); } catch (e) {}
+    try { localStorage.setItem(STATE_KEY, JSON.stringify({ v: 2, credits: st.credits, card: st.card, journal: st.journal.slice(-JCAP), settlements: st.settlements || {}, jackpot: st.jackpot })); } catch (e) {}
     save(this.creditsKey, st.credits);
     save(this.cardKey, st.card);
     saveJournal(st.journal);
@@ -623,6 +762,84 @@ window.CasinoCore = window.CasinoCore || {};
     this._commitLegacy();
     return after;
   };
+
+  /* P1-1（R5）：legacy 后端幂等调整——settlements 随单键状态持久化，同 id no-op。 */
+  Wallet.prototype._legacyAdjustOnce = function (settlementId, amount, type) {
+    var st = this._legacyEnsure();
+    st.settlements = st.settlements || {};
+    var skey = this.game + "|" + settlementId;
+    if (settlementId && st.settlements[skey] != null) return st.credits;   /* 同 id no-op */
+    var after = st.credits + amount;
+    if (after < 0) return st.credits;
+    var before = st.credits;
+    st.credits = after;
+    st.journal.push({ id: uid(), game: this.game, type: type || "ADJUST", amount: amount,
+                      before: before, after: after, status: "SETTLED", t: Date.now(), round: settlementId });
+    if (settlementId) st.settlements[skey] = { total: amount, t: Date.now(), key: settlementId };
+    this._commitLegacy();
+    return after;
+  };
+
+  /* P1-3（R5）：legacy 老虎机下注（含奖池累积，内存态一次原子落盘） */
+  Wallet.prototype._legacySlotBet = function (amount, opt) {
+    var st = this._legacyEnsure();
+    opt = opt || {};
+    var jpBase = Math.floor(opt.jpBase || 0), jpMax = Math.floor(opt.jpMax || 0), rate = +opt.rate || 0;
+    if (st.credits < amount) return { ok: false, balance: st.credits };
+    var jp0 = (st.jackpot === undefined || st.jackpot === null) ? jpBase : Math.max(jpBase, Math.floor(st.jackpot));
+    var jpAdded = Math.min(jpMax, jp0 + amount * rate) - jp0;
+    var jp1 = jp0 + jpAdded;
+    var before = st.credits, after = before - amount, id = uid(), t = Date.now();
+    st.credits = after; st.jackpot = jp1;
+    var obj = { id: id, game: this.game, type: "BET", amount: amount, before: before, after: after,
+                status: "PENDING", t: t, jpAdded: jpAdded };
+    st.journal.push(obj);
+    this._commitLegacy();
+    return { ok: true, txn: obj, balance: after, jackpot: jp1, jpAdded: jpAdded };
+  };
+
+  /* P1-3（R5）：legacy 老虎机退款（含奖池回滚） */
+  Wallet.prototype._legacySlotRefund = function (id) {
+    var st = this._legacyEnsure();
+    var e = this._lookup(id);
+    if (!e) return { ok: false, already: "missing", balance: st.credits };
+    if (this.game && e.game && e.game !== this.game) return { ok: false, already: "wrong_game", balance: st.credits };
+    if (e.status !== "PENDING") return { ok: false, already: e.status, balance: st.credits };
+    var bal = st.credits, jp0 = Math.max(0, Math.floor(st.jackpot || 0));
+    var back = Math.floor(e.jpAdded || 0), jp1 = Math.max(0, jp0 - back);
+    e.status = "REFUNDED"; e.closedAt = Date.now();
+    st.credits = bal + e.amount; st.jackpot = jp1;
+    st.journal.push({ id: id, game: this.game, type: "REFUND", amount: e.amount, before: bal,
+                      after: st.credits, status: "REFUNDED", t: Date.now() });
+    this._commitLegacy();
+    return { ok: true, balance: st.credits, jackpot: jp1 };
+  };
+
+  /* P1-3（R5）：legacy 老虎机结算（含奖池派发 + 幂等登记）；id 可为 null（免费转） */
+  Wallet.prototype._legacySlotSettle = function (id, payout, roundKey, opt) {
+    var st = this._legacyEnsure();
+    st.settlements = st.settlements || {};
+    opt = opt || {};
+    var skey = roundKey ? (this.game + "|" + roundKey) : null;
+    if (skey && st.settlements[skey] != null) return { ok: false, already: "settled", balance: st.credits };
+    var e = id ? this._lookup(id) : null;
+    if (id) {
+      if (!e) return { ok: false, already: "missing", balance: st.credits };
+      if (this.game && e.game && e.game !== this.game) return { ok: false, already: "wrong_game", balance: st.credits };
+      if (e.status !== "PENDING") return { ok: false, already: e.status, balance: st.credits };
+    }
+    var bal = st.credits, jp0 = Math.max(0, Math.floor(st.jackpot || 0)), jp1 = jp0;
+    if (opt.jackpotTarget != null) jp1 = Math.max(0, Math.floor(opt.jackpotTarget));
+    if (opt.jpPay > 0) jp1 = Math.max(0, Math.floor(opt.jpBase || 0));
+    if (e) { e.status = "SETTLED"; e.payout = payout; e.closedAt = Date.now(); }
+    st.credits = bal + payout; st.jackpot = jp1;
+    st.journal.push({ id: id || uid(), game: this.game, type: "SETTLE", amount: payout, before: bal,
+                      after: st.credits, status: "SETTLED", t: Date.now(), round: roundKey || null });
+    if (skey) st.settlements[skey] = { total: payout, t: Date.now(), jpPay: Math.floor(opt.jpPay || 0) };
+    this._commitLegacy();
+    return { ok: true, balance: st.credits, jackpot: jp1 };
+  };
+
   Wallet.prototype._legacySetTo = function (target) {
     var st = this._legacyEnsure();
     st.credits = Math.max(0, Math.floor(target));

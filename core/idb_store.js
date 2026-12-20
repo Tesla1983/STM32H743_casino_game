@@ -389,12 +389,15 @@ window.CasinoCore = window.CasinoCore || {};
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts"], "readonly");
       var acc = tx.objectStore("accounts");
-      var out = { credits: 0, card: 0, seq: 0 };
+      var out = { credits: 0, card: 0, jackpot: 0, seq: 0 };
       acc.get("credits").onsuccess = function (e) {
         out.credits = Math.max(0, Math.floor(e.target.result || 0));
       };
       acc.get("card").onsuccess = function (e) {
         out.card = Math.max(0, Math.floor(e.target.result || 0));
+      };
+      acc.get("jackpot").onsuccess = function (e) {
+        out.jackpot = (e.target.result === undefined) ? null : Math.max(0, Math.floor(e.target.result));
       };
       acc.get("seq").onsuccess = function (e) {
         out.seq = Math.max(0, Math.floor(e.target.result || 0));
@@ -404,9 +407,54 @@ window.CasinoCore = window.CasinoCore || {};
     });
   };
 
-  /* 首次运行引导：IDB 还没有余额记录时，用镜像/页面初值播种（各账户独立判断） */
-  Store.prototype.bootstrap = function (seedCredits, seedCard) {
+  /* 读取余额（IDB accounts.jackpot；缺失返回 null，由调用方用池底兜底） */
+  Store.prototype.getJackpot = function () {
     var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["accounts"], "readonly");
+      tx.objectStore("accounts").get("jackpot").onsuccess = function (e) {
+        resolve((e.target.result === undefined) ? null : Math.max(0, Math.floor(e.target.result)));
+      };
+      tx.onerror = function () { reject(tx.error || new Error("getJackpot error")); };
+    });
+  };
+
+  /* P1-3（R5）：直接设定奖池值（重置/调试注入用），单事务原子写入，返回新值 */
+  Store.prototype.setJackpot = function (value) {
+    value = Math.max(0, Math.floor(value || 0));
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["accounts"], "readwrite");
+      nextSeq(tx.objectStore("accounts"), tx);
+      tx.objectStore("accounts").put(value, "jackpot");
+      tx.oncomplete = function () { resolve(value); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("setJackpot failed")); };
+    });
+  };
+
+  /* P1-3（R5）：首次迁移——账本无奖池记录时用页面 seed 写入（幂等，已存在则不动），
+     返回最终权威值。避免"页面 localStorage 奖池"与"账本奖池"分叉。 */
+  Store.prototype.ensureJackpot = function (seed) {
+    seed = Math.max(0, Math.floor(seed || 0));
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["accounts"], "readwrite");
+      var acc = tx.objectStore("accounts");
+      var out = seed;
+      tx.objectStore("accounts").get("jackpot").onsuccess = function (e) {
+        if (e.target.result === undefined) { acc.put(seed, "jackpot"); out = seed; }
+        else { out = Math.max(0, Math.floor(e.target.result)); }
+      };
+      tx.oncomplete = function () { resolve(out); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("ensureJackpot failed")); };
+    });
+  };
+
+  /* 首次运行引导：IDB 还没有余额记录时，用镜像/页面初值播种（各账户独立判断）
+     P1-3（R5）：第三/四参 seedJackpot/seedCard 之外的 matchOpt 可选——jackpot 播种值。 */
+  Store.prototype.bootstrap = function (seedCredits, seedCard, seedJackpot) {
+    var self = this;
+    self._seedJackpot = seedJackpot;
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts"], "readwrite");
       var acc = tx.objectStore("accounts");
@@ -421,6 +469,12 @@ window.CasinoCore = window.CasinoCore || {};
       acc.get("card").onsuccess = function (e) {
         if (e.target.result === undefined && seedCard != null && isFinite(seedCard)) {
           acc.put(Math.max(0, Math.floor(seedCard)), "card");
+        }
+      };
+      /* P1-3（R5）：奖池播种（首次运行用页面初值；已存在则不动，避免覆盖权威值） */
+      acc.get("jackpot").onsuccess = function (e) {
+        if (e.target.result === undefined && self._seedJackpot != null && isFinite(self._seedJackpot)) {
+          acc.put(Math.max(0, Math.floor(self._seedJackpot)), "jackpot");
         }
       };
     });
@@ -446,6 +500,190 @@ window.CasinoCore = window.CasinoCore || {};
         acc.put(after, "credits");
         log.add({ id: uid(), game: game, type: type || "ADJUST", amount: delta, before: bal, after: after, status: "SETTLED", t: now });
         result = { ok: true, balance: after };
+      };
+    });
+  };
+
+  /* P1-1（R5）：幂等余额调整——旧档无交易 id 时也不能重复派彩。
+     事务内：查 settlements[game|settlementId] 判重 → 改余额 → 记流水 → 登记结算编号。
+     同一 settlementId 重复调用一律 no-op（返回 {ok:false, already:"settled"}）。
+     与 closeRound 的写法一致：登记与余额改动同事务，断电也不会重复入账。 */
+  Store.prototype.adjustOnce = function (settlementId, amount, type, game) {
+    amount = Math.floor(amount || 0);
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      if (!settlementId) { reject(new Error("adjustOnce: settlementId required")); return; }
+      var tx = self.db.transaction(["accounts", "log", "settlements"], "readwrite");
+      var acc = tx.objectStore("accounts"), log = tx.objectStore("log");
+      var settlements = tx.objectStore("settlements");
+      nextSeq(acc, tx);
+      var result = null;
+      tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("adjustOnce failed")); };
+      var skey = game + "|" + settlementId;
+      acc.get("credits").onsuccess = function (e) {
+        var bal = Math.max(0, Math.floor(e.target.result || 0));
+        settlements.get(skey).onsuccess = function (se) {
+          if (se.target.result) { result = { ok: false, already: "settled", balance: bal }; return; }
+          var after = bal + amount;
+          if (after < 0) { result = { ok: false, balance: bal }; return; }
+          var now = Date.now();
+          acc.put(after, "credits");
+          settlements.put({ total: amount, t: now, key: settlementId }, skey);
+          log.add({ id: uid(), game: game, type: type || "ADJUST", amount: amount, before: bal, after: after, status: "SETTLED", t: now, round: settlementId });
+          result = { ok: true, balance: after };
+        };
+      };
+    });
+  };
+
+  /* =====================================================================
+   * P1-3（R5）：JACKPOT 并入 IDB 原子账本
+   * ---------------------------------------------------------------------
+   * 奖池此前是独立 localStorage 键，与 IDB 扣款/派彩不同事务，存在两类守恒破坏：
+   *   故障 A：下注扣款 + 奖池累积后崩溃 → 钱包退款但奖池贡献留存（幽灵投注喂池）。
+   *   故障 B：奖池派发重置后崩溃、玩家派彩未入账 → 池子清空但玩家没收到钱。
+   * 下面三个方法把「扣款/退款/派彩 + 奖池累积/回滚/扣减 + 结算登记」收进单个
+   * readwrite 事务；accounts 新增 out-of-line 键 "jackpot" 存池值。
+   * ===================================================================== */
+
+  /* 老虎机下注（含奖池累积）：单事务内
+     扣 credits → 累积 jackpot（封顶 jpMax）→ 记 PENDING BET（note 记实际注入额）。
+     返回 {ok, txn, balance, jackpot, jpAdded}；jpAdded 供退款精确回滚。 */
+  Store.prototype.slotBet = function (amount, game, opt) {
+    amount = Math.floor(amount || 0);
+    opt = opt || {};
+    var jpBase = Math.floor(opt.jpBase || 0);
+    var jpMax = Math.floor(opt.jpMax || 0);
+    var rate = +opt.rate || 0;
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      if (!(amount > 0)) { resolve({ ok: false, balance: 0 }); return; }
+      var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
+      var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
+      nextSeq(acc, tx);
+      var result = null;
+      tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("slotBet failed")); };
+      acc.get("credits").onsuccess = function (e) {
+        var bal = Math.max(0, Math.floor(e.target.result || 0));
+        if (bal < amount) { result = { ok: false, balance: bal }; return; }
+        acc.get("jackpot").onsuccess = function (je) {
+          var jp0 = (je.target.result === undefined) ? jpBase : Math.max(jpBase, Math.floor(je.target.result));
+          var jpAdded = Math.min(jpMax, jp0 + amount * rate) - jp0;   /* 封顶后的实际注入量 */
+          var jp1 = jp0 + jpAdded;
+          var after = bal - amount, id = uid(), t = Date.now();
+          acc.put(after, "credits");
+          acc.put(jp1, "jackpot");
+          var obj = { id: id, game: game, type: "BET", amount: amount, before: bal, after: after,
+                      status: "PENDING", t: t, jpAdded: jpAdded };
+          putUniqueTxn(txns, obj, function () {
+            log.add({ id: obj.id, game: game, type: "BET", amount: amount, before: bal, after: after, status: "PENDING", t: t });
+          });
+          result = { ok: true, txn: obj, balance: after, jackpot: jp1, jpAdded: jpAdded };
+        };
+      };
+    });
+  };
+
+  /* 老虎机退款（含奖池回滚）：单事务内
+     tx PENDING → REFUNDED → 退回注额 → 扣回本局注入的奖池份额（不低于池底）。
+     与 slotBet 成对出现，随机源掉线作废时调用，池子绝不会白吃幽灵投注。 */
+  Store.prototype.slotRefund = function (id, game) {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
+      var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
+      nextSeq(acc, tx);
+      var result = null;
+      tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("slotRefund failed")); };
+      acc.get("credits").onsuccess = function (e) {
+        var bal = Math.max(0, Math.floor(e.target.result || 0));
+        txns.get(id).onsuccess = function (e2) {
+          var t = e2.target.result;
+          if (!t) { result = { ok: false, already: "missing", balance: bal }; return; }
+          if (game && t.game !== game) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
+          if (t.status !== "PENDING") { result = { ok: false, already: t.status, balance: bal }; return; }
+          acc.get("jackpot").onsuccess = function (je) {
+            var jp0 = (je.target.result === undefined) ? 0 : Math.max(0, Math.floor(je.target.result));
+            var back = Math.floor(t.jpAdded || 0);
+            var jp1 = Math.max(0, jp0 - back);
+            var after = bal + t.amount, now = Date.now();
+            t.status = "REFUNDED"; t.closedAt = now;
+            acc.put(after, "credits");
+            acc.put(jp1, "jackpot");
+            txns.put(t);
+            log.add({ id: id, game: t.game, type: "REFUND", amount: t.amount, before: bal, after: after, status: "REFUNDED", t: now });
+            result = { ok: true, balance: after, jackpot: jp1 };
+          };
+        };
+      };
+    });
+  };
+
+  /* 老虎机结算（含奖池派发）：单事务内
+     tx PENDING → SETTLED → 玩家派彩入账 → 奖池扣减（派发整池则重置回池底）
+     → 结算登记（settlements[game|roundKey] no-op 幂等）。
+     opt.jpPay>0 时把 jackpot 直接置为 opt.jpBase（整池派发后重置）。
+     opt.jackpotTarget 给定时写该值（must-hit 派发后亦为池底）。 */
+  Store.prototype.slotSettle = function (id, payout, game, roundKey, opt) {
+    payout = Math.max(0, Math.floor(payout || 0));
+    opt = opt || {};
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["accounts", "txns", "log", "settlements"], "readwrite");
+      var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
+      var settlements = tx.objectStore("settlements");
+      nextSeq(acc, tx);
+      var result = null;
+      tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("slotSettle failed")); };
+      var skey = roundKey ? (game + "|" + roundKey) : null;
+      acc.get("credits").onsuccess = function (e) {
+        var bal = Math.max(0, Math.floor(e.target.result || 0));
+        function doSettle() {
+          acc.get("jackpot").onsuccess = function (je) {
+            var jp0 = (je.target.result === undefined) ? 0 : Math.max(0, Math.floor(je.target.result));
+            var jp1 = (opt.jackpotTarget != null) ? Math.max(0, Math.floor(opt.jackpotTarget)) : jp0;
+            if (opt.jpPay > 0) jp1 = Math.max(0, Math.floor(opt.jpBase || 0));   /* 整池派发 → 重置池底 */
+            var after = bal + payout, now = Date.now();
+            acc.put(after, "credits");
+            if (jp1 !== jp0) acc.put(jp1, "jackpot");
+            if (skey) settlements.put({ total: payout, t: now, jpPay: Math.floor(opt.jpPay || 0) }, skey);
+            log.add({ id: id || uid(), game: game, type: "SETTLE", amount: payout, before: bal, after: after, status: "SETTLED", t: now, round: roundKey || null });
+            result = { ok: true, balance: after, jackpot: jp1 };
+          };
+        }
+        function afterNoKey() {
+          if (!id) { doSettle(); return; }   /* P1-3：免费转无注金流水（id 为空）——只做派彩+奖池 */
+          txns.get(id).onsuccess = function (e2) {
+            var t = e2.target.result;
+            if (!t) { result = { ok: false, already: "missing", balance: bal }; return; }
+            if (game && t.game !== game) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
+            if (t.status !== "PENDING") { result = { ok: false, already: t.status, balance: bal }; return; }
+            var now = Date.now();
+            t.status = "SETTLED"; t.payout = payout; t.closedAt = now;
+            txns.put(t);
+            acc.get("jackpot").onsuccess = function (je) {
+              var jp0 = (je.target.result === undefined) ? 0 : Math.max(0, Math.floor(je.target.result));
+              var jp1 = (opt.jackpotTarget != null) ? Math.max(0, Math.floor(opt.jackpotTarget)) : jp0;
+              if (opt.jpPay > 0) jp1 = Math.max(0, Math.floor(opt.jpBase || 0));
+              var after = bal + payout;
+              acc.put(after, "credits");
+              if (jp1 !== jp0) acc.put(jp1, "jackpot");
+              if (skey) settlements.put({ total: payout, t: now, jpPay: Math.floor(opt.jpPay || 0) }, skey);
+              log.add({ id: id, game: t.game, type: "SETTLE", amount: payout, before: bal, after: after, status: "SETTLED", t: now, round: roundKey || null });
+              result = { ok: true, balance: after, jackpot: jp1 };
+            };
+          };
+        }
+        if (skey) {
+          settlements.get(skey).onsuccess = function (se) {
+            if (se.target.result) { result = { ok: false, already: "settled", balance: bal }; return; }
+            afterNoKey();
+          };
+        } else { afterNoKey(); }
       };
     });
   };

@@ -20,6 +20,7 @@ window.CasinoCore = window.CasinoCore || {};
   }
 
   function eval5(cs) {
+    if (!cs || cs.length !== 5) throw new Error("eval5: need exactly 5 cards");
     var rs = cs.map(function (c) { return c.r; }).sort(function (a, b) { return b - a; });
     var flush = cs.every(function (c) { return c.s === cs[0].s; });
     var counts = {}, uniq = [];
@@ -53,15 +54,21 @@ window.CasinoCore = window.CasinoCore || {};
     return 0;
   }
 
-  /* 评估给定手牌（5/6/7 张皆可）的最佳 5 张组合 */
+  /* 评估给定手牌（5/6/7 张）的最佳 5 张组合。
+     P2-9（R5）严格校验：牌码必须合法、物理牌不得重复、张数必须 5/6/7；
+     任何异常**显式返回 null**（不再静默跳过非法牌——那会让"损坏/重复牌"算出
+     看似有效的牌型，在结算中是危险信号）。调用方对 null 已有兜底（|| [0]）。 */
   function bestOf(codes) {
-    var cs = [];
+    if (!codes || codes.length < 5 || codes.length > 7) return null;
+    var cs = [], seen = {};
     for (var k = 0; k < codes.length; k++) {
-      if (!codes[k]) continue;
-      try { cs.push(parseCard(codes[k])); } catch (e) { /* 跳过非法牌码 */ }
+      var code = codes[k];
+      if (typeof code !== "string" || !CARD_RE.test(code)) return null;   /* 非法牌码 → 拒绝 */
+      if (seen[code]) return null;                                       /* 物理牌重复 → 拒绝 */
+      seen[code] = 1;
+      cs.push(parseCard(code));
     }
     var n = cs.length;
-    if (n < 5) return null;
     var best = null;
     for (var mask = 0; mask < (1 << n); mask++) {
       var bits = 0, five = [];
