@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="zh">
+<meta charset="utf-8">
+<title>e2e harness — 真双标签页共享账本</title>
+<body>
+<pre id="out">harness ready</pre>
+<script src="../../core/idb_store.js"></script>
+<script src="../../core/wallet.js"></script>
+<script>
+/* 干净测试页：与 slot_machine.html 同源，共享 IndexedDB/localStorage，
+   但无游戏页面启动逻辑，供 e2e_tabs_smoke.mjs 在两个独立 CDP target 中并发调用。 */
+window.E2E = {
+  prepare: async function (credits, jackpot) {
+    await CasinoCore.IdbStore._resetForTest();
+    localStorage.removeItem("slot_bonus");
+    Object.keys(localStorage).forEach(function (k) {
+      if (k !== "slot_credits" && k !== "slot_jackpot") localStorage.removeItem(k);
+    });
+    localStorage.setItem("slot_credits", String(credits));
+    localStorage.setItem("slot_jackpot", String(jackpot));
+    var w = new CasinoCore.Wallet("slot");
+    await w.ready;
+    await w.setTo(credits, "E2E");
+    await w.setJackpot(jackpot);
+    return w.jackpotState();
+  },
+  claim: async function (tag) {
+    var w = new CasinoCore.Wallet("slot");
+    await w.ready;
+    var st = await w.jackpotState();
+    var paid = st.jackpot;
+    var r = await w.slotSettle(null, paid, "e2e-" + tag,
+      { jpPay: paid, jpBase: 1250000, expectedEpoch: st.jpepoch });
+    return { ok: r.ok, already: r.already || null, jp: st.jackpot, ep: st.jpepoch,
+             resultEpoch: r.jpepoch, balance: w.balance() };
+  },
+  state: async function () {
+    var w = new CasinoCore.Wallet("slot");
+    await w.ready;
+    var s = await w.jackpotState();
+    return { jackpot: s.jackpot, jpepoch: s.jpepoch, credits: w.balance() };
+  }
+};
+</script>
+</body>
+</html>
