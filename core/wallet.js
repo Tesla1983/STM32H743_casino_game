@@ -55,6 +55,21 @@ window.CasinoCore = window.CasinoCore || {};
   var PKEY_P = "slot_pend_";
   /* P2（R18）：待统计事件队列独立键（legacy 后端；IDB 后端用 winEvents 表同事务写入） */
   var QKEY_P = "slot_winq_";
+  /* P2（R21）：容量分层——legacy 流水只裁剪已终结的历史条目；
+     所有 PENDING（在途资金恢复证据）永远保留、顺序不变。 */
+  function _trimJournal(journal, cap) {
+    journal = Array.isArray(journal) ? journal : [];
+    cap = Math.max(0, Math.floor(cap || JCAP));
+    var keep = {}, settledLeft = cap;
+    for (var i = journal.length - 1; i >= 0; i--) {
+      var t = journal[i];
+      if (t && t.status === "PENDING") { keep[i] = 1; continue; }
+      if (settledLeft > 0) { keep[i] = 1; settledLeft--; }
+    }
+    var out = [];
+    for (var j = 0; j < journal.length; j++) if (keep[j]) out.push(journal[j]);
+    return out;
+  }
   function _standaloneWinEvents() {
     var out = {};
     _lsKeys(QKEY_P).forEach(function (k) {
@@ -282,11 +297,29 @@ window.CasinoCore = window.CasinoCore || {};
             var arr = (curState && Array.isArray(curState.pending)) ? curState.pending.slice() : [];
             if (Array.isArray(snap.txns)) {
               arr = snap.txns.filter(function (t) { return t && t.status === "PENDING"; });
-              /* P1（R15）：全量快照重建独立 pending 键（先清后写当前 PENDING） */
-              try {
-                _lsKeys(PKEY_P).forEach(function (k) { localStorage.removeItem(k); });
-                arr.forEach(function (t) { localStorage.setItem(PKEY_P + encodeURIComponent(t.id), JSON.stringify(t)); });
-              } catch (eSnap) { selfM._mirrorDegraded = true; }
+              /* P2（R21）：全量快照重建独立 pending 键——先写新证据，全部成功后才清理旧键；
+                 写入失败（配额等）不得先删旧 PENDING 键，否则恢复证据直接丢失。 */
+              var _wantSnap = {}, _snapOk = true;
+              arr.forEach(function (t) { if (t && t.id) _wantSnap[t.id] = JSON.stringify(t); });
+              for (var _wid in _wantSnap) {
+                try {
+                  var _wk = PKEY_P + encodeURIComponent(_wid);
+                  if (localStorage.getItem(_wk) !== _wantSnap[_wid]) localStorage.setItem(_wk, _wantSnap[_wid]);
+                } catch (eWsnap) { _snapOk = false; break; }
+              }
+              if (_snapOk) {
+                _lsKeys(PKEY_P).forEach(function (k) {
+                  var _kid = decodeURIComponent(k.slice(PKEY_P.length));
+                  if (!_wantSnap[_kid]) {
+                    try { localStorage.removeItem(k); }
+                    catch (eDsnap) { selfM._mirrorDegraded = true; }
+                  }
+                });
+              } else {
+                selfM._mirrorDegraded = true;
+                if (typeof console !== "undefined" && console.warn)
+                  console.warn("[wallet] 快照 PENDING 独立键写入失败：保留旧恢复证据并暂停新资金操作");
+              }
             } else if (snap.pendingOps) {
               var ops = snap.pendingOps;
               var _pendOk = true;
@@ -1268,6 +1301,9 @@ window.CasinoCore = window.CasinoCore || {};
      （页面初始化 / 其它实现直接读 slot_credits 等键仍工作）。 */
   Wallet.prototype._commitLegacy = function () {
     var st = this._legacyEnsure();
+    /* P2（R21）：容量分层——单键状态只保留「全部 PENDING + 最近 JCAP 条已终结流水」，
+       绝不按条数裁剪 PENDING；未确认统计事件只存独立键，不再重复写进单键 JSON。 */
+    var _trimJ = _trimJournal(st.journal, JCAP);
     /* P1（R17/R18）：事务式提交——先写独立键（settlement/pending/统计队列恢复证据），
        再写单键状态。任一步失败：按 undo 日志逆序恢复本次写入/删除的全部独立键与差分缓存，
        并逐键核对是否与提交前一致；绝不多删已有 PENDING 键，绝不留虚假完成记录。 */
@@ -1313,11 +1349,12 @@ window.CasinoCore = window.CasinoCore || {};
           _put(SKEY_P + encodeURIComponent(_k), _sv);
         }
       }
-      for (var _dk in this._ssSynced) {
-        if (!(_dk in _ss)) {
-          _del(SKEY_P + encodeURIComponent(_dk));
-        }
-      }
+      /* P2（R21）：清理已不在集合中的独立键必须扫描实际存储键（而不是只看内存差分缓存）——
+         差分缓存可能在失败回滚后被清空，否则已删除的幂等记录/队列项会被旧独立键“复活”。 */
+      _lsKeys(SKEY_P).forEach(function (k) {
+        var _sid = decodeURIComponent(k.slice(SKEY_P.length));
+        if (!(_ss && (_sid in _ss))) _del(k);
+      });
       /* P2（R18）：待统计事件队列（独立键）纳入同一事务与 undo */
       if (!this._qSynced) this._qSynced = {};
       var _qe = st.winEvents || {};
@@ -1327,14 +1364,13 @@ window.CasinoCore = window.CasinoCore || {};
           _put(QKEY_P + encodeURIComponent(_qk), _qsv);
         }
       }
-      for (var _dqk in this._qSynced) {
-        if (!(_dqk in _qe)) {
-          _del(QKEY_P + encodeURIComponent(_dqk));
-        }
-      }
+      _lsKeys(QKEY_P).forEach(function (k) {
+        var _qid = decodeURIComponent(k.slice(QKEY_P.length));
+        if (!(_qe && (_qid in _qe))) _del(k);
+      });
       var _pendIds = {};
-      for (var _i = 0; _i < st.journal.length; _i++) {
-        var _t = st.journal[_i];
+      for (var _i = 0; _i < _trimJ.length; _i++) {
+        var _t = _trimJ[_i];
         if (_t && _t.id && _t.status === "PENDING") {
           _pendIds[_t.id] = 1;
           var _ps = JSON.stringify(_t);
@@ -1355,9 +1391,8 @@ window.CasinoCore = window.CasinoCore || {};
       return false;
     }
     try {
-      localStorage.setItem(STATE_KEY, JSON.stringify({ v: 2, credits: st.credits, card: st.card, journal: st.journal.slice(-JCAP), settlements: st.settlements || {}, jackpot: st.jackpot, jpepoch: Math.max(0, Math.floor(st.jpepoch || 0)),
-        winEvents: st.winEvents || {},
-        pending: (function () { var p = []; for (var i = 0; i < st.journal.length; i++) { var t = st.journal[i]; if (t && t.status === "PENDING") p.push(t); } return p; })() }));
+      localStorage.setItem(STATE_KEY, JSON.stringify({ v: 2, credits: st.credits, card: st.card, journal: _trimJ, settlements: st.settlements || {}, jackpot: st.jackpot, jpepoch: Math.max(0, Math.floor(st.jpepoch || 0)),
+        pending: (function () { var p = []; for (var i = 0; i < _trimJ.length; i++) { var t = _trimJ[i]; if (t && t.status === "PENDING") p.push(t); } return p; })() }));
     } catch (e) {
       _rollback.call(this);
       this._mirrorDegraded = true;
@@ -1366,8 +1401,8 @@ window.CasinoCore = window.CasinoCore || {};
     }
     /* 全部成功：更新差分缓存 */
     var newPend = {};
-    for (var _pi = 0; _pi < st.journal.length; _pi++) {
-      var _pt = st.journal[_pi];
+    for (var _pi = 0; _pi < _trimJ.length; _pi++) {
+      var _pt = _trimJ[_pi];
       if (_pt && _pt.id && _pt.status === "PENDING") newPend[_pt.id] = JSON.stringify(_pt);
     }
     this._pendSynced = newPend;
@@ -1381,7 +1416,7 @@ window.CasinoCore = window.CasinoCore || {};
     this._qSynced = newQ;
     save(this.creditsKey, st.credits);
     save(this.cardKey, st.card);
-    saveJournal(st.journal);
+    saveJournal(_trimJ);
     return true;
   };
   /* 持久化失败：丢弃内存脏态（下次从存储重读旧值），与存储保持一致 */

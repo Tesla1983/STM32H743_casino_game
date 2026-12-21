@@ -1676,6 +1676,133 @@ window.runFaultTests = async function () {
       JSON.stringify({ jp1: jp73b1, jp2: jp73b2, rf: rf73b && { ok: rf73b.ok, bal: rf73b.balance }, bal: w73b.balance() }));
   }
 
+  /* ================= FI-75（R21）：容量治理第一阶段——PENDING / 未确认事件保留 ================= */
+
+  /* FI-75a legacy 容量分层：大量已终结流水 + 位于队列前部的 PENDING，提交后 PENDING 仍完整保留并可恢复 */
+  await reset();
+  {
+    localStorage.clear();
+    var settled75 = [];
+    for (var i75 = 0; i75 < 260; i75++) {
+      settled75.push({ id: "s75-" + i75, game: "slot", type: "SETTLE", amount: 1, before: 10000, after: 10000,
+                       status: "SETTLED", t: 1000 + i75 });
+    }
+    var p75a = { id: "p75-a", game: "slot", type: "BET", amount: 100, before: 10000, after: 9900, status: "PENDING", t: 1700000000100 };
+    var p75b = { id: "p75-b", game: "slot", type: "BET", amount: 200, before: 10000, after: 9800, status: "PENDING", t: 1700000000200 };
+    localStorage.setItem("slot_wallet_state", JSON.stringify({
+      v: 2, credits: 10000, card: 0, journal: [p75a, p75b].concat(settled75), settlements: {},
+      jackpot: JP_BASE, jpepoch: 1, pending: [p75a, p75b] }));
+    localStorage.setItem("slot_credits", "10000");
+    localStorage.setItem("slot_pend_" + encodeURIComponent(p75a.id), JSON.stringify(p75a));
+    localStorage.setItem("slot_pend_" + encodeURIComponent(p75b.id), JSON.stringify(p75b));
+    localStorage.setItem("slot_seed_done", "1");
+    var origOpen75 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w75 = new CC.Wallet("slot"); await w75.ready;
+    CC.IdbStore.open = origOpen75;
+    var r75 = await w75.adjustTx(100, "CAP");
+    var st75 = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    var pendInJ75 = (st75.journal || []).filter(function (t) { return t && t.status === "PENDING"; }).map(function (t) { return t.id; });
+    var settledInJ75 = (st75.journal || []).filter(function (t) { return t && t.status !== "PENDING"; }).length;
+    var pkeys75 = Object.keys(localStorage).filter(function (k) { return k.indexOf("slot_pend_") === 0; }).length;
+    t("FI-75a legacy 容量分层：state.journal 保留全部 PENDING + 最多 JCAP 条历史，PENDING 独立键完整",
+      r75 && r75.ok === true && r75.balance === 10100 && pendInJ75.length === 2 &&
+      pendInJ75.indexOf("p75-a") >= 0 && pendInJ75.indexOf("p75-b") >= 0 &&
+      settledInJ75 === 200 && (st75.pending || []).length === 2 && pkeys75 === 2 &&
+      (st75.journal || []).length === 202,
+      JSON.stringify({ r: r75, pendJ: pendInJ75, settledJ: settledInJ75, pend: (st75.pending || []).length, keys: pkeys75 }));
+    var origOpen75b = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w75b = new CC.Wallet("slot"); await w75b.ready;
+    CC.IdbStore.open = origOpen75b;
+    var rr75 = await w75b.recoverTx({ game: "slot", minAgeMs: 0 });
+    t("FI-75a2 重载后 2 笔 PENDING 全部恢复退款（余额 10400），PENDING 键清空",
+      rr75 && rr75.ok === true && rr75.count === 2 && rr75.balance === 10400 &&
+      w75b.balance() === 10400 &&
+      Object.keys(localStorage).filter(function (k) { return k.indexOf("slot_pend_") === 0; }).length === 0,
+      JSON.stringify({ rr: rr75 && { ok: rr75.ok, count: rr75.count, bal: rr75.balance }, bal: w75b.balance() }));
+  }
+
+  /* FI-75b 快照重建 PENDING 独立键时配额失败：不得先删旧证据 */
+  await reset();
+  {
+    var w75c = new CC.Wallet("slot"); await w75c.ready;
+    var oldRec75 = { id: "old75", game: "slot", type: "BET", amount: 50, before: 100, after: 50, status: "PENDING", t: 1 };
+    localStorage.setItem("slot_pend_old75", JSON.stringify(oldRec75));
+    var origSet75 = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k).indexOf("slot_pend_") === 0) throw new DOMException("QuotaExceededError");
+      return origSet75.apply(this, arguments);
+    };
+    w75c._mirrorFrom({ credits: 123, seq: 999999,
+      txns: [{ id: "new75", game: "slot", type: "BET", amount: 10, before: 123, after: 113, status: "PENDING", t: 2 }] });
+    Storage.prototype.setItem = origSet75;
+    var old75 = localStorage.getItem("slot_pend_old75");
+    var new75 = localStorage.getItem("slot_pend_new75");
+    t("FI-75b 快照重建 PENDING 键配额失败：保留旧 PENDING 证据、不产生半截新键、标记降级",
+      old75 !== null && new75 === null && w75c._mirrorDegraded === true,
+      JSON.stringify({ oldKept: old75 !== null, newWritten: new75 !== null, deg: w75c._mirrorDegraded }));
+  }
+
+  /* FI-75c legacy 未确认统计事件只存独立键（不重复塞进单键状态）；ack 提交失败不丢队列项 */
+  await reset();
+  {
+    localStorage.clear();
+    localStorage.setItem("slot_wallet_state", JSON.stringify({
+      v: 2, credits: 50000, card: 0, journal: [], settlements: {}, jackpot: JP_BASE, jpepoch: 1 }));
+    localStorage.setItem("slot_credits", "50000");
+    localStorage.setItem("slot_seed_done", "1");
+    var origOpen75c = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w75d = new CC.Wallet("slot"); await w75d.ready;
+    CC.IdbStore.open = origOpen75c;
+    for (var j75 = 0; j75 < 30; j75++) {
+      var tj75 = await w75d.bet(10);
+      await w75d.settleTx(tj75, 20);
+    }
+    var st75d = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    var qkeys75 = Object.keys(localStorage).filter(function (k) { return k.indexOf("slot_winq_") === 0; });
+    var q75 = await w75d.listWinEvents(0);
+    t("FI-75c legacy 未确认统计事件仅存独立键（30 条），不重复写进单键状态",
+      qkeys75.length === 30 && q75.length === 30 && !("winEvents" in st75d) &&
+      (st75d.journal || []).length <= 200,
+      JSON.stringify({ keys: qkeys75.length, q: q75.length, stateHasWinEvents: ("winEvents" in st75d), jlen: (st75d.journal || []).length }));
+    var firstEv75 = q75[0].id;
+    var origSet75c = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k) === "slot_wallet_state") throw new DOMException("QuotaExceededError");
+      return origSet75c.apply(this, arguments);
+    };
+    var ackFail75 = await w75d.ackWinEvent(firstEv75);
+    Storage.prototype.setItem = origSet75c;
+    var keyAfterFail = localStorage.getItem("slot_winq_" + encodeURIComponent(firstEv75));
+    var q75b = await w75d.listWinEvents(0);
+    var ackOk75 = await w75d.ackWinEvent(firstEv75);
+    var keyAfterOk = localStorage.getItem("slot_winq_" + encodeURIComponent(firstEv75));
+    var q75c = await w75d.listWinEvents(0);
+    t("FI-75c2 ack 持久化失败保留队列项（30）；成功后仅移除该项（29）",
+      ackFail75 === false && keyAfterFail !== null && q75b.length === 30 &&
+      ackOk75 === true && keyAfterOk === null && q75c.length === 29,
+      JSON.stringify({ fail: ackFail75, failType: typeof ackFail75, kept: keyAfterFail !== null, qAfterFail: q75b.length, ok: ackOk75, keyOk: keyAfterOk === null, qAfterOk: q75c.length }));
+  }
+
+  /* FI-75d IDB 未确认统计事件不按数量裁剪，仅 ack 精确移除 */
+  await reset();
+  {
+    var w75e = new CC.Wallet("slot"); await w75e.ready;
+    await w75e.setTo(50000, "TOPUP");
+    for (var k75 = 0; k75 < 25; k75++) {
+      var tk75 = await w75e.bet(10);
+      await w75e.settleTx(tk75, 20);
+    }
+    var q75d = await w75e.listWinEvents(0);
+    var ackOne75 = await w75e.ackWinEvent(q75d[0].id);
+    var q75e = await w75e.listWinEvents(0);
+    t("FI-75d IDB 未确认统计事件完整保留（25 条），ack 一条后剩 24 条",
+      q75d.length === 25 && ackOne75 === true && q75e.length === 24,
+      JSON.stringify({ before: q75d.length, ack: ackOne75, after: q75e.length }));
+  }
+
   unpatchAll();
 
   var dom = document.getElementById("out");
