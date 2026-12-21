@@ -227,6 +227,73 @@ window.CasinoCore = window.CasinoCore || {};
   function _SS() {
     return (typeof window !== "undefined" && window.CasinoCore && window.CasinoCore.SealSegments) || null;
   }
+  /* ================= R31：封存段包「真实性认证」（Ed25519）——legacy 适配层 =================
+   * 完整性（hash128）任何人都能重算；真实性必须靠签名。设备密钥（seed）与信任锚（固定对端公钥）
+   * 存于本机 localStorage：密钥缺失时按需生成（无 CSPRNG 则拒绝，绝不退回弱随机）；记录损坏时
+   * fail-closed（不静默换新密钥，否则旧包会莫名变 untrusted 且掩盖篡改）。 */
+  var SEALAUTH_KEY = "slot_sealauth_key";
+  var SEALAUTH_TRUST = "slot_sealauth_trust";
+  function _SA() {
+    return (typeof window !== "undefined" && window.CasinoCore && window.CasinoCore.SealAuth) || null;
+  }
+  function _legacySealKeyRead() {
+    var SA = _SA();
+    if (!SA) return { ok: false, error: "auth_unavailable" };
+    var raw = null;
+    try { raw = localStorage.getItem(SEALAUTH_KEY); } catch (e) { return { ok: false, error: "key_read_failed" }; }
+    if (raw == null) return { ok: true, exists: false, key: null };
+    var o = null;
+    try { o = JSON.parse(raw); } catch (e2) { o = null; }
+    if (!o || typeof o !== "object" || o.v !== 1 || o.alg !== "ed25519" ||
+        typeof o.seed !== "string" || o.seed.length !== 64 || typeof o.pub !== "string" ||
+        SA.pubOf(o.seed) !== o.pub) {
+      return { ok: false, error: "bad_key_record" };
+    }
+    return { ok: true, exists: true, key: { seed: o.seed, pub: o.pub, keyId: SA.keyIdOf(o.pub), createdAt: o.createdAt || 0 } };
+  }
+  function _legacySealEnsureKey() {
+    var SA = _SA();
+    if (!SA) return { ok: false, error: "auth_unavailable" };
+    var r = _legacySealKeyRead();
+    if (!r.ok) return r;
+    if (r.exists) return r;
+    var seed = SA.randomSeedHex();
+    if (!seed) return { ok: false, error: "no_csprng" };
+    var pub = SA.pubOf(seed);
+    if (!pub) return { ok: false, error: "bad_seed" };
+    var rec = { v: 1, alg: "ed25519", seed: seed, pub: pub, createdAt: Date.now() };
+    var raw = JSON.stringify(rec);
+    try {
+      localStorage.setItem(SEALAUTH_KEY, raw);
+      if (localStorage.getItem(SEALAUTH_KEY) !== raw) throw new Error("readback");
+    } catch (eW) { return { ok: false, error: "key_write_failed" }; }
+    return { ok: true, exists: true, key: { seed: seed, pub: pub, keyId: SA.keyIdOf(pub), createdAt: rec.createdAt } };
+  }
+  function _legacySealTrustRead() {
+    var raw = null;
+    try { raw = localStorage.getItem(SEALAUTH_TRUST); } catch (e) { return []; }
+    if (raw == null) return [];
+    var a = null;
+    try { a = JSON.parse(raw); } catch (e2) { a = null; }
+    return Array.isArray(a) ? a.filter(function (x) { return typeof x === "string" && x.length === 64; }) : [];
+  }
+  /* 导入/外置的真实性判定：未签名 / 验签失败 / 未固定公钥一律拒绝（仅 opts 可显式放宽） */
+  function _legacySealAuthDecision(bundle, opts) {
+    var SA = _SA();
+    if (!SA) return { ok: false, error: "auth_unavailable" };
+    var a = bundle && bundle.auth;
+    if (a == null) {
+      if (opts && opts.allowUnsigned === true) return { ok: true, auth: "unsigned" };
+      return { ok: false, error: "unsigned_bundle" };
+    }
+    var v = SA.verifyAuth(bundle);
+    if (!v.ok) return { ok: false, error: "invalid_auth", errors: v.errors };
+    var own = _legacySealKeyRead();
+    if (own.ok && own.exists && own.key.pub === a.pub) return { ok: true, auth: "verified", pub: a.pub, keyId: a.keyId };
+    if (_legacySealTrustRead().indexOf(a.pub) >= 0) return { ok: true, auth: "verified", pub: a.pub, keyId: a.keyId };
+    if (opts && opts.allowUntrusted === true) return { ok: true, auth: "untrusted", pub: a.pub, keyId: a.keyId };
+    return { ok: false, error: "untrusted_key", pub: a.pub, keyId: a.keyId };
+  }
   function _normSealKind(k) { return (k === "txn" || k === "settle") ? k : null; }
   function _sealPrefixOf(kind) { return kind === "settle" ? SEALKEY_P : TSEALKEY_P; }
   function _sealChunkKeysOf(kind) { return kind === "settle" ? _sealChunkKeys() : _txnSealChunkKeys(); }
@@ -606,15 +673,27 @@ window.CasinoCore = window.CasinoCore || {};
     if (!b) return { ok: false, error: "bundle_inconsistent" };
     var vr = SS.verifyBundle(b);
     if (!vr.ok) return { ok: false, error: "bundle_verify_failed", errors: vr.errors };
+    /* R31：导出即签名（设备密钥按需生成）；opts.sign === false 可显式关闭（仅工具/兼容用） */
+    if (opts.sign !== false) {
+      var SAe = _SA();
+      if (!SAe) return { ok: false, error: "auth_unavailable" };
+      var kr = _legacySealEnsureKey();
+      if (!kr.ok) return { ok: false, error: kr.error };
+      var sg = SAe.signBundle(b, kr.key.seed, { t: Date.now() });
+      if (!sg || !sg.ok) return { ok: false, error: "sign_failed", errors: sg && sg.errors };
+      b = sg.bundle;
+    }
     return { ok: true, bundle: b };
   }
-  function _legacyOffloadSealSegments(kind, bundle) {
+  function _legacyOffloadSealSegments(kind, bundle, opts) {
     var SS = _SS();
     if (!SS) return { ok: false, error: "protocol_unavailable" };
     kind = _normSealKind(kind);
     if (!kind) return { ok: false, error: "bad_kind" };
     var vr = SS.verifyBundle(bundle);
     if (!vr.ok || vr.kind !== kind) return { ok: false, error: "invalid_bundle", errors: vr.errors };
+    var ac = _legacySealAuthDecision(bundle, opts);
+    if (!ac.ok) return { ok: false, error: ac.error, errors: ac.errors, pub: ac.pub, keyId: ac.keyId };
     var man = _sealManSync(kind);
     if (!man) return { ok: false, error: "protocol_unavailable" };
     var toOff = [], already = 0;
@@ -627,7 +706,7 @@ window.CasinoCore = window.CasinoCore || {};
       if (e.state !== "frozen") return { ok: false, error: "not_frozen", seq: s.seq };
       toOff.push(e);
     }
-    if (!toOff.length) return { ok: true, offloaded: 0, already: already, seqs: [], bundleId: bundle.bundleId };
+    if (!toOff.length) return { ok: true, offloaded: 0, already: already, seqs: [], bundleId: bundle.bundleId, auth: ac.auth, authPub: ac.pub };
     var oldRaw = null;
     try { oldRaw = localStorage.getItem(_sealManKey(kind)); } catch (e0) {}
     var now = Date.now();
@@ -643,13 +722,16 @@ window.CasinoCore = window.CasinoCore || {};
       seqs.push(+e.seq);
       try { localStorage.removeItem(_sealPrefixOf(kind) + (+e.seq - 1)); } catch (eD) {}
     });
-    return { ok: true, offloaded: toOff.length, already: already, seqs: seqs, bundleId: bundle.bundleId };
+    return { ok: true, offloaded: toOff.length, already: already, seqs: seqs, bundleId: bundle.bundleId, auth: ac.auth, authPub: ac.pub };
   }
-  function _legacyImportSealBundle(bundle) {
+  function _legacyImportSealBundle(bundle, opts) {
     var SS = _SS();
     if (!SS) return { ok: false, error: "protocol_unavailable" };
     var vr = SS.verifyBundle(bundle);
     if (!vr.ok) return { ok: false, error: "invalid_bundle", errors: vr.errors };
+    /* R31：真实性闸门（未签名/验签失败/未固定公钥一律拒绝；fail-closed） */
+    var ac = _legacySealAuthDecision(bundle, opts);
+    if (!ac.ok) return { ok: false, error: ac.error, errors: ac.errors, pub: ac.pub, keyId: ac.keyId };
     var kind = vr.kind;
     var man = _sealManSync(kind);
     if (!man) return { ok: false, error: "protocol_unavailable" };
@@ -684,7 +766,7 @@ window.CasinoCore = window.CasinoCore || {};
         plan.push({ seq: seq, src: s, entry: null, mode: "append" });
       }
     }
-    if (!plan.length) return { ok: true, imported: 0, restored: 0, added: 0, repaired: 0, skipped: skipped, kind: kind };
+    if (!plan.length) return { ok: true, imported: 0, restored: 0, added: 0, repaired: 0, skipped: skipped, kind: kind, auth: ac.auth, authPub: ac.pub };
     var oldRaw = null;
     try { oldRaw = localStorage.getItem(_sealManKey(kind)); } catch (e0) {}
     var writtenKeys = [];
@@ -756,7 +838,7 @@ window.CasinoCore = window.CasinoCore || {};
       else if (x.mode === "repair") repaired++;
       else added++;
     });
-    return { ok: true, imported: restored + added, restored: restored, added: added, repaired: repaired, skipped: skipped, kind: kind };
+    return { ok: true, imported: restored + added, restored: restored, added: added, repaired: repaired, skipped: skipped, kind: kind, auth: ac.auth, authPub: ac.pub };
   }
   var PKEY_P = "slot_pend_";
   /* P2（R18）：待统计事件队列独立键（legacy 后端；IDB 后端用 winEvents 表同事务写入） */
@@ -2972,33 +3054,123 @@ window.CasinoCore = window.CasinoCore || {};
   Wallet.prototype.verifySealBundle = function (bundle) {
     var SS = _SS();
     if (!SS) return Promise.resolve({ ok: false, errors: ["protocol_unavailable"] });
-    return Promise.resolve(SS.verifyBundle(bundle));
+    var r = SS.verifyBundle(bundle);
+    /* R31：附带真实性结论（none/valid/invalid + 签发公钥）；是否可信需对照 sealTrustedKeys()/sealIdentity() */
+    var SA = _SA();
+    if (SA) {
+      var av = SA.verifyAuth(bundle);
+      r.auth = (bundle && bundle.auth != null) ? (av.ok ? "valid" : "invalid") : "none";
+      if (av.ok) { r.authPub = av.pub; r.authKeyId = av.keyId; }
+      else if (av.present) { r.authErrors = av.errors; }
+    }
+    return Promise.resolve(r);
   };
-  Wallet.prototype.importSealBundle = function (bundle) {
+  Wallet.prototype.importSealBundle = function (bundle, opts) {
     var self = this;
+    opts = opts || {};
     return this.ready.then(function () {
       if (self.backend === "idb" && self._store && self._store.importSealBundle) {
-        return self._store.importSealBundle(bundle).catch(function () { return { ok: false, error: "store_error" }; });
+        return self._store.importSealBundle(bundle, opts).catch(function () { return { ok: false, error: "store_error" }; });
       }
       if (self.backend === "blocked") return { ok: false, error: "idb_blocked" };
-      return self._locked(function () { return _legacyImportSealBundle(bundle); }).then(function (r) {
+      return self._locked(function () { return _legacyImportSealBundle(bundle, opts); }).then(function (r) {
         return r || { ok: false, error: "lock_failed" };
       });
     }).catch(function () { return { ok: false, error: "import_failed" }; });
   };
-  Wallet.prototype.offloadSealSegments = function (kind, bundle) {
+  Wallet.prototype.offloadSealSegments = function (kind, bundle, opts) {
     var self = this;
+    opts = opts || {};
     kind = _normSealKind(kind);
     if (!kind) return Promise.resolve({ ok: false, error: "bad_kind" });
     return this.ready.then(function () {
       if (self.backend === "idb" && self._store && self._store.offloadSealSegments) {
-        return self._store.offloadSealSegments(kind, bundle).catch(function () { return { ok: false, error: "store_error" }; });
+        return self._store.offloadSealSegments(kind, bundle, opts).catch(function () { return { ok: false, error: "store_error" }; });
       }
       if (self.backend === "blocked") return { ok: false, error: "idb_blocked" };
-      return self._locked(function () { return _legacyOffloadSealSegments(kind, bundle); }).then(function (r) {
+      return self._locked(function () { return _legacyOffloadSealSegments(kind, bundle, opts); }).then(function (r) {
         return r || { ok: false, error: "lock_failed" };
       });
     }).catch(function () { return { ok: false, error: "offload_failed" }; });
+  };
+  /* ================= R31：段包真实性（Ed25519）公开接口 =================
+   * sealIdentity()           → {ok, pub, keyId, createdAt, backend}（按需生成设备密钥）
+   * sealTrustKey(pub,label)  → {ok, trusted, keyId}：固定对端公钥（带外核对后登记）
+   * sealTrustedKeys()        → {ok, keys:[pub...]}
+   * sealSignBundle(bundle)   → {ok, bundle}：用设备密钥为已构造的段包签名（先验完整性） */
+  Wallet.prototype._sealSeedOf = function () {
+    var self = this;
+    return this.ready.then(function () {
+      if (self.backend === "idb" && self._store && self._store.sealIdentity) {
+        return self._store.sealIdentity().then(function (r) {
+          return (r && r.ok && r.key) ? { ok: true, seed: r.key.seed, pub: r.key.pub }
+            : (r || { ok: false, error: "identity_failed" });
+        });
+      }
+      if (self.backend === "blocked") return { ok: false, error: "idb_blocked" };
+      return self._locked(function () {
+        var kr = _legacySealEnsureKey();
+        return kr.ok ? { ok: true, seed: kr.key.seed, pub: kr.key.pub } : kr;
+      }).then(function (r) { return r || { ok: false, error: "lock_failed" }; });
+    }).catch(function () { return { ok: false, error: "identity_failed" }; });
+  };
+  Wallet.prototype.sealIdentity = function () {
+    var self = this;
+    var SA = _SA();
+    if (!SA) return Promise.resolve({ ok: false, error: "auth_unavailable" });
+    return this._sealSeedOf().then(function (r) {
+      if (!r || !r.ok) return r || { ok: false, error: "identity_failed" };
+      return { ok: true, pub: r.pub, keyId: SA.keyIdOf(r.pub), backend: self.backend || "legacy" };
+    });
+  };
+  Wallet.prototype.sealTrustKey = function (pub, label) {
+    var self = this;
+    var SA = _SA();
+    if (!SA || typeof pub !== "string" || pub.length !== 64 || !SA.isHex(pub)) {
+      return Promise.resolve({ ok: false, error: "bad_pub" });
+    }
+    return this.ready.then(function () {
+      if (self.backend === "idb" && self._store && self._store.sealTrustKey) {
+        return self._store.sealTrustKey(pub, label).catch(function () { return { ok: false, error: "store_error" }; });
+      }
+      if (self.backend === "blocked") return { ok: false, error: "idb_blocked" };
+      return self._locked(function () {
+        var list = _legacySealTrustRead();
+        if (list.indexOf(pub) < 0) list.push(pub);
+        var raw = JSON.stringify(list);
+        try {
+          localStorage.setItem(SEALAUTH_TRUST, raw);
+          if (localStorage.getItem(SEALAUTH_TRUST) !== raw) throw new Error("readback");
+        } catch (e) { return { ok: false, error: "trust_write_failed" }; }
+        return { ok: true, trusted: list.length, keyId: SA.keyIdOf(pub) };
+      }).then(function (r) { return r || { ok: false, error: "lock_failed" }; });
+    }).catch(function () { return { ok: false, error: "trust_failed" }; });
+  };
+  Wallet.prototype.sealTrustedKeys = function () {
+    var self = this;
+    return this.ready.then(function () {
+      if (self.backend === "idb" && self._store && self._store.sealTrustedKeys) {
+        return self._store.sealTrustedKeys().then(function (list) { return { ok: true, keys: list || [] }; });
+      }
+      if (self.backend === "blocked") return { ok: false, error: "idb_blocked" };
+      return { ok: true, keys: _legacySealTrustRead() };
+    }).catch(function () { return { ok: false, error: "trust_failed" }; });
+  };
+  Wallet.prototype.sealSignBundle = function (bundle) {
+    var self = this;
+    var SS = _SS(), SA = _SA();
+    if (!SS || !SA) return Promise.resolve({ ok: false, error: "auth_unavailable" });
+    var clean = null;
+    try { clean = JSON.parse(JSON.stringify(bundle)); } catch (e) { return Promise.resolve({ ok: false, error: "bad_bundle" }); }
+    if (clean && typeof clean === "object") delete clean.auth;
+    var vr = SS.verifyBundle(clean);
+    if (!vr.ok) return Promise.resolve({ ok: false, error: "invalid_bundle", errors: vr.errors });
+    return this._sealSeedOf().then(function (k) {
+      if (!k || !k.ok) return { ok: false, error: (k && k.error) || "identity_failed" };
+      var sg = SA.signBundle(clean, k.seed, { t: Date.now() });
+      if (!sg || !sg.ok) return { ok: false, error: "sign_failed", errors: sg && sg.errors };
+      return { ok: true, bundle: sg.bundle };
+    }).catch(function () { return { ok: false, error: "sign_failed" }; });
   };
 
   /* P2（R26）：冷表容量观测（IDB 四表计数；legacy 冷流水/归档结算/封存计数） */

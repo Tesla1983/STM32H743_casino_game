@@ -22,6 +22,8 @@ jobs:
         run: bash tools/verify/ci_runner.sh "百家乐引擎单测" node tools/verify/baccarat_engine.test.js
       - name: 五游戏公平性理论模型（蒙特卡洛 vs 解析理论，含老虎机完整免费转链 RTP）
         run: bash tools/verify/ci_runner.sh "公平性理论模型" node tools/verify/fairness.test.js
+      - name: 段包真实性（Ed25519 / RFC 8032 互操作与段包验签）
+        run: bash tools/verify/ci_runner.sh "段包真实性" node tools/verify/seal_auth.test.js
       - name: 五页 JS 语法 + 引擎/核心模块（含 slot_round_engine）
         run: bash tools/verify/ci_runner.sh "五页 JS 语法" python3 tools/verify/js_syntax_check.py
       - name: 浏览器冒烟（五页加载 + 骰宝钱包闭环，Chrome headless）

@@ -50,6 +50,11 @@ window.CasinoCore = window.CasinoCore || {};
   var BLOOM_ALIGN = 32;
   var MAX_CAP = 4096;              /* 协议允许的单段容量上限 */
 
+  /* R31：真实性认证模块（Ed25519）——完整性用 hash128，真实性用签名；缺失时按 auth_unavailable 处理（fail-closed） */
+  function sealAuthMod() {
+    return (typeof window !== "undefined" && window.CasinoCore && window.CasinoCore.SealAuth) || null;
+  }
+
   /* 128-bit 确定性指纹（与 wallet.js / idb_store.js 的 settleHash 完全一致） */
   function hash128(s) {
     s = String(s);
@@ -651,7 +656,27 @@ window.CasinoCore = window.CasinoCore || {};
       })
     };
     if (hash128(bundleCanonical(norm)) !== b.bundleDigest) errors.push("bundle_digest");
+    /* R31：真实性认证。auth 不纳入 bundleDigest（否则签名会递归依赖自身），但一旦存在就必须
+       结构合法且验签通过——hash128 可被任何人重算，只有 Ed25519 签名能证明「谁签的」。
+       注意：验签通过 ≠ 可信，信任锚（本机密钥/已固定公钥）由钱包层在导入/外置时判定。 */
+    if (b.auth != null) {
+      var SA0 = sealAuthMod();
+      if (!SA0) errors.push("auth_unavailable");
+      else {
+        var av = SA0.verifyAuth(b);
+        if (!av.ok) {
+          var ae = av.errors || ["bad"];
+          for (var ai = 0; ai < ae.length; ai++) errors.push("auth_" + ae[ai]);
+        }
+      }
+    }
     return { ok: errors.length === 0, errors: errors, kind: kind, fromSeq: firstSeq, toSeq: lastSeq, count: total };
+  }
+  /* R31：段包真实性（验签只证明来源公钥；可信判定由调用方按信任锚完成） */
+  function verifyBundleAuth(b) {
+    var SA = sealAuthMod();
+    if (!SA) return { ok: false, errors: ["auth_unavailable"], present: !!(b && b.auth) };
+    return SA.verifyAuth(b);
   }
   /* 外置段并集布隆（兼容工具，禁止用于资金判定——请用 offloadedHit 逐段查询） */
   function offloadedBloom(man) {
@@ -759,6 +784,7 @@ window.CasinoCore = window.CasinoCore || {};
     openSegment: openSegment,
     verifyManifest: verifyManifest,
     makeBundle: makeBundle,
-    verifyBundle: verifyBundle
+    verifyBundle: verifyBundle,
+    verifyBundleAuth: verifyBundleAuth
   };
 })();

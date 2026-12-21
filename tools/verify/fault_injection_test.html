@@ -4,6 +4,7 @@
 <title>casino — 故障注入矩阵（崩溃模拟）</title>
 <body>
 <pre id="out">running...</pre>
+<script src="../../core/seal_auth.js"></script>
 <script src="../../core/seal_segments.js"></script>
 <script src="../../core/idb_store.js"></script>
 <script src="../../core/wallet.js"></script>
@@ -3533,6 +3534,268 @@ window.runFaultTests = async function () {
                        good: adjGood85e && { ok: adjGood85e.ok },
                        noRoot: adjNoRoot85e && { ok: adjNoRoot85e.ok, a: adjNoRoot85e.already },
                        bal: [balE0, balE1, balE2, balE3] }));
+  }
+
+
+  /* ================= FI-86（R31）：段包真实性认证（Ed25519）——签名/验签/信任锚/fail-closed 闸门 =================
+     hash128 只保完整性（任何人都能重算）；Ed25519 签名证明「谁签的」，信任锚（本机密钥/固定公钥）决定「是否可信」。 */
+  var SA86 = CC.SealAuth, SS86 = CC.SealSegments;
+  var _ATTACK_SEED86 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+  function _clone86(o) { return JSON.parse(JSON.stringify(o)); }
+  function _hasErr86(errs, tok) {
+    return !!(errs || []).some(function (x) { return String(x).indexOf(tok) === 0 || String(x) === tok; });
+  }
+  /* 「攻击者自洽」伪造包：全新记录 + 重算摘要/链/包摘要（完整性全绿），可用任意密钥签名 */
+  function _forge86(tag, signSeed) {
+    var m = SS86.newManifest("txn", 8);
+    var r = {};
+    for (var i = 0; i < 4; i++) r[SS86.hash128(tag + "-fake-" + i)] = { status: "SETTLED", amount: 777, t: 1 + i };
+    SS86.freezeSegment(m, 1, r, { createdAt: 1, frozenAt: 2 });
+    var b = SS86.makeBundle(m, [{ seq: 1, records: r, createdAt: 1, frozenAt: 2 }]);
+    if (signSeed) b = SA86.signBundle(b, signSeed, { t: 123 }).bundle;
+    return b;
+  }
+
+  /* FI-86a：设备身份与导出即签名（legacy + IDB）：密钥持久稳定、auth 不入 bundleDigest、外部仅凭公钥可验 */
+  await reset();
+  {
+    _setupLegacy78(10000);
+    var w86aL = await _openLegacy78();
+    var id86a1 = await w86aL.sealIdentity();
+    var id86a2 = await w86aL.sealIdentity();
+    var keyRec86aL = JSON.parse(localStorage.getItem("slot_sealauth_key") || "null");
+    var tx86aL = await w86aL.bet(100);
+    var stl86aL = await w86aL.settleTx(tx86aL, 150);
+    await _pushOutOfHot78(tx86aL.id);
+    await w86aL.archiveHistory({ coldCap: 3, txnSealChunkMax: 5 });
+    var exp86aL = await w86aL.exportSealBundle("txn", {});
+    var vr86aL = exp86aL && exp86aL.bundle ? await w86aL.verifySealBundle(exp86aL.bundle) : { ok: false };
+    var av86aL = exp86aL && exp86aL.bundle ? SS86.verifyBundleAuth(exp86aL.bundle) : { ok: false };
+    var ext86aL = !!(exp86aL && exp86aL.bundle && exp86aL.bundle.auth &&
+      id86a1 && id86a1.ok === true &&
+      SA86.verifyMessage(id86a1.pub, SA86.authMessage(exp86aL.bundle), exp86aL.bundle.auth.sig) === true);
+    var vr86aLc = exp86aL && exp86aL.bundle ? await w86aL.verifySealBundle(_clone86(exp86aL.bundle)) : { ok: false };
+
+    await reset();
+    var w86aI = new CC.Wallet("slot"); await w86aI.ready;
+    await w86aI.setTo(10000, "TOPUP");
+    for (var i86a = 0; i86a < 3; i86a++) {
+      var bt86aI = await w86aI.bet(100);
+      await w86aI.settleTx(bt86aI, 150);
+      await _sleep83(4);
+    }
+    var st86aI = await CC.IdbStore.open();
+    await st86aI.archiveHistory({ txnBefore: Date.now() + 100000, settleBefore: Date.now() + 100000,
+      logKeep: 4, logArchiveCap: 100, txnArchiveCap: 1, settleArchiveCap: 50 });
+    var id86aI = await w86aI.sealIdentity();
+    var exp86aI = await w86aI.exportSealBundle("txn", {});
+    var vr86aI = exp86aI && exp86aI.bundle ? await w86aI.verifySealBundle(exp86aI.bundle) : { ok: false };
+    var devRec86aI = await _rawGet84(st86aI, "sealAuth", "device");
+    var w86aI2 = new CC.Wallet("slot"); await w86aI2.ready;
+    var id86aI2 = await w86aI2.sealIdentity();
+    var b86aIdb = exp86aI && exp86aI.bundle ? exp86aI.bundle : {};
+    t("FI-86a 设备身份/导出即签名（legacy+IDB）：密钥持久稳定、导出包带 Ed25519 签名且外部仅凭公钥可验（auth 不入 bundleDigest）",
+      id86a1 && id86a1.ok === true && typeof id86a1.pub === "string" && id86a1.pub.length === 64 &&
+      id86a1.keyId === SA86.keyIdOf(id86a1.pub) &&
+      id86a2 && id86a2.ok === true && id86a2.pub === id86a1.pub &&
+      keyRec86aL && keyRec86aL.pub === id86a1.pub && keyRec86aL.alg === "ed25519" &&
+      stl86aL && stl86aL.ok === true && exp86aL && exp86aL.ok === true &&
+      exp86aL.bundle.auth && exp86aL.bundle.auth.alg === "ed25519" && exp86aL.bundle.auth.v === 1 &&
+      exp86aL.bundle.auth.pub === id86a1.pub && exp86aL.bundle.auth.keyId === id86a1.keyId &&
+      vr86aL && vr86aL.ok === true && vr86aL.auth === "valid" && vr86aL.authPub === id86a1.pub &&
+      av86aL && av86aL.ok === true && ext86aL === true &&
+      vr86aLc && vr86aLc.ok === true && vr86aLc.auth === "valid" &&
+      id86aI && id86aI.ok === true && exp86aI && exp86aI.ok === true &&
+      b86aIdb.auth && b86aIdb.auth.pub === id86aI.pub && vr86aI && vr86aI.ok === true && vr86aI.auth === "valid" &&
+      devRec86aI && devRec86aI.pub === id86aI.pub &&
+      id86aI2 && id86aI2.ok === true && id86aI2.pub === id86aI.pub,
+      JSON.stringify({ leg: { id: id86a1 && id86a1.pub && id86a1.pub.slice(0, 12), auth: exp86aL && exp86aL.ok, vr: vr86aL && vr86aL.auth, ext: ext86aL },
+                       idb: { id: id86aI && id86aI.pub && id86aI.pub.slice(0, 12), vr: vr86aI && vr86aI.auth, same: !!(id86aI2 && id86a1 && id86aI2.pub === id86aI.pub) } }));
+  }
+
+  /* FI-86b：真实性闸门（IDB）——未签名/篡改签名/篡改记录一律拒收；allowUnsigned 才放宽；补签可用 */
+  await reset();
+  {
+    var w86b = new CC.Wallet("slot"); await w86b.ready;
+    await w86b.setTo(10000, "TOPUP");
+    for (var i86b = 0; i86b < 3; i86b++) {
+      var bt86b = await w86b.bet(100);
+      await w86b.settleTx(bt86b, 150);
+      await _sleep83(4);
+    }
+    var st86b = await CC.IdbStore.open();
+    await st86b.archiveHistory({ txnBefore: Date.now() + 100000, settleBefore: Date.now() + 100000,
+      logKeep: 4, logArchiveCap: 100, txnArchiveCap: 1, settleArchiveCap: 50 });
+    var id86b = await w86b.sealIdentity();
+    var exp86b = await w86b.exportSealBundle("txn", {});
+    var b86b = exp86b.bundle;
+    /* 1) 未签名包：完整性通过（auth none），但默认拒收 */
+    var un86b = _clone86(b86b); delete un86b.auth;
+    var vrUn86b = await w86b.verifySealBundle(un86b);
+    var impUn86b = await w86b.importSealBundle(un86b);
+    var impUnAl86b = await w86b.importSealBundle(un86b, { allowUnsigned: true });
+    /* 2) 未签名包默认也不能用于外置（删本地记录是破坏性动作）；显式放宽后可外置，再用已签名包恢复 */
+    var offUn86b = await w86b.offloadSealSegments("txn", un86b);
+    var offUnAl86b = await w86b.offloadSealSegments("txn", un86b, { allowUnsigned: true });
+    var impBack86b = await w86b.importSealBundle(b86b);
+    /* 3) 篡改签名 / 篡改记录 */
+    var badSig86b = _clone86(b86b);
+    badSig86b.auth.sig = (badSig86b.auth.sig.charAt(0) === "0" ? "1" : "0") + badSig86b.auth.sig.slice(1);
+    var vrBadSig86b = await w86b.verifySealBundle(badSig86b);
+    var impBadSig86b = await w86b.importSealBundle(badSig86b);
+    var badRec86b = _clone86(b86b);
+    var k86b = Object.keys(badRec86b.segments[0].records)[0];
+    badRec86b.segments[0].records[k86b].amount = 99999;
+    var vrBadRec86b = await w86b.verifySealBundle(badRec86b);
+    var impBadRec86b = await w86b.importSealBundle(badRec86b);
+    /* 4) sealSignBundle：未签名包可补签为有效签名；篡改包拒绝签 */
+    var ss86b = await w86b.sealSignBundle(un86b);
+    var vrSs86b = ss86b && ss86b.ok ? await w86b.verifySealBundle(ss86b.bundle) : { ok: false };
+    var ssBad86b = await w86b.sealSignBundle(badRec86b);
+    t("FI-86b 真实性闸门（IDB）：未签名=unsigned_bundle、篡改签名/记录=invalid_bundle（fail-closed）；allowUnsigned 显式放宽后外置/恢复；sealSignBundle 可补签",
+      vrUn86b && vrUn86b.ok === true && vrUn86b.auth === "none" &&
+      impUn86b && impUn86b.ok === false && impUn86b.error === "unsigned_bundle" &&
+      impUnAl86b && impUnAl86b.ok === true && impUnAl86b.auth === "unsigned" &&
+      offUn86b && offUn86b.ok === false && offUn86b.error === "unsigned_bundle" &&
+      offUnAl86b && offUnAl86b.ok === true && offUnAl86b.offloaded === b86b.segments.length && offUnAl86b.auth === "unsigned" &&
+      impBack86b && impBack86b.ok === true && impBack86b.auth === "verified" && impBack86b.authPub === id86b.pub &&
+      vrBadSig86b && vrBadSig86b.ok === false && _hasErr86(vrBadSig86b.errors, "auth_sig_bad") &&
+      impBadSig86b && impBadSig86b.ok === false && impBadSig86b.error === "invalid_bundle" &&
+      vrBadRec86b && vrBadRec86b.ok === false && _hasErr86(vrBadRec86b.errors, "digest@") &&
+      impBadRec86b && impBadRec86b.ok === false && impBadRec86b.error === "invalid_bundle" &&
+      ss86b && ss86b.ok === true && vrSs86b && vrSs86b.ok === true && vrSs86b.auth === "valid" && vrSs86b.authPub === id86b.pub &&
+      ssBad86b && ssBad86b.ok === false && ssBad86b.error === "invalid_bundle",
+      JSON.stringify({ un: impUn86b && impUn86b.error, unAl: impUnAl86b && impUnAl86b.auth,
+                       offUn: offUn86b && offUn86b.error, offAl: offUnAl86b && { ok: offUnAl86b.ok, n: offUnAl86b.offloaded },
+                       back: impBack86b && impBack86b.auth, badSig: vrBadSig86b && vrBadSig86b.errors,
+                       badRec: impBadRec86b && impBadRec86b.error, ss: vrSs86b && vrSs86b.auth, ssBad: ssBad86b && ssBad86b.error }));
+  }
+
+  /* FI-86b2：伪造包（攻击者自洽+自签）——完整性与验签都过，但公钥未固定 → 拒收；固定公钥后才按策略可信 */
+  await reset();
+  {
+    var w86c = new CC.Wallet("slot"); await w86c.ready;
+    var id86c = await w86c.sealIdentity();
+    var attackPub86 = SA86.pubOf(_ATTACK_SEED86);
+    var forged86b = _forge86("86b2", _ATTACK_SEED86);
+    var vrFor86b = await w86c.verifySealBundle(forged86b);
+    var impFor86b = await w86c.importSealBundle(forged86b);
+    var impForAl86b = await w86c.importSealBundle(forged86b, { allowUntrusted: true });
+    var man86c = await w86c.sealManifest("txn");
+    /* 新钱包：固定攻击者公钥后 → 视为已信任（TOFU/带外核对模型） */
+    await reset();
+    var w86d = new CC.Wallet("slot"); await w86d.ready;
+    var id86d0 = await w86d.sealIdentity();
+    var trBad86d = await w86d.sealTrustKey("zz");
+    var tr86d = await w86d.sealTrustKey(attackPub86, "attacker");
+    var tk86d = await w86d.sealTrustedKeys();
+    var impTrust86d = await w86d.importSealBundle(forged86b);
+    var id86d1 = await w86d.sealIdentity();
+    t("FI-86b2 伪造包：hash128 完整性+自签名都通过，但公钥未固定 → untrusted_key 拒收；allowUntrusted 标 untrusted；sealTrustKey 固定后 verified（且不改变本机设备密钥）",
+      vrFor86b && vrFor86b.ok === true && vrFor86b.auth === "valid" && vrFor86b.authPub === attackPub86 &&
+      impFor86b && impFor86b.ok === false && impFor86b.error === "untrusted_key" && impFor86b.pub === attackPub86 &&
+      impForAl86b && impForAl86b.ok === true && impForAl86b.auth === "untrusted" && impForAl86b.authPub === attackPub86 &&
+      man86c && Array.isArray(man86c.segments) && man86c.segments.length === 1 &&
+      man86c.segments[0].digest === forged86b.segments[0].digest &&
+      trBad86d && trBad86d.ok === false && trBad86d.error === "bad_pub" &&
+      tr86d && tr86d.ok === true && tr86d.keyId === SA86.keyIdOf(attackPub86) &&
+      tk86d && tk86d.ok === true && tk86d.keys.indexOf(attackPub86) >= 0 &&
+      impTrust86d && impTrust86d.ok === true && impTrust86d.auth === "verified" && impTrust86d.authPub === attackPub86 &&
+      id86d1 && id86d1.ok === true && id86d1.pub === id86d0.pub && id86d1.pub !== attackPub86,
+      JSON.stringify({ forVr: vrFor86b && { ok: vrFor86b.ok, auth: vrFor86b.auth }, imp: impFor86b && impFor86b.error,
+                       allow: impForAl86b && impForAl86b.auth, tr: tr86d && tr86d.ok, trusted: impTrust86d && impTrust86d.auth }));
+  }
+
+  /* FI-86c：跨设备导入需固定公钥；密钥记录损坏 fail-closed（bad_key_record，不静默换钥匙） */
+  await reset();
+  {
+    _setupLegacy78(10000);
+    var w86eA = await _openLegacy78();
+    var id86eA = await w86eA.sealIdentity();
+    var tx86e = await w86eA.bet(100);
+    await w86eA.settleTx(tx86e, 150);
+    await _pushOutOfHot78(tx86e.id);
+    await w86eA.archiveHistory({ coldCap: 3, txnSealChunkMax: 5 });
+    var exp86e = await w86eA.exportSealBundle("txn", { seqs: [1], freezeOpen: false });
+    /* 另一台设备 B（存储已清、自有密钥不同） */
+    await reset();
+    var w86eB = new CC.Wallet("slot"); await w86eB.ready;
+    var id86eB = await w86eB.sealIdentity();
+    var imp86e1 = await w86eB.importSealBundle(exp86e.bundle);
+    var pin86e = await w86eB.sealTrustKey(id86eA.pub, "deviceA");
+    var imp86e2 = await w86eB.importSealBundle(exp86e.bundle);
+    var tk86e = await w86eB.sealTrustedKeys();
+    /* IDB：设备密钥记录损坏 → fail-closed（不静默换钥匙） */
+    var st86e = await CC.IdbStore.open();
+    await _rawPut84(st86e, "sealAuth", "device", { v: 1, alg: "ed25519",
+      seed: "2222222222222222222222222222222222222222222222222222222222222222",
+      pub: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", createdAt: 1 });
+    var idBad86e = await w86eB.sealIdentity();
+    var expBad86e = await w86eB.exportSealBundle("txn", {});
+    await _rawDel84(st86e, "sealAuth", "device");
+    var idNew86e = await w86eB.sealIdentity();
+    /* legacy：同样 fail-closed */
+    _setupLegacy78(9000);
+    var w86eL = await _openLegacy78();
+    var id86eL = await w86eL.sealIdentity();
+    var tx86eL = await w86eL.bet(100);
+    await w86eL.settleTx(tx86eL, 150);
+    await _pushOutOfHot78(tx86eL.id);
+    await w86eL.archiveHistory({ coldCap: 3, txnSealChunkMax: 5 });
+    localStorage.setItem("slot_sealauth_key", JSON.stringify({ v: 1, alg: "ed25519",
+      seed: "3333333333333333333333333333333333333333333333333333333333333333",
+      pub: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", createdAt: 1 }));
+    var idBad86eL = await w86eL.sealIdentity();
+    var expBad86eL = await w86eL.exportSealBundle("txn", {});
+    localStorage.removeItem("slot_sealauth_key");
+    var idNew86eL = await w86eL.sealIdentity();
+    var expNew86eL = await w86eL.exportSealBundle("txn", {});
+    t("FI-86c 跨设备：B 未固定公钥 → untrusted_key 拒收，sealTrustKey 后 verified；密钥记录损坏 fail-closed（bad_key_record，不静默换钥匙），清除损坏记录后恢复可用",
+      exp86e && exp86e.ok === true && id86eB && id86eB.ok === true && id86eB.pub !== id86eA.pub &&
+      imp86e1 && imp86e1.ok === false && imp86e1.error === "untrusted_key" &&
+      pin86e && pin86e.ok === true && tk86e && tk86e.keys.indexOf(id86eA.pub) >= 0 &&
+      imp86e2 && imp86e2.ok === true && imp86e2.auth === "verified" && imp86e2.authPub === id86eA.pub &&
+      idBad86e && idBad86e.ok === false && idBad86e.error === "bad_key_record" &&
+      expBad86e && expBad86e.ok === false && expBad86e.error === "bad_key_record" &&
+      idNew86e && idNew86e.ok === true && idNew86e.pub !== "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" &&
+      id86eL && id86eL.ok === true &&
+      idBad86eL && idBad86eL.ok === false && idBad86eL.error === "bad_key_record" &&
+      expBad86eL && expBad86eL.ok === false && expBad86eL.error === "bad_key_record" &&
+      idNew86eL && idNew86eL.ok === true && idNew86eL.pub !== id86eL.pub &&
+      expNew86eL && expNew86eL.ok === true && expNew86eL.bundle.auth && expNew86eL.bundle.auth.pub === idNew86eL.pub,
+      JSON.stringify({ a: id86eA && id86eA.pub.slice(0, 12), b: id86eB && id86eB.pub.slice(0, 12),
+                       imp1: imp86e1 && imp86e1.error, imp2: imp86e2 && (imp86e2.auth || imp86e2.error),
+                       pin: pin86e && pin86e.ok, nTk: tk86e && tk86e.keys ? tk86e.keys.length : -1,
+                       idBad: idBad86e && idBad86e.error, expBad: expBad86e && expBad86e.error,
+                       idBadL: idBad86eL && idBad86eL.error, expBadL: expBad86eL && expBad86eL.error }));
+  }
+
+  /* FI-86d：legacy 侧真实性闸门（未签名/未固定公钥拒收；固定后 verified） */
+  await reset();
+  {
+    _setupLegacy78(50000);
+    var w86f = await _openLegacy78();
+    var id86f = await w86f.sealIdentity();
+    var forged86f = _forge86("86d", _ATTACK_SEED86);
+    var imp86fU = await w86f.importSealBundle(forged86f);
+    var imp86fUA = await w86f.importSealBundle(forged86f, { allowUntrusted: true });
+    var unsigned86f = _forge86("86d-unsigned", null);
+    var vr86fUns = await w86f.verifySealBundle(unsigned86f);
+    var imp86fUns = await w86f.importSealBundle(unsigned86f);
+    var pin86f = await w86f.sealTrustKey(SA86.pubOf(_ATTACK_SEED86), "attacker");
+    var imp86fT = await w86f.importSealBundle(forged86f);
+    var tk86f = await w86f.sealTrustedKeys();
+    var trBad86f = await w86f.sealTrustKey("not-a-pub");
+    t("FI-86d legacy 侧闸门：未固定公钥 → untrusted_key、未签名 → unsigned_bundle 均拒收；allowUntrusted 标 untrusted；sealTrustKey 固定后 verified",
+      id86f && id86f.ok === true &&
+      imp86fU && imp86fU.ok === false && imp86fU.error === "untrusted_key" &&
+      imp86fUA && imp86fUA.ok === true && imp86fUA.auth === "untrusted" &&
+      vr86fUns && vr86fUns.ok === true && vr86fUns.auth === "none" &&
+      imp86fUns && imp86fUns.ok === false && imp86fUns.error === "unsigned_bundle" &&
+      pin86f && pin86f.ok === true && tk86f && tk86f.keys.indexOf(SA86.pubOf(_ATTACK_SEED86)) >= 0 &&
+      imp86fT && imp86fT.ok === true && imp86fT.auth === "verified" &&
+      trBad86f && trBad86f.ok === false && trBad86f.error === "bad_pub",
+      JSON.stringify({ u: imp86fU && imp86fU.error, ua: imp86fUA && imp86fUA.auth, uns: imp86fUns && imp86fUns.error, tr: imp86fT && imp86fT.auth }));
   }
 
   unpatchAll();

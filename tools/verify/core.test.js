@@ -41,7 +41,7 @@ function loadCore() {
   global.window = global;               // core 模块挂在 window 上
   const fs = require("fs"), path = require("path");
   const dir = path.join(__dirname, "..", "..", "core");
-  for (const f of ["byte_queue.js", "random.js", "seal_segments.js", "wallet.js"]) {
+  for (const f of ["byte_queue.js", "random.js", "seal_auth.js", "seal_segments.js", "wallet.js"]) {
     new Function(fs.readFileSync(path.join(dir, f), "utf8")).call(global);
   }
   const eng = path.join(__dirname, "..", "..", "engines", "sicbo_engine.js");
