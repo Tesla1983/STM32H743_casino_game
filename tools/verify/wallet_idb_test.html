@@ -530,6 +530,102 @@ window.runIdbTests = async function () {
     JSON.stringify(hbRec));
   stopHb();
 
+  /* ---------- R32：身份 API 断言（IDB 后端） ---------- */
+  var SAS = CC.SealAuth, SSS = CC.SealSegments;
+  function mkBundle32(tag) {
+    var man = SSS.newManifest("txn", 3);
+    var recs = {};
+    for (var i = 0; i < 3; i++) recs[SSS.hash128(tag + "-" + i)] = { status: "SETTLED", amount: i + 1, t: 100 + i };
+    SSS.freezeSegment(man, 1, recs, { createdAt: 1, frozenAt: 2 });
+    return SSS.makeBundle(man, [{ seq: 1, records: recs, createdAt: 1, frozenAt: 2 }]);
+  }
+  var id1 = await w.sealIdentity();
+  t("R32-id1 sealIdentity 生成设备密钥并返回 pub/keyId", id1 && id1.ok === true &&
+    typeof id1.pub === "string" && id1.pub.length === 64 && id1.keyId === SAS.keyIdOf(id1.pub) &&
+    id1.backend === "idb", JSON.stringify(id1 && { k: id1.keyId, b: id1.backend }));
+  var id2 = await w.sealIdentity();
+  t("R32-id2 身份持久（两次调用同一 pub）", id2 && id2.ok === true && id2.pub === id1.pub,
+    id2 && id2.pub === id1.pub ? "same" : String(id2 && id2.pub).slice(0, 12));
+
+  /* sealSignBundle：v2 包（t/exp 签名覆盖）；verifySealBundle 附带真实性结论 */
+  var bA32 = mkBundle32("r32a");
+  var sgA32 = await w.sealSignBundle(bA32);
+  t("R32-id3 sealSignBundle 签出 v2 包（exp > t，默认 30 天）", sgA32 && sgA32.ok === true &&
+    sgA32.bundle && sgA32.bundle.auth && sgA32.bundle.auth.v === SAS.V2 &&
+    sgA32.bundle.auth.exp > sgA32.bundle.auth.t &&
+    Math.abs(sgA32.bundle.auth.exp - sgA32.bundle.auth.t - SAS.DEFAULT_EXP_MS) < 2000,
+    JSON.stringify(sgA32 && sgA32.errors || { t: sgA32 && sgA32.bundle && sgA32.bundle.auth.t, e: sgA32 && sgA32.bundle && sgA32.bundle.auth.exp }));
+  var vrA32 = await w.verifySealBundle(sgA32.bundle);
+  t("R32-id4 verifySealBundle：auth=valid、authPub=本机设备密钥", vrA32 && vrA32.ok === true &&
+    vrA32.auth === "valid" && vrA32.authPub === id1.pub && vrA32.authKeyId === id1.keyId &&
+    vrA32.authExpired !== true, JSON.stringify(vrA32 && { a: vrA32.auth, mine: vrA32.authPub === id1.pub }));
+  var cSig32 = JSON.parse(JSON.stringify(sgA32.bundle));
+  cSig32.auth.sig = (cSig32.auth.sig.charAt(0) === "0" ? "1" : "0") + cSig32.auth.sig.slice(1);
+  var vrB32 = await w.verifySealBundle(cSig32);
+  t("R32-id5 篡改签名 → auth=invalid（sig_bad）", vrB32 && vrB32.auth === "invalid" &&
+    (vrB32.authErrors || []).indexOf("sig_bad") >= 0, JSON.stringify(vrB32 && vrB32.authErrors));
+  var vrC32 = await w.verifySealBundle(bA32);
+  t("R32-id6 未签名包 auth=none", vrC32 && vrC32.ok === true && vrC32.auth === "none", String(vrC32 && vrC32.auth));
+
+  /* 过期包：验签 valid 但 authExpired=true；导入 expired_auth（fail-closed） */
+  var seedE32 = SAS.randomSeedHex();
+  var now32 = Date.now();
+  var sgE32 = SAS.signBundle(mkBundle32("r32e"), seedE32, { t: now32 - 86400000, exp: now32 - 1000 });
+  var vrE32 = await w.verifySealBundle(sgE32.bundle);
+  t("R32-id7 过期包验签仍 valid，但 authExpired=true", vrE32 && vrE32.ok === true &&
+    vrE32.auth === "valid" && vrE32.authExpired === true,
+    JSON.stringify(vrE32 && { a: vrE32.auth, x: vrE32.authExpired }));
+  var impE32 = await w.importSealBundle(sgE32.bundle);
+  t("R32-id8 过期包导入 → expired_auth（fail-closed）", impE32 && impE32.ok === false &&
+    impE32.error === "expired_auth", JSON.stringify(impE32 && { e: impE32.error }));
+
+  /* 未固定外部公钥 → untrusted_key；sealTrustKey 后 verified；信任不放宽新鲜度 */
+  var seedN32 = SAS.randomSeedHex();
+  var pubN32 = SAS.pubOf(seedN32);
+  var sgN32 = SAS.signBundle(mkBundle32("r32n"), seedN32);
+  var impN32 = await w.importSealBundle(sgN32.bundle);
+  t("R32-id9 未固定外部公钥 → untrusted_key", impN32 && impN32.ok === false &&
+    impN32.error === "untrusted_key", JSON.stringify(impN32 && { e: impN32.error }));
+  var tk32 = await w.sealTrustKey(pubN32, "r32-smoke");
+  t("R32-id10 sealTrustKey 登记并返回精确计数", tk32 && tk32.ok === true && tk32.trusted >= 1 &&
+    tk32.keyId === SAS.keyIdOf(pubN32), JSON.stringify(tk32 && { n: tk32.trusted, k: tk32.keyId }));
+  var tkL32 = await w.sealTrustedKeys();
+  t("R32-id11 sealTrustedKeys 包含已固定公钥", tkL32 && tkL32.ok === true &&
+    (tkL32.keys || []).indexOf(pubN32) >= 0, JSON.stringify(tkL32 && tkL32.keys));
+  var impN2 = await w.importSealBundle(sgN32.bundle);
+  t("R32-id12 固定后导入 → auth=verified/authPub 正确", impN2 && impN2.ok === true &&
+    impN2.auth === "verified" && impN2.authPub === pubN32,
+    JSON.stringify(impN2 && { a: impN2.auth, p: impN2.authPub === pubN32 }));
+  var sgE2 = SAS.signBundle(mkBundle32("r32e2"), seedN32, { t: now32 - 7200000, exp: now32 - 3600000 });
+  var impE2 = await w.importSealBundle(sgE2.bundle);
+  t("R32-id13 已固定公钥的过期包仍 expired_auth（信任不放宽新鲜度）", impE2 && impE2.ok === false &&
+    impE2.error === "expired_auth", JSON.stringify(impE2 && { e: impE2.error }));
+
+  /* 损坏密钥记录 fail-closed；清除后可重新生成 */
+  await new Promise(function (res) {
+    var tx = w._store.db.transaction(["sealAuth"], "readwrite");
+    tx.objectStore("sealAuth").put({ v: 9, alg: "x", seed: "00", pub: "zz" }, "device");
+    tx.oncomplete = res;
+  });
+  var idBad32 = await w.sealIdentity();
+  t("R32-id14 密钥记录损坏 → bad_key_record（不静默换钥匙）", idBad32 && idBad32.ok === false &&
+    idBad32.error === "bad_key_record", JSON.stringify(idBad32 && { e: idBad32.error }));
+  var sgBad32 = await w.sealSignBundle(mkBundle32("r32bad"));
+  t("R32-id15 损坏状态下签名被拒", sgBad32 && sgBad32.ok === false &&
+    sgBad32.error === "bad_key_record", JSON.stringify(sgBad32 && { e: sgBad32.error }));
+  await new Promise(function (res) {
+    var tx = w._store.db.transaction(["sealAuth"], "readwrite");
+    tx.objectStore("sealAuth").delete("device");
+    tx.oncomplete = res;
+  });
+  var id3 = await w.sealIdentity();
+  t("R32-id16 清除损坏记录后重新生成（新 pub）", id3 && id3.ok === true &&
+    typeof id3.pub === "string" && id3.pub !== id1.pub,
+    id3 && id3.ok ? "new=" + id3.pub.slice(0, 12) : JSON.stringify(id3));
+  var tkF32 = await w.sealTrustedKeys();
+  t("R32-id17 信任锚不受密钥重生成影响", tkF32 && tkF32.ok === true &&
+    (tkF32.keys || []).indexOf(pubN32) >= 0, JSON.stringify(tkF32 && tkF32.keys));
+
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");
   return results;

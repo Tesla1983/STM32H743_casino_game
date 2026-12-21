@@ -32,6 +32,9 @@
 #include "stm32h7xx_hal.h"            /* 只为 RCC/RNG/USART 的寄存器宏 */
 #include "rng_service.h"
 #include "./SYSTEM/usart/usart.h"     /* 本目录的垫片，语义同 vendor */
+#ifdef RNG_SIGNER
+#include "signer_service.h"           /* R32-3：段包签名器（$?PUB/$?SIG） */
+#endif
 
 #define FW_TAG        "RNGDONGLE-1.0"
 #define PCLK2_HZ      64000000u       /* 复位默认：HSI 64 MHz，APB2 分频 /1 */
@@ -211,6 +214,14 @@ int main(void)
     if (rng_service_init() == 0)
         rng_service_selfcheck(); /* 512B 启动筛查：全同/频数/游程；失败则门闩保持 0，$?RND 回 $!ERR */
 
+#ifdef RNG_SIGNER
+    /* R32-3：签名器上电初始化——校验/按需生成密钥记录（bank1 末扇区）。
+     * RNG 不健康时保持 UNAVAILABLE（$?PUB/$?SIG 回 $!ERR,SIGNER，fail-closed）。
+     * 必须在 rng_service_init/selfcheck 之后：密钥生成要用健康 RNG 的 32B 真随机。 */
+    signer_service_set_send(uart1_send_str);
+    signer_service_boot();
+#endif
+
     for (;;)
     {
         char line[USART_REC_LEN];
@@ -244,7 +255,18 @@ int main(void)
 #endif
         else
         {
-            rng_service_poll();   /* 内部会消费该行（清 g_usart_rx_sta） */
+#ifdef RNG_SIGNER
+            /* R32-3：签名器命令先行（$?PUB / $?SIG,<64hex>）；返回 0 = 非签名器命令，
+             * 落回 rng_service_poll（内部会消费该行或对未知命令计数）。 */
+            if (signer_service_poll(line, (uint16_t)len))
+            {
+                g_usart_rx_sta = 0;
+            }
+            else
+#endif
+            {
+                rng_service_poll();   /* 内部会消费该行（清 g_usart_rx_sta） */
+            }
         }
     }
 }

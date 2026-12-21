@@ -19,8 +19,14 @@ const SA = global.CasinoCore.SealAuth;
 const SS = global.CasinoCore.SealSegments;
 
 let pass = 0, fail = 0;
+function done(name) { pass++; console.log("OK   " + name); }
 function t(name, fn) {
-  try { fn(); pass++; console.log("OK   " + name); }
+  try {
+    const r = fn();
+    if (r && typeof r.then === "function") {
+      r.then(() => done(name), e => { fail++; console.log("FAIL " + name + " — " + (e && e.message)); });
+    } else done(name);
+  }
   catch (e) { fail++; console.log("FAIL " + name + " — " + (e && e.message)); }
 }
 
@@ -225,5 +231,97 @@ t("verifyBundle 对损坏的 auth 结构按 auth_unavailable/结构错误拒绝"
   assert.ok(r.errors.some(e => e.indexOf("auth_pub") === 0), r.errors.join(","));
 });
 
-console.log("\n" + pass + " 通过, " + fail + " 失败");
-process.exitCode = fail ? 1 : 0;
+/* ---------- 6) R32：有效期（auth v2） ---------- */
+t("v2：t/exp 进签名消息；signBundle 默认 30 天有效期；verifyAuth 返回 v/exp", () => {
+  const { b } = makeManifestAndBundle();
+  const seed = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+  const sg = SA.signBundle(b, seed, { t: 1000, exp: 2000 });
+  assert.strictEqual(sg.ok, true);
+  assert.strictEqual(sg.bundle.auth.v, SA.V2);
+  assert.strictEqual(sg.bundle.auth.t, 1000);
+  assert.strictEqual(sg.bundle.auth.exp, 2000);
+  const av = SA.verifyAuth(sg.bundle);
+  assert.strictEqual(av.ok, true);
+  assert.strictEqual(av.v, SA.V2);
+  assert.strictEqual(av.exp, 2000);
+  assert.strictEqual(SS.verifyBundle(sg.bundle).ok, true, "v2 包 verifyBundle 应通过");
+  /* 消息前缀 v2 且包含 t/exp：篡改 exp → 验签失败（sig_bad），而不是静默接受 */
+  const c = JSON.parse(JSON.stringify(sg.bundle));
+  c.auth.exp = 99999999;                       /* 攻击者试图延长有效期 */
+  const av2 = SA.verifyAuth(c);
+  assert.strictEqual(av2.ok, false);
+  assert.ok(av2.errors.indexOf("sig_bad") >= 0, av2.errors.join(","));
+  assert.strictEqual(SA.authExpired(c, 1500), false, "authExpired 只看 exp 与 now，不管签名");
+  assert.strictEqual(SA.authExpired(sg.bundle, 2500), true);
+  assert.strictEqual(SA.authExpired(sg.bundle, 2000), false, "exp==now 未过期");
+  assert.strictEqual(SA.authExpired(b, 9999), false, "未签名包不判过期");
+  /* exp <= t 的签发请求必须被拒绝 */
+  assert.strictEqual(SA.signBundle(b, seed, { t: 1000, exp: 1000 }).errors[0], "bad_exp");
+  assert.strictEqual(SA.signBundle(b, seed, { t: 1000, exp: 500 }).errors[0], "bad_exp");
+});
+t("v1 兼容：旧 v1 包（无 exp）verifyAuth 仍通过；缺 v 或 v=3 被拒", () => {
+  const { b } = makeManifestAndBundle();
+  const seed = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+  /* 手工构造 v1 包（R31 格式）：v1 消息不含 t/exp */
+  const v1msg = SA.MSG_PREFIX + b.kind + "|" + b.fromSeq + "|" + b.toSeq + "|" + b.bundleId + "|" + b.bundleDigest;
+  const pub = SA.pubOf(seed);
+  const c = JSON.parse(JSON.stringify(b));
+  c.auth = { alg: SA.ALG, v: 1, pub: pub, keyId: SA.keyIdOf(pub), sig: SA.signMessage(seed, v1msg), t: 42 };
+  assert.strictEqual(SA.verifyAuth(c).ok, true);
+  assert.strictEqual(SA.authExpired(c, 999999999999), false, "v1 无 exp 不判过期");
+  const bad1 = JSON.parse(JSON.stringify(c)); bad1.auth.v = 3;
+  assert.strictEqual(SA.verifyAuth(bad1).ok, false);
+  assert.ok(SA.verifyAuth(bad1).errors.indexOf("v") >= 0);
+  const bad2 = JSON.parse(JSON.stringify(c)); delete bad2.auth.v;
+  assert.strictEqual(SA.verifyAuth(bad2).ok, false);
+  const bad3 = JSON.parse(JSON.stringify(c)); bad3.auth.v = 2;   /* v1 签名冒充 v2：v2 要求 exp → 结构性拒绝 */
+  const av = SA.verifyAuth(bad3);
+  assert.strictEqual(av.ok, false);
+  assert.ok(av.errors.indexOf("exp") >= 0 || av.errors.indexOf("sig_bad") >= 0, av.errors.join(","));
+  /* 更强的伪造：补上 exp 后沿用 v1 签名 → 消息变为 v2 前缀，签名失配 → sig_bad */
+  const bad4 = JSON.parse(JSON.stringify(c)); bad4.auth.v = 2; bad4.auth.exp = 8888888888888;
+  const av4 = SA.verifyAuth(bad4);
+  assert.strictEqual(av4.ok, false);
+  assert.ok(av4.errors.indexOf("sig_bad") >= 0, av4.errors.join(","));
+});
+t("signBundleExt：外部签名器（含 Node crypto 后端）签出的 v2 包可验；非法输出 fail-closed", () => {
+  const { b } = makeManifestAndBundle();
+  const kp = nodeCrypto.generateKeyPairSync("ed25519");
+  const rawPub = Buffer.from(kp.publicKey.export({ format: "der", type: "spki" })).subarray(-32).toString("hex");
+  const signer = {
+    pub: rawPub,
+    /* R32-3 协议：签名器后端收到摘要 hex（64 字符），先 unhex 成 32B 原始字节再签
+       （与 H743 $?SIG 设备端 parse_hex64 后对 32B 签名的口径逐字节一致） */
+    sign: (msgHex) => nodeCrypto.sign(null, Buffer.from(msgHex, "hex"), kp.privateKey).toString("hex"),
+  };
+  return Promise.resolve(SA.signBundleExt(b, signer, { t: 1000 })).then(sg => {
+    assert.strictEqual(sg.ok, true, JSON.stringify(sg.errors));
+    assert.strictEqual(sg.bundle.auth.pub, rawPub);
+    const av = SA.verifyAuth(sg.bundle);
+    assert.strictEqual(av.ok, true);
+    assert.strictEqual(SS.verifyBundle(sg.bundle).ok, true);
+    /* 异步 pub getter 也要支持（H743 签名器走网络/串口） */
+    return SA.signBundleExt(b, { pub: async () => rawPub, sign: async (m) => signer.sign(m) }, { t: 1000 });
+  }).then(sg2 => {
+    assert.strictEqual(sg2.ok, true);
+    assert.strictEqual(SA.verifyAuth(sg2.bundle).ok, true);
+    /* 非法签名器输出一律 fail-closed */
+    return SA.signBundleExt(b, { pub: rawPub, sign: () => "zz" });
+  }).then(sg3 => {
+    assert.strictEqual(sg3.ok, false);
+    assert.ok(sg3.errors.indexOf("sign_failed") >= 0);
+    return SA.signBundleExt(b, { pub: "nothex", sign: () => "00".repeat(64) });
+  }).then(sg4 => {
+    assert.strictEqual(sg4.ok, false);
+    assert.ok(sg4.errors.indexOf("bad_signer_pub") >= 0);
+    return SA.signBundleExt(b, null);
+  }).then(sg5 => {
+    assert.strictEqual(sg5.ok, false);
+    assert.ok(sg5.errors.indexOf("no_signer") >= 0);
+  }).catch(e => { throw e; });
+});
+
+setTimeout(() => {
+  console.log("\n" + pass + " 通过, " + fail + " 失败");
+  process.exitCode = fail ? 1 : 0;
+}, 200);

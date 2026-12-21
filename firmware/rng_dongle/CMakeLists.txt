@@ -61,6 +61,16 @@ if(RNG_FAULT_INJECTION)
     add_compile_definitions(RNG_FAULT_INJECTION=1)
 endif()
 
+# R32-3：H743 段包签名器（Ed25519 密钥存储 + $?PUB/$?SIG 命令，私钥不出设备）。
+# 生产默认 ON；密钥烧写在 bank1 末扇区（SNB=7，0x080E0000），损坏 fail-closed。
+option(RNG_SIGNER "编译进 H743 段包签名器（密钥存储 + $?PUB/$?SIG）" ON)
+if(RNG_SIGNER)
+    add_compile_definitions(RNG_SIGNER=1)
+    list(APPEND DONGLE_EXTRA_SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/signer_service.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/signer_crypto.c)
+endif()
+
 include_directories(
 	${CMAKE_CURRENT_SOURCE_DIR}/include      # 垫片优先：SYSTEM/usart/usart.h
 	${ROOT}/src                              # rng_service.h / stm32h7xx_hal_conf.h
@@ -75,6 +85,7 @@ add_executable(rng_dongle.elf
 	${ROOT}/src/syscalls.c         # P1-8：显式 newlib stub，消除链接告警；被意外调用即 abort
 	${ROOT}/src/startup_gcc.s
 	${TP}/CMSIS/Device/ST/STM32H7xx/Source/Templates/system_stm32h7xx.c
+	${DONGLE_EXTRA_SOURCES}        # RNG_SIGNER=ON 时含 src/signer_service.c
 )
 
 set(DONGLE_LD "${CMAKE_CURRENT_SOURCE_DIR}/stm32h743_dongle.ld")

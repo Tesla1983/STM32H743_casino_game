@@ -1138,6 +1138,10 @@ window.CasinoCore = window.CasinoCore || {};
     }
     var v = SA.verifyAuth(bundle);
     if (!v.ok) return Promise.resolve({ ok: false, error: "invalid_auth", errors: v.errors });
+    /* R32：新鲜度。v2 带 exp（签名覆盖，不可篡改/延长）；过期一律拒绝（fail-closed）。 */
+    if (SA.authExpired(bundle)) {
+      return Promise.resolve({ ok: false, error: "expired_auth", pub: a.pub, keyId: a.keyId, exp: a.exp });
+    }
     return self.sealIdentity().then(function (id) {
       if (id && id.ok && id.key && id.key.pub === a.pub) return { ok: true, auth: "verified", pub: a.pub, keyId: a.keyId };
       return self.sealTrustedKeys().then(function (list) {

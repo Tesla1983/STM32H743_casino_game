@@ -22,8 +22,13 @@ window.CasinoCore = window.CasinoCore || {};
   "use strict";
 
   var ALG = "ed25519";
-  var AV = 1;
+  /* R32：auth v1（无有效期）/ v2（t 与 exp 都进签名消息）。V = 默认签发版本。 */
+  var AV1 = 1, AV2 = 2, AV = AV2;
   var MSG_PREFIX = "casino-seal-bundle-auth|v1|";
+  var MSG_PREFIX_V2 = "casino-seal-bundle-auth|v2|";
+  /* R32：默认有效期 30 天；t/exp 由签名覆盖，攻击者无法延长（改 exp 即 sig_bad）。
+     时间新鲜度本身由钱包层判定（expired_auth fail-closed），verifyAuth 只验签名。 */
+  var DEFAULT_EXP_MS = 30 * 24 * 3600 * 1000;
 
   var B0 = BigInt(0), B1 = BigInt(1), B2 = BigInt(2), B3 = BigInt(3);
   var B4 = BigInt(4), B5 = BigInt(5), B6 = BigInt(6), B7 = BigInt(7);
@@ -340,27 +345,83 @@ window.CasinoCore = window.CasinoCore || {};
   }
 
   /* ---------- 段包认证 ---------- */
+  /* v2：t 与 exp 一并进签名消息（exp 是绝对过期时间戳，签名后不可篡改/延长）。
+     v1：保持原消息不变（兼容旧包验签）。 */
   function authMessage(b) {
     if (!b || typeof b !== "object") return null;
-    return MSG_PREFIX + String(b.kind) + "|" + String(b.fromSeq) + "|" + String(b.toSeq) +
+    var base = String(b.kind) + "|" + String(b.fromSeq) + "|" + String(b.toSeq) +
       "|" + String(b.bundleId) + "|" + String(b.bundleDigest);
+    if (b.auth && typeof b.auth === "object" && b.auth.v === AV2) {
+      return MSG_PREFIX_V2 + base + "|" + String(b.auth.t) + "|" + String(b.auth.exp);
+    }
+    return MSG_PREFIX + base;
   }
-  /* 由种子为段包签名：返回新对象（不改原对象），auth 不入 bundleDigest 规范化串 */
+  /* 由种子为段包签名：返回新对象（不改原对象），auth 不入 bundleDigest 规范化串。
+     opts: { t（签发时刻，默认 now）、exp（绝对过期时间戳，默认 t+30 天，须 > t） }
+     R32-3：v2 签「SHA-512(authMessage) 前 32 字节」摘要（H743 签名器行缓冲 199B
+     装不下 276 字符的 hex 消息；Ed25519 对消息长度不敏感，签摘要与签原文验证等价）。
+     v1 保持原文签名不变（兼容旧包验签）。 */
+  function authDigest(b) {
+    var msg = authMessage(b);
+    if (!msg) return null;
+    return bytesToHex(sha512Bytes(utf8Bytes(msg)).subarray(0, 32));
+  }
   function signBundle(b, seedHex, opts) {
     if (!b || typeof b !== "object") return { ok: false, errors: ["no_bundle"] };
     var pub = pubOf(seedHex);
     if (!pub) return { ok: false, errors: ["bad_seed"] };
-    var msg = authMessage(b);
-    if (!msg) return { ok: false, errors: ["no_bundle"] };
-    var sig = signMessage(seedHex, msg);
-    if (!sig) return { ok: false, errors: ["sign_failed"] };
+    var t = (opts && opts.t != null) ? +opts.t : Date.now();
+    var exp = (opts && opts.exp != null) ? +opts.exp : (t + DEFAULT_EXP_MS);
+    if (!isFinite(t) || t < 0) return { ok: false, errors: ["bad_t"] };
+    if (!isFinite(exp) || exp <= t) return { ok: false, errors: ["bad_exp"] };
     var clone;
     try { clone = JSON.parse(JSON.stringify(b)); } catch (e) { return { ok: false, errors: ["not_serializable"] }; }
-    clone.auth = {
-      alg: ALG, v: AV, pub: pub, keyId: keyIdOf(pub), sig: sig,
-      t: (opts && opts.t != null) ? +opts.t : Date.now()
-    };
+    clone.auth = { alg: ALG, v: AV, pub: pub, keyId: keyIdOf(pub), t: t, exp: exp };
+    var dg = authDigest(clone);
+    if (!dg) return { ok: false, errors: ["no_bundle"] };
+    /* 签原始 32B 摘要字节（与 H743 $?SIG 协议一致：设备 parse_hex64 后签 32B），
+       不能传字符串——signMessage 对字符串按 UTF-8 文本（64B）签名，口径会错位 */
+    var sig = signMessage(seedHex, hexToBytes(dg));
+    if (!sig) return { ok: false, errors: ["sign_failed"] };
+    clone.auth.sig = sig;
     return { ok: true, bundle: clone };
+  }
+  /* R32：外部签名器版 signBundle（H743 真机签名器：私钥不出设备）。
+     signer = { pub: string 或 () => string/Promise<string>,
+                sign: (msgHex) => string/Promise<string> }。
+     返回 Promise<{ok, bundle|errors}>；签名器缺字段/返回非法一律 fail-closed。 */
+  function signBundleExt(b, signer, opts) {
+    if (!b || typeof b !== "object") return Promise.resolve({ ok: false, errors: ["no_bundle"] });
+    if (!signer || typeof signer.sign !== "function") {
+      return Promise.resolve({ ok: false, errors: ["no_signer"] });
+    }
+    var t = (opts && opts.t != null) ? +opts.t : Date.now();
+    var exp = (opts && opts.exp != null) ? +opts.exp : (t + DEFAULT_EXP_MS);
+    if (!isFinite(t) || t < 0) return Promise.resolve({ ok: false, errors: ["bad_t"] });
+    if (!isFinite(exp) || exp <= t) return Promise.resolve({ ok: false, errors: ["bad_exp"] });
+    var pub;
+    try { pub = (typeof signer.pub === "function") ? signer.pub() : signer.pub; } catch (eP) { pub = null; }
+    return Promise.resolve(pub).then(function (p) {
+      if (typeof p !== "string" || p.length !== 64 || !isHex(p)) return { ok: false, errors: ["bad_signer_pub"] };
+      var clone;
+      try { clone = JSON.parse(JSON.stringify(b)); } catch (e) { return { ok: false, errors: ["not_serializable"] }; }
+      clone.auth = { alg: ALG, v: AV, pub: p, keyId: keyIdOf(p), t: t, exp: exp };
+      /* R32-3：发给外部签名器的是 authDigest（32B 摘要 hex）——H743 $?SIG 协议只收 64 hex。
+         signer.sign 收到的字符串即摘要 hex（64 字符）；约定签名器后端对 hex 字符串
+         先 unhex 成 32B 原始字节再签名（设备端 parse_hex64 后对 32B 签名），
+         与 signBundle 内部签 hexToBytes(dg) 的口径逐字节一致。 */
+      var dg = authDigest(clone);
+      if (!dg) return { ok: false, errors: ["no_bundle"] };
+      var r;
+      try { r = signer.sign(dg); } catch (eS) { r = null; }
+      return Promise.resolve(r).then(function (sig) {
+        if (typeof sig !== "string" || sig.length !== 128 || !isHex(sig)) {
+          return { ok: false, errors: ["sign_failed"] };
+        }
+        clone.auth.sig = sig;
+        return { ok: true, bundle: clone };
+      });
+    });
   }
   /* 验签：只回答「确由 auth.pub 对应私钥签出」；可信与否由调用方按信任锚判定 */
   function verifyAuth(b) {
@@ -370,17 +431,34 @@ window.CasinoCore = window.CasinoCore || {};
     if (a == null) return { ok: false, errors: ["missing"], present: false };
     if (typeof a !== "object") return { ok: false, errors: ["bad_auth"], present: true };
     if (a.alg !== ALG) errors.push("alg");
-    if (a.v !== AV) errors.push("v");
+    if (a.v !== AV1 && a.v !== AV2) errors.push("v");
     var pubOk = (typeof a.pub === "string" && a.pub.length === 64 && isHex(a.pub));
     if (!pubOk) errors.push("pub");
     if (typeof a.sig !== "string" || a.sig.length !== 128 || !isHex(a.sig)) errors.push("sig");
     if (pubOk && a.keyId !== keyIdOf(a.pub)) errors.push("key_id");
-    if (a.t != null && !(typeof a.t === "number" && isFinite(a.t))) errors.push("t");
+    var v2 = (a.v === AV2);
+    if (v2) {
+      /* v2：t/exp 在签名消息里，二者必须存在且为有限数字 */
+      if (!(typeof a.t === "number" && isFinite(a.t))) errors.push("t");
+      if (!(typeof a.exp === "number" && isFinite(a.exp))) errors.push("exp");
+    } else if (a.t != null && !(typeof a.t === "number" && isFinite(a.t))) {
+      errors.push("t");
+    }
     if (errors.length) return { ok: false, errors: errors, present: true };
-    var msg = authMessage(b);
-    if (!msg) return { ok: false, errors: ["no_bundle"], present: true };
-    if (!verifyMessage(a.pub, msg, a.sig)) errors.push("sig_bad");
-    return { ok: errors.length === 0, errors: errors, present: true, alg: a.alg, pub: a.pub, keyId: a.keyId };
+    /* v2 验「authDigest」的原始 32B 摘要字节（与签名/设备协议同口径）；
+       v1 验原文消息文本（兼容旧包）。 */
+    var signed = v2 ? hexToBytes(authDigest(b)) : authMessage(b);
+    if (!signed) return { ok: false, errors: ["no_bundle"], present: true };
+    if (!verifyMessage(a.pub, signed, a.sig)) errors.push("sig_bad");
+    return { ok: errors.length === 0, errors: errors, present: true,
+             alg: a.alg, v: a.v, pub: a.pub, keyId: a.keyId, exp: v2 ? a.exp : null };
+  }
+  /* R32：新鲜度判定（钱包层闸门用）。v2 且 exp 已过 → 过期（fail-closed）。 */
+  function authExpired(b, now) {
+    var a = (b && typeof b === "object") ? b.auth : null;
+    if (!a || typeof a !== "object" || a.v !== AV2) return false;
+    var n = (now != null) ? +now : Date.now();
+    return !(typeof a.exp === "number" && isFinite(a.exp) && a.exp >= n);
   }
   function trustedOf(pubHex, list) {
     if (!Array.isArray(list)) return false;
@@ -391,7 +469,11 @@ window.CasinoCore = window.CasinoCore || {};
   window.CasinoCore.SealAuth = {
     ALG: ALG,
     V: AV,
+    V1: AV1,
+    V2: AV2,
     MSG_PREFIX: MSG_PREFIX,
+    MSG_PREFIX_V2: MSG_PREFIX_V2,
+    DEFAULT_EXP_MS: DEFAULT_EXP_MS,
     sha512Hex: sha512Hex,
     isHex: isHex,
     hexToBytes: hexToBytes,
@@ -403,8 +485,11 @@ window.CasinoCore = window.CasinoCore || {};
     signMessage: signMessage,
     verifyMessage: verifyMessage,
     authMessage: authMessage,
+    authDigest: authDigest,
     signBundle: signBundle,
+    signBundleExt: signBundleExt,
     verifyAuth: verifyAuth,
+    authExpired: authExpired,
     trustedOf: trustedOf
   };
 })();

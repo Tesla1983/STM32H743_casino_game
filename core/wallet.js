@@ -288,6 +288,10 @@ window.CasinoCore = window.CasinoCore || {};
     }
     var v = SA.verifyAuth(bundle);
     if (!v.ok) return { ok: false, error: "invalid_auth", errors: v.errors };
+    /* R32：新鲜度。v2 带 exp（签名覆盖，不可篡改/延长）；过期一律拒绝（fail-closed）。 */
+    if (SA.authExpired(bundle)) {
+      return { ok: false, error: "expired_auth", pub: a.pub, keyId: a.keyId, exp: a.exp };
+    }
     var own = _legacySealKeyRead();
     if (own.ok && own.exists && own.key.pub === a.pub) return { ok: true, auth: "verified", pub: a.pub, keyId: a.keyId };
     if (_legacySealTrustRead().indexOf(a.pub) >= 0) return { ok: true, auth: "verified", pub: a.pub, keyId: a.keyId };
@@ -3062,6 +3066,8 @@ window.CasinoCore = window.CasinoCore || {};
       r.auth = (bundle && bundle.auth != null) ? (av.ok ? "valid" : "invalid") : "none";
       if (av.ok) { r.authPub = av.pub; r.authKeyId = av.keyId; }
       else if (av.present) { r.authErrors = av.errors; }
+      /* R32：签名有效但已过期的包——验签结论仍 valid，但新鲜度单独标注（导入闸门会拒绝） */
+      if (av.ok && SA.authExpired(bundle)) r.authExpired = true;
     }
     return Promise.resolve(r);
   };

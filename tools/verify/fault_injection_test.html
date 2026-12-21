@@ -3552,7 +3552,7 @@ window.runFaultTests = async function () {
     for (var i = 0; i < 4; i++) r[SS86.hash128(tag + "-fake-" + i)] = { status: "SETTLED", amount: 777, t: 1 + i };
     SS86.freezeSegment(m, 1, r, { createdAt: 1, frozenAt: 2 });
     var b = SS86.makeBundle(m, [{ seq: 1, records: r, createdAt: 1, frozenAt: 2 }]);
-    if (signSeed) b = SA86.signBundle(b, signSeed, { t: 123 }).bundle;
+    if (signSeed) b = SA86.signBundle(b, signSeed, { t: Date.now() }).bundle;   /* R32：v2 有效期按当前时间起算 */
     return b;
   }
 
@@ -3573,7 +3573,7 @@ window.runFaultTests = async function () {
     var av86aL = exp86aL && exp86aL.bundle ? SS86.verifyBundleAuth(exp86aL.bundle) : { ok: false };
     var ext86aL = !!(exp86aL && exp86aL.bundle && exp86aL.bundle.auth &&
       id86a1 && id86a1.ok === true &&
-      SA86.verifyMessage(id86a1.pub, SA86.authMessage(exp86aL.bundle), exp86aL.bundle.auth.sig) === true);
+      SA86.verifyMessage(id86a1.pub, SA86.hexToBytes(SA86.authDigest(exp86aL.bundle)), exp86aL.bundle.auth.sig) === true);
     var vr86aLc = exp86aL && exp86aL.bundle ? await w86aL.verifySealBundle(_clone86(exp86aL.bundle)) : { ok: false };
 
     await reset();
@@ -3600,7 +3600,8 @@ window.runFaultTests = async function () {
       id86a2 && id86a2.ok === true && id86a2.pub === id86a1.pub &&
       keyRec86aL && keyRec86aL.pub === id86a1.pub && keyRec86aL.alg === "ed25519" &&
       stl86aL && stl86aL.ok === true && exp86aL && exp86aL.ok === true &&
-      exp86aL.bundle.auth && exp86aL.bundle.auth.alg === "ed25519" && exp86aL.bundle.auth.v === 1 &&
+      exp86aL.bundle.auth && exp86aL.bundle.auth.alg === "ed25519" && exp86aL.bundle.auth.v === SA86.V2 &&
+      exp86aL.bundle.auth.exp > exp86aL.bundle.auth.t &&
       exp86aL.bundle.auth.pub === id86a1.pub && exp86aL.bundle.auth.keyId === id86a1.keyId &&
       vr86aL && vr86aL.ok === true && vr86aL.auth === "valid" && vr86aL.authPub === id86a1.pub &&
       av86aL && av86aL.ok === true && ext86aL === true &&
@@ -3796,6 +3797,37 @@ window.runFaultTests = async function () {
       imp86fT && imp86fT.ok === true && imp86fT.auth === "verified" &&
       trBad86f && trBad86f.ok === false && trBad86f.error === "bad_pub",
       JSON.stringify({ u: imp86fU && imp86fU.error, ua: imp86fUA && imp86fUA.auth, uns: imp86fUns && imp86fUns.error, tr: imp86fT && imp86fT.auth }));
+  }
+
+  /* FI-87a（R32）：有效期——v2 exp 进签名消息，过期包 legacy 侧 fail-closed（expired_auth）；
+   * allowUntrusted 也不放宽（新鲜度在信任判定之前）；篡改 exp 延期 → 验签失效（sig_bad）。 */
+  await reset();
+  {
+    _setupLegacy78(50000);
+    var w87 = await _openLegacy78();
+    var id87 = await w87.sealIdentity();
+    var unsigned87 = _clone86(_forge86("87a-unsigned", null));
+    var past87 = Date.now() - 7200000;
+    var expPast87 = SA86.signBundle(unsigned87, _ATTACK_SEED86, { t: past87 - 1000, exp: past87 }).bundle;
+    var impPast87 = await w87.importSealBundle(expPast87);
+    var impPastA87 = await w87.importSealBundle(expPast87, { allowUntrusted: true });
+    var vrPast87 = await w87.verifySealBundle(expPast87);
+    var ext87 = _clone86(expPast87);
+    ext87.auth.exp = Date.now() + 365 * 86400000;      /* 攻击者试图延长有效期（exp 入签名消息） */
+    var vrExt87 = await w87.verifySealBundle(ext87);
+    var fresh87 = SA86.signBundle(_clone86(_forge86("87a-unsigned2", null)), _ATTACK_SEED86,
+                                  { t: Date.now(), exp: Date.now() + 60000 }).bundle;
+    var impFresh87 = await w87.importSealBundle(fresh87, { allowUntrusted: true });
+    t("FI-87a 有效期：过期包 legacy → expired_auth（allowUntrusted 不放宽）；篡改 exp → auth_sig_bad；未过期 untrusted 包可导入",
+      id87 && id87.ok === true &&
+      impPast87 && impPast87.ok === false && impPast87.error === "expired_auth" &&
+      impPastA87 && impPastA87.ok === false && impPastA87.error === "expired_auth" &&
+      vrPast87 && vrPast87.ok === true && vrPast87.auth === "valid" && vrPast87.authExpired === true &&
+      vrExt87 && vrExt87.ok === false && (vrExt87.errors || []).indexOf("auth_sig_bad") >= 0 &&
+      impFresh87 && impFresh87.ok === true && impFresh87.auth === "untrusted",
+      JSON.stringify({ p: impPast87 && impPast87.error, pa: impPastA87 && impPastA87.error,
+                       vp: vrPast87 && vrPast87.authExpired, vx: vrExt87 && (vrExt87.errors || []).join(","),
+                       f: impFresh87 && (impFresh87.auth || impFresh87.error) }));
   }
 
   unpatchAll();
