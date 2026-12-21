@@ -37,10 +37,18 @@ window.CasinoCore = window.CasinoCore || {};
 
   var PROTO = "casino-seal-seg";
   var V = 1;
-  var BLOOM_BITS = 1024;
+  var BLOOM_BITS = 1024;           /* 兼容：R28 旧段固定 1024-bit（k=2） */
   var BLOOM_WORDS = BLOOM_BITS / 32;
   var BLOOM_HEX_LEN = BLOOM_BITS / 4;
   var DEFAULT_CAP = 300;
+  /* P1（R29）：布隆过滤器不再固定 1024-bit + 并集，改为「按记录数线性扩容 + 逐段查询」：
+     b = 28 bit/记录、k = 19 → 单段满载误判率 ≈ 1.4e-6（不再随段数指数饱和，总误判率 ~ 段数 × p）；
+     过滤器 1024-bit 并集在 10 段时误判率约 99.4%，会把正常新结算判成已结算。 */
+  var BLOOM_BITS_PER_REC = 28;
+  var BLOOM_K = 19;
+  var BLOOM_MIN_BITS = 512;
+  var BLOOM_ALIGN = 32;
+  var MAX_CAP = 4096;              /* 协议允许的单段容量上限 */
 
   /* 128-bit 确定性指纹（与 wallet.js / idb_store.js 的 settleHash 完全一致） */
   function hash128(s) {
@@ -99,59 +107,144 @@ window.CasinoCore = window.CasinoCore || {};
     return hash128(lines.join("\n"));
   }
 
-  /* ---------- 布隆过滤器（1024-bit，k=2，十六进制 256 字符） ---------- */
-  function bloomPositions(hash) {
-    var w0 = parseInt(String(hash).slice(0, 8), 16) >>> 0;
-    var w1 = parseInt(String(hash).slice(8, 16), 16) >>> 0;
-    var p1 = w0 & (BLOOM_BITS - 1);
-    var p2 = ((w0 >>> 10) ^ w1) & (BLOOM_BITS - 1);
-    return [p1, p2];
+  /* ---------- 布隆过滤器 ----------
+   *  v1（兼容 R28 旧数据）：纯 hex 256 字符 = 1024-bit，k=2，位置取 w0 的低位与 (w0>>>10)^w1
+   *  v2（R29）："b2:" + k + ":" + hex，bits = hex.length*4，位置 = (h1 + i*h2) mod bits
+   *             bits 按记录数计算：max(512, ceil(n*28 / 32) * 32)，k = 19 */
+  function nib(c) { return c <= 57 ? (c - 48) : ((c | 32) - 87); }
+  function hex8(s, i) {
+    var a = nib(s.charCodeAt(i)), b = nib(s.charCodeAt(i + 1)), c = nib(s.charCodeAt(i + 2)), d = nib(s.charCodeAt(i + 3));
+    var e = nib(s.charCodeAt(i + 4)), f = nib(s.charCodeAt(i + 5)), g = nib(s.charCodeAt(i + 6)), h = nib(s.charCodeAt(i + 7));
+    return ((a << 28) | (b << 24) | (c << 20) | (d << 16) | (e << 12) | (f << 8) | (g << 4) | h) >>> 0;
   }
   function wordsToHex(w) {
     var s = "";
     for (var i = 0; i < w.length; i++) s += ("00000000" + (w[i] >>> 0).toString(16)).slice(-8);
     return s;
   }
-  function hexToWords(hex) {
-    var w = [];
-    for (var i = 0; i < BLOOM_WORDS; i++) w.push(parseInt(hex.slice(i * 8, i * 8 + 8), 16) >>> 0);
+  function zeroWords(bits) {
+    var w = [], n = bits / 32;
+    for (var i = 0; i < n; i++) w.push(0);
     return w;
   }
-  function buildBloom(records) {
-    var w = [];
-    for (var i = 0; i < BLOOM_WORDS; i++) w.push(0);
-    var ks = Object.keys(records || {});
-    for (var k = 0; k < ks.length; k++) {
-      var ps = bloomPositions(ks[k]);
-      for (var j = 0; j < 2; j++) {
-        var p = ps[j];
+  function bloomBitsFor(n) {
+    n = Math.max(1, Math.floor(+n || 0));
+    var bits = n * BLOOM_BITS_PER_REC;
+    if (bits < BLOOM_MIN_BITS) bits = BLOOM_MIN_BITS;
+    return Math.ceil(bits / BLOOM_ALIGN) * BLOOM_ALIGN;
+  }
+  function normHashStr(h) {
+    h = String(h);
+    return (h.length === 32) ? h : hash128(h);
+  }
+  function spread(h1, h2, bits, i) { return ((h1 + Math.imul(i, h2)) >>> 0) % bits; }
+  function buildBloomV2(records) {
+    records = records || {};
+    var ks = Object.keys(records);
+    var bits = bloomBitsFor(ks.length), w = zeroWords(bits);
+    for (var q = 0; q < ks.length; q++) {
+      var h = normHashStr(ks[q]);
+      var w0 = hex8(h, 0), w1 = hex8(h, 8), w2 = hex8(h, 16), w3 = hex8(h, 24);
+      var h1 = (w0 ^ w2) >>> 0, h2 = ((w1 ^ w3) >>> 0) | 1;
+      for (var i = 0; i < BLOOM_K; i++) {
+        var p = spread(h1, h2, bits, i);
         w[p >> 5] = (w[p >> 5] | (1 << (p & 31))) >>> 0;
       }
     }
+    return "b2:" + BLOOM_K + ":" + wordsToHex(w);
+  }
+  /* 旧格式（仅用于校验历史段包/历史段，不再新建） */
+  function buildBloomLegacy(records) {
+    var w = zeroWords(BLOOM_BITS);
+    var ks = Object.keys(records || {});
+    for (var k = 0; k < ks.length; k++) {
+      var h = normHashStr(ks[k]);
+      var w0 = hex8(h, 0), w1 = hex8(h, 8);
+      var p1 = w0 & (BLOOM_BITS - 1);
+      var p2 = ((w0 >>> 10) ^ w1) & (BLOOM_BITS - 1);
+      w[p1 >> 5] = (w[p1 >> 5] | (1 << (p1 & 31))) >>> 0;
+      w[p2 >> 5] = (w[p2 >> 5] | (1 << (p2 & 31))) >>> 0;
+    }
     return wordsToHex(w);
   }
-  function bloomHas(bloomHex, hash) {
-    if (!bloomHex || typeof bloomHex !== "string" || bloomHex.length !== BLOOM_HEX_LEN) return false;
-    var w = hexToWords(bloomHex);
-    var ps = bloomPositions(hash);
-    for (var j = 0; j < 2; j++) {
-      var p = ps[j];
-      if (!(w[p >> 5] & (1 << (p & 31)))) return false;
+  function buildBloom(records) { return buildBloomV2(records); }
+  /* 解析格式：{v,k,bits,off} | null（off = hex 起始下标） */
+  function bloomMeta(b) {
+    if (typeof b !== "string" || b.length < 3) return null;
+    if (b.charCodeAt(0) === 98 && b.charCodeAt(1) === 50 && b.charCodeAt(2) === 58) {  /* "b2:" */
+      var c = b.indexOf(":", 3);
+      if (c < 4) return null;
+      var k = 0;
+      for (var i = 3; i < c; i++) {
+        var d = b.charCodeAt(i) - 48;
+        if (d < 0 || d > 9) return null;
+        k = k * 10 + d;
+      }
+      if (k <= 0 || k > 64) return null;
+      var hexLen = b.length - (c + 1);
+      if (hexLen <= 0 || (hexLen % 8) !== 0) return null;
+      return { v: 2, k: k, bits: hexLen * 4, off: c + 1, hexLen: hexLen };
+    }
+    if (b.length === BLOOM_HEX_LEN) return { v: 1, k: 2, bits: BLOOM_BITS, off: 0, hexLen: BLOOM_HEX_LEN };
+    return null;
+  }
+  function validBloom(b) { return bloomMeta(b) != null; }
+  function hexBitAt(str, off, p) {
+    /* 位 p 所在 32-bit 字 = p>>>5，字内字节序大端：字符下标 = 字*8 + 7 - (b>>>2) */
+    var ci = ((p >>> 5) << 3) + 7 - ((p & 31) >>> 2);
+    var ch = str.charCodeAt(off + ci);
+    return (nib(ch) >>> (p & 3)) & 1;
+  }
+  function bloomHasV1(bloom, hash) {
+    var h = normHashStr(hash);
+    var w0 = hex8(h, 0), w1 = hex8(h, 8);
+    var p1 = w0 & (BLOOM_BITS - 1);
+    var p2 = ((w0 >>> 10) ^ w1) & (BLOOM_BITS - 1);
+    return !!(hexBitAt(bloom, 0, p1) && hexBitAt(bloom, 0, p2));
+  }
+  function bloomHasV2(bloom, off, bits, k, hash) {
+    var h = normHashStr(hash);
+    var w0 = hex8(h, 0), w1 = hex8(h, 8), w2 = hex8(h, 16), w3 = hex8(h, 24);
+    var h1 = (w0 ^ w2) >>> 0, h2 = ((w1 ^ w3) >>> 0) | 1;
+    for (var i = 0; i < k; i++) {
+      if (!hexBitAt(bloom, off, spread(h1, h2, bits, i))) return false;
     }
     return true;
   }
-  function bloomUnion(list) {
-    var w = [];
-    for (var i = 0; i < BLOOM_WORDS; i++) w.push(0);
-    var n = 0;
-    for (var x = 0; x < (list || []).length; x++) {
-      var h = list[x];
-      if (!h || typeof h !== "string" || h.length !== BLOOM_HEX_LEN) continue;
-      var hw = hexToWords(h);
-      for (var j = 0; j < BLOOM_WORDS; j++) w[j] = (w[j] | hw[j]) >>> 0;
-      n++;
+  function bloomHas(bloom, hash) {
+    if (typeof bloom !== "string" || bloom.length < 3) return false;
+    if (bloom.charCodeAt(0) === 98 && bloom.charCodeAt(1) === 50 && bloom.charCodeAt(2) === 58) {
+      var c = bloom.indexOf(":", 3);
+      if (c < 4) return false;
+      var k = 0;
+      for (var i = 3; i < c; i++) {
+        var d = bloom.charCodeAt(i) - 48;
+        if (d < 0 || d > 9) return false;
+        k = k * 10 + d;
+      }
+      var hexLen = bloom.length - (c + 1);
+      if (k <= 0 || k > 64 || hexLen <= 0 || (hexLen % 8) !== 0) return false;
+      return bloomHasV2(bloom, c + 1, hexLen * 4, k, hash);
     }
-    return n ? wordsToHex(w) : "";
+    if (bloom.length === BLOOM_HEX_LEN) return bloomHasV1(bloom, hash);
+    return false;
+  }
+  /* 并集布隆（仅作兼容/粗筛工具；资金判定必须用 offloadedHit 逐段查询，绝不能用并集判定） */
+  function bloomUnion(list) {
+    list = list || [];
+    var chosen = null, buf = null;
+    for (var i = 0; i < list.length; i++) {
+      var m = bloomMeta(list[i]);
+      if (!m) continue;
+      if (!chosen) { chosen = m; buf = zeroWords(m.bits); }
+      if (m.bits !== chosen.bits || m.k !== chosen.k) continue;
+      var hex = list[i], off = m.off;
+      for (var w = 0; w < buf.length; w++) {
+        buf[w] = (buf[w] | hex8(hex, off + w * 8)) >>> 0;
+      }
+    }
+    if (!chosen) return "";
+    return (chosen.v === 2 ? ("b2:" + chosen.k + ":") : "") + wordsToHex(buf);
   }
 
   /* 记录集摘要 + 布隆 + 时间范围（与插入顺序无关） */
@@ -260,12 +353,16 @@ window.CasinoCore = window.CasinoCore || {};
     if (man.proto !== PROTO || man.v !== V) errors.push("bad_header");
     var kind = normKind(man.kind);
     if (!kind) errors.push("bad_kind");
+    if (!(man.cap >= 1) || Math.floor(man.cap) !== +man.cap || +man.cap > MAX_CAP) errors.push("bad_cap");
     var segs = Array.isArray(man.segments) ? man.segments.slice().sort(function (a, b) { return +a.seq - +b.seq; }) : [];
     var prev = genesis(kind || "txn");
     var seenFrozen = 0, records = 0, offloaded = 0;
     for (var i = 0; i < segs.length; i++) {
       var s = segs[i] || {};
+      if (!(+s.seq >= 1) || Math.floor(+s.seq) !== +s.seq) errors.push("bad_seq@" + s.seq);
       if (i > 0 && +s.seq !== +segs[i - 1].seq + 1) errors.push("seq_gap@" + s.seq);
+      if (!(+s.cap >= 1) || Math.floor(+s.cap) !== +s.cap || +s.cap > MAX_CAP) errors.push("bad_cap@" + s.seq);
+      if (!(+s.count >= 0) || Math.floor(+s.count) !== +s.count) errors.push("bad_count@" + s.seq);
       if (+s.count > +s.cap) errors.push("over_cap@" + s.seq);
       records += (+s.count || 0);
       if (s.state === "open") {
@@ -274,6 +371,8 @@ window.CasinoCore = window.CasinoCore || {};
         continue;
       }
       if (s.state !== "frozen" && s.state !== "offloaded") { errors.push("bad_state@" + s.seq); continue; }
+      if (s.tampered === true) errors.push("tampered@" + s.seq);
+      if (!validBloom(s.bloom)) errors.push("bad_bloom@" + s.seq);
       if (s.prevChain !== prev) errors.push("prev_chain@" + s.seq);
       var want = chainOf(s.prevChain, kind || "txn", s.seq, s.digest);
       if (s.chain !== want) errors.push("chain@" + s.seq);
@@ -352,24 +451,36 @@ window.CasinoCore = window.CasinoCore || {};
     var kind = normKind(b.kind);
     if (!kind) errors.push("bad_kind");
     if (!Array.isArray(b.segments) || !b.segments.length) errors.push("no_segments");
+    else if (b.segments.length > 100000) errors.push("too_many_segments");
     if (errors.length) return { ok: false, errors: errors, kind: kind };
     var segs = b.segments;
     var firstSeq = +b.fromSeq, lastSeq = +b.toSeq;
+    if (!(firstSeq >= 1) || Math.floor(firstSeq) !== firstSeq ||
+        !(lastSeq >= 1) || Math.floor(lastSeq) !== lastSeq || lastSeq < firstSeq) errors.push("bad_range");
     var expectedPrev = (firstSeq === 1) ? genesis(kind) : b.prevChain;
     if (firstSeq === 1 && b.prevChain !== genesis(kind)) errors.push("bad_genesis_prev");
     var prev = expectedPrev, total = 0, lastChain = null;
     for (var i = 0; i < segs.length; i++) {
       var s = segs[i] || {};
-      var seq = +s.seq;
+      var seq = +s.seq, cap = +s.cap, cnt = +s.count;
+      if (!(seq >= 1) || Math.floor(seq) !== seq) errors.push("bad_seq@" + s.seq);
+      if (!(cap >= 1) || Math.floor(cap) !== cap || cap > MAX_CAP) errors.push("bad_cap@" + s.seq);
+      if (!(cnt >= 0) || Math.floor(cnt) !== cnt) errors.push("bad_count@" + s.seq);
+      if (cnt > cap) errors.push("over_cap@" + s.seq);
       if (i === 0 && seq !== firstSeq) errors.push("from_seq");
       if (i > 0 && seq !== +segs[i - 1].seq + 1) errors.push("seq_gap@" + seq);
       if (!s.records || typeof s.records !== "object") { errors.push("no_records@" + seq); continue; }
       var recs = cleanRecords(s.records);
       var st = describeRecords(recs);
       if (Object.keys(s.records).length !== st.count) errors.push("record_count@" + seq);
-      if (+s.count !== st.count) errors.push("count@" + seq);
+      if (Object.keys(s.records).length > cap) errors.push("records_over_cap@" + seq);
+      if (cnt !== st.count) errors.push("count@" + seq);
       if (s.digest !== st.digest) errors.push("digest@" + seq);
-      if (s.bloom !== st.bloom) errors.push("bloom@" + seq);
+      if (s.bloom !== st.bloom) {
+        /* 兼容 R28 旧格式（1024-bit/k=2）段包：只接受逐位重算一致的旧格式过滤器 */
+        var legacyOk = (typeof s.bloom === "string" && s.bloom.length === BLOOM_HEX_LEN && s.bloom === buildBloomLegacy(recs));
+        if (!legacyOk) errors.push("bloom@" + seq);
+      }
       if (+s.firstT !== st.firstT || +s.lastT !== st.lastT) errors.push("range@" + seq);
       if (s.prevChain !== prev) errors.push("prev_chain@" + seq);
       var want = chainOf(prev, kind, seq, st.digest);
@@ -397,7 +508,7 @@ window.CasinoCore = window.CasinoCore || {};
     if (hash128(bundleCanonical(norm)) !== b.bundleDigest) errors.push("bundle_digest");
     return { ok: errors.length === 0, errors: errors, kind: kind, fromSeq: firstSeq, toSeq: lastSeq, count: total };
   }
-  /* 外置段并集布隆（查询三态的 archived 判定用） */
+  /* 外置段并集布隆（兼容工具，禁止用于资金判定——请用 offloadedHit 逐段查询） */
   function offloadedBloom(man) {
     var list = [];
     for (var i = 0; i < (man && man.segments || []).length; i++) {
@@ -406,11 +517,34 @@ window.CasinoCore = window.CasinoCore || {};
     }
     return bloomUnion(list);
   }
+  /* P1（R29）：外置段查询三态——逐段查询（每个段自身布隆按记录数定尺，误判率 ≈ 段数 × 1.4e-6）：
+   *   hit（可能已外置 → 调用方 fail-closed）/ miss（确定未外置）/ unavailable（台账或段布隆损坏，禁止当作 miss） */
+  function offloadedHit(man, hash) {
+    if (man == null) return { state: "miss", checked: 0 };
+    if (typeof man !== "object" || man.proto !== PROTO || man.v !== V ||
+        !normKind(man.kind) || !Array.isArray(man.segments)) {
+      return { state: "unavailable", error: "bad_manifest", checked: 0 };
+    }
+    /* 台账曾经损坏后由本地数据自愈重建：外置段证据无法凭空恢复 → 永远 fail-closed */
+    if (man.degraded === true) return { state: "unavailable", error: "degraded_manifest", checked: 0 };
+    var checked = 0;
+    for (var i = 0; i < man.segments.length; i++) {
+      var s = man.segments[i];
+      if (!s || s.state !== "offloaded") continue;
+      if (!validBloom(s.bloom)) return { state: "unavailable", error: "bad_bloom", seq: s.seq, checked: checked };
+      checked++;
+      if (bloomHas(s.bloom, hash)) return { state: "hit", seq: s.seq, checked: checked };
+    }
+    return { state: "miss", checked: checked };
+  }
 
   window.CasinoCore.SealSegments = {
     PROTO: PROTO,
     V: V,
     BLOOM_BITS: BLOOM_BITS,
+    BLOOM_BITS_PER_REC: BLOOM_BITS_PER_REC,
+    BLOOM_K: BLOOM_K,
+    MAX_CAP: MAX_CAP,
     DEFAULT_CAP: DEFAULT_CAP,
     hash128: hash128,
     normKind: normKind,
@@ -420,9 +554,13 @@ window.CasinoCore = window.CasinoCore || {};
     cleanRecords: cleanRecords,
     digestRecords: digestRecords,
     buildBloom: buildBloom,
+    buildBloomLegacy: buildBloomLegacy,
+    bloomMeta: bloomMeta,
+    validBloom: validBloom,
     bloomHas: bloomHas,
     bloomUnion: bloomUnion,
     offloadedBloom: offloadedBloom,
+    offloadedHit: offloadedHit,
     describeRecords: describeRecords,
     newManifest: newManifest,
     findSeg: findSeg,

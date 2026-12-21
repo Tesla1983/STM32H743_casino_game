@@ -2837,6 +2837,398 @@ window.runFaultTests = async function () {
                        offCnt: offCntFail83e, vm: vmFail83e, retry: offRetry83e, bal: bal83e }));
   }
 
+  /* ================= FI-84（R29 第二十三轮审计）：布隆容量预算 / IDB 权威索引 / 导入摘要修复 / 段包约束 ================= */
+  function _rawGet84(st, storeName, key) {
+    return new Promise(function (res) {
+      var tx = st.db.transaction([storeName], "readonly");
+      var req = tx.objectStore(storeName).get(key);
+      req.onsuccess = function () { res(req.result); };
+      tx.onerror = function () { res(undefined); };
+    });
+  }
+  function _rawPut84(st, storeName, key, val) {
+    return new Promise(function (res, rej) {
+      var tx = st.db.transaction([storeName], "readwrite");
+      tx.objectStore(storeName).put(val, key);
+      tx.oncomplete = function () { res(true); };
+      tx.onerror = tx.onabort = function () { rej(tx.error || new Error("rawPut84")); };
+    });
+  }
+  function _rawDel84(st, storeName, key) {
+    return new Promise(function (res, rej) {
+      var tx = st.db.transaction([storeName], "readwrite");
+      tx.objectStore(storeName).delete(key);
+      tx.oncomplete = function () { res(true); };
+      tx.onerror = tx.onabort = function () { rej(tx.error || new Error("rawDel84")); };
+    });
+  }
+
+  /* FI-84a：布隆过滤器容量压力——300 条/段，外置 1/5/10/20 段，随机未知 ID 测误判率（对比旧 1024-bit 并集饱和） */
+  await reset();
+  {
+    var SS84a = CC.SealSegments;
+    var _cache84a = {};
+    function _recs84a(salt) {
+      if (!_cache84a[salt]) {
+        var r = {};
+        for (var i = 0; i < 300; i++) r[SS84a.hash128("r84a-" + salt + "-" + i)] = { status: "SETTLED", amount: 1, t: 1000 + i };
+        _cache84a[salt] = r;
+      }
+      return _cache84a[salt];
+    }
+    function _man84a(nSeg) {
+      var m = SS84a.newManifest("txn", 300);
+      for (var s = 1; s <= nSeg; s++) {
+        SS84a.freezeSegment(m, s, _recs84a("seg" + s), { createdAt: 1, frozenAt: 2 });
+        m.segments[m.segments.length - 1].state = "offloaded";
+      }
+      return m;
+    }
+    function _hits84a(m, n, tag) {
+      var h = 0;
+      for (var i = 0; i < n; i++) if (SS84a.offloadedHit(m, SS84a.hash128(tag + "-" + i)).state === "hit") h++;
+      return h;
+    }
+    var m1_84a = _man84a(1), m5_84a = _man84a(5), m10_84a = _man84a(10), m20_84a = _man84a(20);
+    var tA0 = Date.now();
+    var h1_84a = _hits84a(m1_84a, 20000, "u1");
+    var h5_84a = _hits84a(m5_84a, 20000, "u5");
+    var h10_84a = _hits84a(m10_84a, 20000, "u10");
+    var h20_84a = _hits84a(m20_84a, 100000, "u20");
+    var ms84a = Date.now() - tA0;
+    var vm20_84a = SS84a.verifyManifest(m20_84a);
+    /* 旧设计对照：20 个 1024-bit/k=2 段并集 → 未知 ID 几乎必命中 */
+    var lm84a = SS84a.newManifest("txn", 300), lBlooms84a = [];
+    for (var ls = 1; ls <= 20; ls++) {
+      var rr84a = _recs84a("seg" + ls);
+      SS84a.freezeSegment(lm84a, ls, rr84a, { createdAt: 1, frozenAt: 2 });
+      var le84a = lm84a.segments[lm84a.segments.length - 1];
+      le84a.state = "offloaded";
+      le84a.bloom = SS84a.buildBloomLegacy(rr84a);
+      lBlooms84a.push(le84a.bloom);
+    }
+    var lUnion84a = SS84a.bloomUnion(lBlooms84a), lHit84a = 0;
+    for (var li = 0; li < 2000; li++) if (SS84a.bloomHas(lUnion84a, SS84a.hash128("legacy-u-" + li))) lHit84a++;
+    t("FI-84a 布隆容量压力：单段 28bit/记录(k=19)，外置 1/5/10/20 段未知 ID 命中 ≤2/≤5/≤5/≤25(10 万次)，总误判率 <3e-4 不随段数饱和；旧 1024-bit 并集对照 >85%",
+      vm20_84a.ok === true &&
+      h1_84a <= 2 && h5_84a <= 5 && h10_84a <= 5 && h20_84a <= 25 &&
+      (h20_84a / 100000) < 3e-4 && (lHit84a / 2000) > 0.85,
+      JSON.stringify({ hits: [h1_84a, h5_84a, h10_84a, h20_84a], n: [20000, 20000, 20000, 100000],
+                       rate20: h20_84a / 100000, legacyUnionRate: lHit84a / 2000,
+                       bloomChars: m20_84a.segments[0].bloom.length, ms: ms84a }));
+  }
+
+  /* FI-84b：IDB 外置索引权威在 IDB —— 强制 localStorage 镜像键写入失败，外置仍成功；重启后旧键仍 archived */
+  await reset();
+  {
+    var w84b = new CC.Wallet("slot"); await w84b.ready;
+    await w84b.setTo(10000, "TOPUP");
+    var ids84b = [];
+    for (var i84b = 0; i84b < 4; i84b++) {
+      var bt84b = await w84b.bet(100);
+      ids84b.push(bt84b.id);
+      var stl84b = await w84b.settleTx(bt84b, 150);
+      if (!stl84b || stl84b.ok !== true) throw new Error("FI-84b settle failed");
+      await _sleep83(4);
+    }
+    var st84b = await CC.IdbStore.open();
+    var ar84b = await st84b.archiveHistory({ txnBefore: Date.now() + 100000, settleBefore: Date.now() + 100000,
+      logKeep: 4, logArchiveCap: 100, txnArchiveCap: 1, settleArchiveCap: 50 });
+    var stats84b0 = await st84b.archiveStats();
+    var exp84b = await w84b.exportSealBundle("txn", {});
+    var origSet84b = Storage.prototype.setItem, thrown84b = 0;
+    Storage.prototype.setItem = function (k, v) {
+      var ks = String(k);
+      if (ks.indexOf("slot_isealoff_") === 0 || ks.indexOf("slot_lsealoff_") === 0) {
+        thrown84b++;
+        throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      }
+      return origSet84b.call(this, k, v);
+    };
+    var off84b;
+    try { off84b = await w84b.offloadSealSegments("txn", exp84b.bundle); }
+    finally { Storage.prototype.setItem = origSet84b; }
+    var st84b2 = await CC.IdbStore.open();
+    var w84b2 = new CC.Wallet("slot"); await w84b2.ready;
+    var by84b = await w84b2.byId(ids84b[0]);
+    var sOff84b = await w84b2.settleTx({ id: ids84b[0] }, 99);
+    var rOff84b = await w84b2.refundTx({ id: ids84b[0] });
+    var bal84b = await w84b2.balance();
+    var stats84b1 = await st84b2.archiveStats();
+    var man84b = await w84b2.sealManifest("txn");
+    var vm84b = SS83.verifyManifest(man84b);
+    t("FI-84b IDB 外置权威索引在 IDB：localStorage 镜像写失败被强制注入，外置仍成功；重启后旧结算键仍 archived fail-closed、余额不变",
+      ar84b && ar84b.ok === true && stats84b0.txnSeals === 3 &&
+      exp84b && exp84b.ok === true &&
+      off84b && off84b.ok === true && off84b.offloaded === exp84b.bundle.segments.length &&
+      stats84b1.txnSeals === 0 && vm84b.ok === true &&
+      by84b && by84b.archived === true && by84b.status === "ARCHIVED" &&
+      sOff84b && sOff84b.ok === false && sOff84b.already === "archived" &&
+      rOff84b && rOff84b.ok === false && rOff84b.already === "archived" &&
+      bal84b === 10200 &&
+      _countKeys83("slot_isealoff_") === 0 && _countKeys83("slot_lsealoff_") === 0,
+      JSON.stringify({ thrown: thrown84b, ar: ar84b, stats0: stats84b0, stats1: stats84b1,
+                       off: off84b, vm: vm84b, by: by84b && { st: by84b.status, ar: by84b.archived },
+                       sOff: sOff84b && { ok: sOff84b.ok, a: sOff84b.already },
+                       rOff: rOff84b && { ok: rOff84b.ok, a: rOff84b.already }, bal: bal84b }));
+  }
+
+  /* FI-84c：查询三态故障关闭 —— 台账损坏 / 段布隆损坏 → unavailable（不是 missing、不派彩）；恢复后 archived */
+  await reset();
+  {
+    _setupLegacy78(10000);
+    var w84c = await _openLegacy78();
+    var tx84c = await w84c.bet(100);
+    var s84c = await w84c.settleTx(tx84c, 150);                 /* 10050 */
+    await _pushOutOfHot78(tx84c.id);
+    await w84c.archiveHistory({ coldCap: 3, txnSealChunkMax: 5 });
+    var exp84c = await w84c.exportSealBundle("txn", {});
+    var off84c = await w84c.offloadSealSegments("txn", exp84c.bundle);
+    var manRaw84c = localStorage.getItem("slot_sealman_txn");
+    /* 1) 台账损坏 → unavailable */
+    localStorage.setItem("slot_sealman_txn", "{corrupt-json");
+    var byBad84c = await w84c.byId(tx84c.id);
+    var sBad84c = await w84c.settleTx({ id: tx84c.id }, 99);
+    var rBad84c = await w84c.refundTx({ id: tx84c.id });
+    var balBad84c = w84c.balance();
+    /* 2) 恢复台账 → archived 恢复 */
+    localStorage.setItem("slot_sealman_txn", manRaw84c);
+    var byOk84c = await w84c.byId(tx84c.id);
+    /* 3) 段布隆损坏 → unavailable */
+    var manObj84c = JSON.parse(manRaw84c);
+    manObj84c.segments[0].bloom = "zz";
+    localStorage.setItem("slot_sealman_txn", JSON.stringify(manObj84c));
+    var byBloom84c = await w84c.byId(tx84c.id);
+    localStorage.setItem("slot_sealman_txn", manRaw84c);
+    /* 4) 损坏后写入触发自愈：备份原台账 + 标 degraded → 查询仍 unavailable（不静默退化为 missing） */
+    localStorage.setItem("slot_sealman_txn", "{corrupt-again");
+    await w84c.sealManifest("txn");
+    var byHeal84c = await w84c.byId(tx84c.id);
+    var sHeal84c = await w84c.settleTx({ id: tx84c.id }, 99);
+    var bak84c = localStorage.getItem("slot_sealman_txn_bak") === "{corrupt-again";
+    localStorage.setItem("slot_sealman_txn", manRaw84c);
+    /* 5) 结算台账损坏 → adjustOnceTx / closeRoundTx 同样 unavailable（不派彩） */
+    localStorage.setItem("slot_sealman_settle", "{corrupt-settle");
+    var adjBad84c = await w84c.adjustOnceTx("f84c-adj", 1, "ADJ");
+    var crBad84c = await w84c.closeRoundTx([], 5, "f84c-cr");
+    var balSettleBad84c = w84c.balance();
+    localStorage.removeItem("slot_sealman_settle");
+    /* ===== IDB 侧：直接损坏 sealManifest 记录 ===== */
+    await reset();
+    var w84cI = new CC.Wallet("slot"); await w84cI.ready;
+    await w84cI.setTo(10000, "TOPUP");
+    var ids84cI = [];
+    for (var i84c = 0; i84c < 4; i84c++) {
+      var bt84c = await w84cI.bet(100);
+      ids84cI.push(bt84c.id);
+      var stl84c = await w84cI.settleTx(bt84c, 150);
+      if (!stl84c || stl84c.ok !== true) throw new Error("FI-84c settle failed");
+      await _sleep83(4);
+    }
+    var st84c = await CC.IdbStore.open();
+    await st84c.archiveHistory({ txnBefore: Date.now() + 100000, settleBefore: Date.now() + 100000,
+      logKeep: 4, logArchiveCap: 100, txnArchiveCap: 1, settleArchiveCap: 50 });
+    var exp84cI = await w84cI.exportSealBundle("txn", {});
+    var off84cI = await w84cI.offloadSealSegments("txn", exp84cI.bundle);
+    var origMan84c = await _rawGet84(st84c, "sealManifest", "txn");
+    await _rawPut84(st84c, "sealManifest", "txn", { proto: "broken" });
+    var byBad84cI = await w84cI.byId(ids84cI[0]);
+    var sBad84cI = await w84cI.settleTx({ id: ids84cI[0] }, 99);
+    var rBad84cI = await w84cI.refundTx({ id: ids84cI[0] });
+    var balBad84cI = await w84cI.balance();
+    await _rawPut84(st84c, "sealManifest", "txn", origMan84c);
+    var byOk84cI = await w84cI.byId(ids84cI[0]);
+    /* 段布隆损坏（IDB 侧） */
+    var badBloomMan = JSON.parse(JSON.stringify(origMan84c));
+    badBloomMan.segments[0].bloom = "not-a-bloom";
+    await _rawPut84(st84c, "sealManifest", "txn", badBloomMan);
+    var byBloom84cI = await w84cI.byId(ids84cI[0]);
+    await _rawPut84(st84c, "sealManifest", "txn", origMan84c);
+    /* 结算台账损坏（settle 类）→ closeRoundTx / adjustOnceTx 也必须 unavailable 而不是当作可结算 */
+    var origManSettle84c = await _rawGet84(st84c, "sealManifest", "settle");
+    await _rawPut84(st84c, "sealManifest", "settle", { proto: "broken" });
+    var crBloom84cI = await w84cI.closeRoundTx([], 5, "f84c-bloom");
+    var adjBloom84cI = await w84cI.adjustOnceTx("f84c-adj", 1, "ADJ");
+    var balSettleBad84cI = await w84cI.balance();
+    if (origManSettle84c === undefined) await _rawDel84(st84c, "sealManifest", "settle");
+    else await _rawPut84(st84c, "sealManifest", "settle", origManSettle84c);
+    t("FI-84c 查询三态故障关闭：台账损坏/段布隆损坏 → unavailable（legacy+IDB 交易查询与 settle/refund/closeRound 全部拒绝派彩），恢复后 archived；自愈保留 degraded 仍 fail-closed",
+      s84c && s84c.ok === true && exp84c && exp84c.ok === true && off84c && off84c.ok === true &&
+      byBad84c && byBad84c.unavailable === true && byBad84c.status === "UNAVAILABLE" &&
+      sBad84c && sBad84c.ok === false && sBad84c.already === "unavailable" && sBad84c.error === "seal_index_unavailable" &&
+      rBad84c && rBad84c.ok === false && rBad84c.already === "unavailable" &&
+      balBad84c === 10050 &&
+      byOk84c && byOk84c.archived === true &&
+      byBloom84c && byBloom84c.unavailable === true &&
+      byHeal84c && byHeal84c.unavailable === true && bak84c &&
+      sHeal84c && sHeal84c.ok === false && sHeal84c.already === "unavailable" &&
+      adjBad84c && adjBad84c.ok === false && adjBad84c.already === "unavailable" &&
+      crBad84c && crBad84c.ok === false && crBad84c.already === "unavailable" &&
+      balSettleBad84c === 10050 &&
+      off84cI && off84cI.ok === true &&
+      byBad84cI && byBad84cI.unavailable === true && byBad84cI.status === "UNAVAILABLE" &&
+      sBad84cI && sBad84cI.ok === false && sBad84cI.already === "unavailable" && sBad84cI.error === "seal_index_unavailable" &&
+      rBad84cI && rBad84cI.ok === false && rBad84cI.already === "unavailable" &&
+      balBad84cI === 10200 &&
+      byOk84cI && byOk84cI.archived === true &&
+      byBloom84cI && byBloom84cI.unavailable === true &&
+      crBloom84cI && crBloom84cI.ok === false && crBloom84cI.already === "unavailable" &&
+      crBloom84cI.error === "seal_index_unavailable" &&
+      adjBloom84cI && adjBloom84cI.ok === false && adjBloom84cI.already === "unavailable" &&
+      balSettleBad84cI === 10200,
+      JSON.stringify({ legacy: { off: off84c && off84c.ok, byBad: byBad84c, sBad: sBad84c && { ok: sBad84c.ok, a: sBad84c.already, e: sBad84c.error },
+                        rBad: rBad84c && { ok: rBad84c.ok, a: rBad84c.already }, byOk: byOk84c && { ar: byOk84c.archived },
+                        byBloom: byBloom84c, byHeal: byHeal84c, sHeal: sHeal84c && { a: sHeal84c.already }, bak: bak84c },
+                       idb: { off: off84cI && off84cI.ok, byBad: byBad84cI, sBad: sBad84cI && { ok: sBad84cI.ok, a: sBad84cI.already, e: sBad84cI.error },
+                        rBad: rBad84cI && { ok: rBad84cI.ok, a: rBad84cI.already }, bal: balBad84cI,
+                        byOk: byOk84cI && { ar: byOk84cI.archived }, byBloom: byBloom84cI,
+                        crBloom: crBloom84cI && { ok: crBloom84cI.ok, a: crBloom84cI.already, e: crBloom84cI.error },
+                        adjBloom: adjBloom84cI && { ok: adjBloom84cI.ok, a: adjBloom84cI.already },
+                        balSettle: balSettleBad84cI } }));
+  }
+
+  /* FI-84d：导入摘要验证 —— 数量相同但内容被破坏的段必须按包修复（repaired），不能直接跳过 */
+  await reset();
+  {
+    var w84d = new CC.Wallet("slot"); await w84d.ready;
+    await w84d.setTo(10000, "TOPUP");
+    for (var i84d = 0; i84d < 4; i84d++) {
+      var bt84d = await w84d.bet(100);
+      var stl84d = await w84d.settleTx(bt84d, 150);
+      if (!stl84d || stl84d.ok !== true) throw new Error("FI-84d settle failed");
+      await _sleep83(4);
+    }
+    var st84d = await CC.IdbStore.open();
+    await st84d.archiveHistory({ txnBefore: Date.now() + 100000, settleBefore: Date.now() + 100000,
+      logKeep: 4, logArchiveCap: 100, txnArchiveCap: 1, settleArchiveCap: 50 });
+    var exp84d = await w84d.exportSealBundle("txn", {});
+    var nSeg84d = exp84d.bundle.segments.length;
+    var imp0_84d = await w84d.importSealBundle(exp84d.bundle);      /* 本地完整 → 全部跳过 */
+    var seg84d = exp84d.bundle.segments[0];
+    var keys84d = Object.keys(seg84d.records);
+    var bogusKey84d = SS83.hash128("bogus-84d");
+    await _rawDel84(st84d, "txnSeals", keys84d[0]);
+    await _rawPut84(st84d, "txnSeals", bogusKey84d, { status: "SETTLED", game: "slot", amount: 1, t: 1, s: seg84d.seq });
+    var imp1_84d = await w84d.importSealBundle(exp84d.bundle);      /* 数量相同但摘要不同 → 修复 */
+    var restoredRow84d = await _rawGet84(st84d, "txnSeals", keys84d[0]);
+    var bogusRow84d = await _rawGet84(st84d, "txnSeals", bogusKey84d);
+    var imp2_84d = await w84d.importSealBundle(exp84d.bundle);      /* 修复后 → 全部跳过 */
+    /* legacy 侧：篡改冻结分块（同数量不同内容）→ 台账标 tampered（不覆盖原摘要）→ 导入按包修复 */
+    _setupLegacy78(10000);
+    var w84dL = await _openLegacy78();
+    var tx84dL = await w84dL.bet(100);
+    var s84dL = await w84dL.settleTx(tx84dL, 150);
+    await _pushOutOfHot78(tx84dL.id);
+    await w84dL.archiveHistory({ coldCap: 3, txnSealChunkMax: 5 });
+    var exp84dL = await w84dL.exportSealBundle("txn", {});
+    var seg84dL = exp84dL.bundle.segments[0];
+    var lKeys84d = Object.keys(seg84dL.records);
+    var lChunkKey84d = "slot_txnseal_" + (seg84dL.seq - 1);
+    var lChunk84d = JSON.parse(localStorage.getItem(lChunkKey84d));
+    delete lChunk84d[lKeys84d[0]];
+    lChunk84d[SS83.hash128("bogus-84d-legacy")] = { status: "SETTLED", game: "slot", amount: 1, t: 1, sealed: true };
+    localStorage.setItem(lChunkKey84d, JSON.stringify(lChunk84d));
+    var manTamper84d = await w84dL.sealManifest("txn");
+    var vmTamper84d = SS83.verifyManifest(manTamper84d);
+    var expTamper84d = await w84dL.exportSealBundle("txn", {});
+    var imp1_84dL = await w84dL.importSealBundle(exp84dL.bundle);
+    var lChunkAfter84d = JSON.parse(localStorage.getItem(lChunkKey84d));
+    var lDigest84d = SS83.describeRecords(lChunkAfter84d).digest;
+    var manAfterImp84dL = await w84dL.sealManifest("txn");
+    var vmAfterImp84dL = SS83.verifyManifest(manAfterImp84dL);
+    var imp2_84dL = await w84dL.importSealBundle(exp84dL.bundle);
+    t("FI-84d 导入摘要校验：IDB 本地段数量相同但内容被破坏（删真行+插伪行）→ 首次导入全跳过、篡改后 repaired=1 精确恢复、再次导入全跳过；legacy 篡改分块 → 台账标 tampered 且导出拒绝 → 导入修复",
+      imp0_84d && imp0_84d.ok === true && imp0_84d.skipped === nSeg84d && imp0_84d.repaired === 0 &&
+      imp1_84d && imp1_84d.ok === true && imp1_84d.repaired === 1 && imp1_84d.imported === 0 &&
+      imp1_84d.skipped === nSeg84d - 1 &&
+      restoredRow84d && restoredRow84d.s === seg84d.seq && bogusRow84d === undefined &&
+      imp2_84d && imp2_84d.ok === true && imp2_84d.skipped === nSeg84d && imp2_84d.repaired === 0 &&
+      s84dL && s84dL.ok === true && exp84dL && exp84dL.ok === true &&
+      vmTamper84d.ok === false && (vmTamper84d.errors || []).indexOf("tampered@" + seg84dL.seq) >= 0 &&
+      expTamper84d && expTamper84d.ok === false &&
+      imp1_84dL && imp1_84dL.ok === true && imp1_84dL.repaired === 1 &&
+      lDigest84d === seg84dL.digest && lChunkAfter84d[lKeys84d[0]] && !lChunkAfter84d[SS83.hash128("bogus-84d-legacy")] &&
+      vmAfterImp84dL.ok === true &&
+      imp2_84dL && imp2_84dL.ok === true && imp2_84dL.repaired === 0 && imp2_84dL.skipped === exp84dL.bundle.segments.length,
+      JSON.stringify({ idb: { nSeg: nSeg84d, imp0: imp0_84d, imp1: imp1_84d, imp2: imp2_84d,
+                             restored: !!restoredRow84d, bogusGone: bogusRow84d === undefined },
+                       legacy: { vmTamper: vmTamper84d, expTamper: expTamper84d && { ok: expTamper84d.ok, err: expTamper84d.error },
+                                 imp1: imp1_84dL, imp2: imp2_84dL, digestOk: lDigest84d === seg84dL.digest,
+                                 vmAfter: vmAfterImp84dL } }));
+  }
+
+  /* FI-84e：段包容量/序号约束 —— 超容量、异常 cap、非法 seq/fromSeq 全部拒绝 */
+  await reset();
+  {
+    var SS84e = CC.SealSegments;
+    var man84e = SS84e.newManifest("txn", 4);
+    var recs84e = {};
+    for (var i84e = 0; i84e < 4; i84e++) recs84e[SS84e.hash128("r84e-" + i84e)] = { status: "SETTLED", amount: 1, t: 1000 + i84e };
+    SS84e.freezeSegment(man84e, 1, recs84e, { createdAt: 1, frozenAt: 2 });
+    var b84e = SS84e.makeBundle(man84e, [{ seq: 1, records: recs84e, createdAt: 1, frozenAt: 2 }]);
+    var okB84e = SS84e.verifyBundle(b84e).ok;
+    function _mut84e(fn) {
+      var c = JSON.parse(JSON.stringify(b84e));
+      fn(c);
+      return SS84e.verifyBundle(c);
+    }
+    var eOver84e = _mut84e(function (c) { c.segments[0].cap = 2; });
+    var eCap0_84e = _mut84e(function (c) { c.segments[0].cap = 0; });
+    var eCapNeg84e = _mut84e(function (c) { c.segments[0].cap = -5; });
+    var eCapBig84e = _mut84e(function (c) { c.segments[0].cap = 9999999; });
+    var eCapStr84e = _mut84e(function (c) { c.segments[0].cap = "x"; });
+    var eSeq0_84e = _mut84e(function (c) { c.segments[0].seq = 0; });
+    var eSeqNeg84e = _mut84e(function (c) { c.segments[0].seq = -1; });
+    var eFrom84e = _mut84e(function (c) { c.fromSeq = -1; });
+    var eCount84e = _mut84e(function (c) { c.segments[0].count = 5; });
+    function _has84e(r, tok) {
+      return !!(r && r.ok === false && (r.errors || []).some(function (x) { return String(x).indexOf(tok) === 0; }));
+    }
+    var bOver84e = JSON.parse(JSON.stringify(b84e));
+    bOver84e.segments[0].cap = 2;
+    var w84e = new CC.Wallet("slot"); await w84e.ready;
+    var offOver84e = await w84e.offloadSealSegments("txn", bOver84e);
+    var impOver84e = await w84e.importSealBundle(bOver84e);
+    t("FI-84e 段包容量/序号约束：count>cap、cap≤0/超协议上限/非数字、seq≤0、fromSeq<1 全部校验失败并拒绝导入/外置",
+      okB84e && _has84e(eOver84e, "over_cap") && _has84e(eCap0_84e, "bad_cap") && _has84e(eCapNeg84e, "bad_cap") &&
+      _has84e(eCapBig84e, "bad_cap") && _has84e(eCapStr84e, "bad_cap") &&
+      _has84e(eSeq0_84e, "bad_seq") && _has84e(eSeqNeg84e, "bad_seq") && _has84e(eFrom84e, "bad_range") &&
+      _has84e(eCount84e, "count@") &&
+      offOver84e.ok === false && offOver84e.error === "invalid_bundle" &&
+      impOver84e.ok === false && impOver84e.error === "invalid_bundle",
+      JSON.stringify({ okB: okB84e, over: eOver84e.errors, cap0: eCap0_84e.errors, capBig: eCapBig84e.errors,
+                       capStr: eCapStr84e.errors, seq0: eSeq0_84e.errors, seqNeg: eSeqNeg84e.errors,
+                       from: eFrom84e.errors, count: eCount84e.errors,
+                       off: offOver84e && { ok: offOver84e.ok, e: offOver84e.error },
+                       imp: impOver84e && { ok: impOver84e.ok, e: impOver84e.error } }));
+  }
+
+  /* FI-84f：长期台账压力 —— 500 个满载外置段（15 万条记录）元数据线性增长、查询性能与误命中 */
+  await reset();
+  {
+    var SS84f = CC.SealSegments;
+    var NSEG84f = 500;
+    var m84f = SS84f.newManifest("txn", 300);
+    for (var s84f = 1; s84f <= NSEG84f; s84f++) {
+      var rr84f = {};
+      for (var j84f = 0; j84f < 300; j84f++) rr84f[SS84f.hash128("p84f-" + s84f + "-" + j84f)] = { status: "SETTLED", amount: 1, t: 1000 + j84f };
+      SS84f.freezeSegment(m84f, s84f, rr84f, { createdAt: 1, frozenAt: 2 });
+      m84f.segments[m84f.segments.length - 1].state = "offloaded";
+    }
+    var bytes84f = JSON.stringify(m84f).length;
+    var vm84f = SS84f.verifyManifest(m84f);
+    var t0_84f = Date.now(), hit84f = 0;
+    for (var q84f = 0; q84f < 500; q84f++) {
+      if (SS84f.offloadedHit(m84f, SS84f.hash128("f84f-unknown-" + q84f)).state === "hit") hit84f++;
+    }
+    var ms84f = Date.now() - t0_84f;
+    var perSeg84f = Math.round(bytes84f / NSEG84f);
+    t("FI-84f 长期台账压力：500 个满载外置段（15 万条记录）校验自洽、500 次未知查询误命中 ≤3 且总耗时 <1.5s；记录元数据线性增长（~" + perSeg84f + " B/段）",
+      vm84f.ok === true && hit84f <= 3 && ms84f < 1500 && perSeg84f > 0 && perSeg84f < 4000,
+      JSON.stringify({ segs: NSEG84f, records: NSEG84f * 300, bytes: bytes84f, perSeg: perSeg84f,
+                       hit: hit84f, ms: ms84f, perLookupUs: Math.round(ms84f * 1000 / 500) }));
+  }
+
   unpatchAll();
 
   var dom = document.getElementById("out");

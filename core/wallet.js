@@ -94,8 +94,11 @@ window.CasinoCore = window.CasinoCore || {};
         if (m && m[hash]) return m[hash];
       } catch (e) {}
     }
-    /* P1（R28）：本地未命中 → 查外置段布隆过滤器（archived 三态，fail-closed） */
-    if (_sealOffPossible("settle", hash)) return { archived: true, sealed: true, t: 0, total: null };
+    /* P1（R28/R29）：本地未命中 → 查外置段台账逐段布隆（三态：hit → archived fail-closed；
+       unavailable → 不可读/损坏，绝不当作未找到；miss → 确定未外置） */
+    var off83 = _sealOffState("settle", hash);
+    if (off83 === "hit") return { archived: true, sealed: true, t: 0, total: null };
+    if (off83 === "unavailable") return { unavailable: true, sealed: false, t: 0, total: null };
     return null;
   }
   /* P2（R26）：终态交易封存——冷流水表被滚动挤出时压成幂等指纹（哈希 → status/game/amount），
@@ -115,9 +118,13 @@ window.CasinoCore = window.CasinoCore || {};
         if (m && m[hash]) return m[hash];
       } catch (e) {}
     }
-    /* P1（R28）：本地未命中 → 外置段布隆过滤器（可能已外置 → archived 哨兵，绝不当作未终结） */
-    if (_sealOffPossible("txn", hash)) {
+    /* P1（R28/R29）：本地未命中 → 外置段台账三态（archived / unavailable / miss） */
+    var offTxn = _sealOffState("txn", hash);
+    if (offTxn === "hit") {
       return { archived: true, sealed: true, status: "ARCHIVED", game: null, amount: 0, t: 0 };
+    }
+    if (offTxn === "unavailable") {
+      return { unavailable: true, sealed: false, status: "UNAVAILABLE", game: null, amount: 0, t: 0 };
     }
     return null;
   }
@@ -211,12 +218,12 @@ window.CasinoCore = window.CasinoCore || {};
     return n;
   }
 
-  /* ================= P1（R28）：封存段协议 v1 —— legacy 适配层 =================
+  /* ================= P1（R28/R29）：封存段协议 v1 —— legacy 适配层 =================
    * 分块 slot_txnseal_<n>/slot_settleseal_<n> 即段载荷（seq = n+1）；
-   * 台账 slot_sealman_<kind> 记录每段摘要/链检查点/外置状态；
-   * slot_lsealoff_<kind> 是外置段并集布隆（本地未命中时判定 archived 三态）。 */
+   * 台账 slot_sealman_<kind> 记录每段摘要/链检查点/外置状态，是外置索引的唯一权威：
+   *   R29 起不再写 slot_lsealoff_<kind> 并集布隆镜像（并集饱和 + 双写不一致），
+   *   查询直接读台账并逐段做三态判定（hit / miss / unavailable）。 */
   var SEALMAN_P = "slot_sealman_";
-  var SEALOFF_P = "slot_lsealoff_";
   function _SS() {
     return (typeof window !== "undefined" && window.CasinoCore && window.CasinoCore.SealSegments) || null;
   }
@@ -224,18 +231,48 @@ window.CasinoCore = window.CasinoCore || {};
   function _sealPrefixOf(kind) { return kind === "settle" ? SEALKEY_P : TSEALKEY_P; }
   function _sealChunkKeysOf(kind) { return kind === "settle" ? _sealChunkKeys() : _txnSealChunkKeys(); }
   function _sealManKey(kind) { return SEALMAN_P + kind; }
-  function _sealOffKey(kind) { return SEALOFF_P + kind; }
+  /* 读台账并区分「不存在（全新）/ 损坏（不可用）」——查询侧必须 fail-closed */
+  function _sealManRead(kind) {
+    var SS = _SS();
+    if (!SS) return { man: null, corrupt: false, raw: null };
+    var raw = null;
+    try { raw = localStorage.getItem(_sealManKey(kind)); } catch (eR) { return { man: null, corrupt: true, raw: null }; }
+    if (raw == null) return { man: null, corrupt: false, raw: null };
+    var man = null;
+    try { man = JSON.parse(raw); } catch (e2) { man = null; }
+    if (!man || typeof man !== "object" || man.proto !== SS.PROTO || man.v !== SS.V ||
+        man.kind !== kind || !Array.isArray(man.segments)) {
+      return { man: null, corrupt: true, raw: raw };
+    }
+    return { man: man, corrupt: false, raw: raw };
+  }
+  /* 外置段三态查询："hit" | "miss" | "unavailable"（R29：逐段布隆，禁止并集饱和判定） */
+  function _sealOffState(kind, hash) {
+    var SS = _SS();
+    if (!SS) return "unavailable";
+    var r = _sealManRead(kind);
+    if (r.corrupt) return "unavailable";
+    if (!r.man) return "miss";
+    var hit = SS.offloadedHit(r.man, hash);
+    return (hit && hit.state) ? hit.state : "unavailable";
+  }
   function _sealManLoad(kind) {
     var SS = _SS();
     if (!SS) return null;
-    var raw = null;
-    try { raw = localStorage.getItem(_sealManKey(kind)); } catch (e) {}
-    var man = null;
-    if (raw) { try { man = JSON.parse(raw); } catch (e2) { man = null; } }
-    if (!man || typeof man !== "object" || man.proto !== SS.PROTO || man.kind !== kind) {
+    var r = _sealManRead(kind);
+    var man = r.man;
+    if (!man) {
       man = SS.newManifest(kind, kind === "settle" ? SEAL_CHUNK_MAX : TSEAL_CHUNK_MAX);
+      /* P1（R29）：台账损坏时备份原始内容并标记 degraded——自愈重建只覆盖本地分块，
+         外置段的幂等证据无法凭空恢复，因此查询保持 unavailable（fail-closed）直到人工处置。 */
+      if (r.corrupt) {
+        man.degraded = true; man.degradedAt = Date.now();
+        try {
+          if (r.raw != null && localStorage.getItem(_sealManKey(kind) + "_bak") == null)
+            localStorage.setItem(_sealManKey(kind) + "_bak", r.raw);
+        } catch (eB) {}
+      }
     }
-    if (!Array.isArray(man.segments)) man.segments = [];
     if (man.cap == null) man.cap = (kind === "settle" ? SEAL_CHUNK_MAX : TSEAL_CHUNK_MAX);
     if (man.nextSeq == null) man.nextSeq = 1;
     if (!man.headChain) man.headChain = SS.genesis(kind);
@@ -247,32 +284,6 @@ window.CasinoCore = window.CasinoCore || {};
       var s = JSON.stringify(man);
       localStorage.setItem(_sealManKey(kind), s);
       return localStorage.getItem(_sealManKey(kind)) === s;
-    } catch (e) { return false; }
-  }
-  function _sealOffWrite(kind, man) {
-    var SS = _SS();
-    if (!SS) return false;
-    var bloom = SS.offloadedBloom(man);
-    var key = _sealOffKey(kind);
-    try {
-      if (bloom) {
-        var s = JSON.stringify({ v: 1, kind: kind, bloom: bloom });
-        localStorage.setItem(key, s);
-        return localStorage.getItem(key) === s;
-      }
-      localStorage.removeItem(key);
-      return localStorage.getItem(key) === null;
-    } catch (e) { return false; }
-  }
-  function _sealOffPossible(kind, hash) {
-    var SS = _SS();
-    if (!SS) return false;
-    try {
-      var raw = localStorage.getItem(_sealOffKey(kind));
-      if (!raw) return false;
-      var o = JSON.parse(raw);
-      if (!o || !o.bloom) return false;
-      return SS.bloomHas(o.bloom, hash);
     } catch (e) { return false; }
   }
   function _sealNextChunkIdx(kind) {
@@ -317,11 +328,19 @@ window.CasinoCore = window.CasinoCore || {};
           entry.restoredAt = Date.now();
           dirty = true;
         }
-        if (entry.count !== st.count || entry.digest !== st.digest || entry.bloom !== st.bloom ||
-            entry.firstT !== st.firstT || entry.lastT !== st.lastT) {
-          entry.count = st.count; entry.digest = st.digest; entry.bloom = st.bloom;
-          entry.firstT = st.firstT; entry.lastT = st.lastT;
-          dirty = true;
+        var sameMeta = (entry.count === st.count && entry.digest === st.digest && entry.bloom === st.bloom &&
+                        entry.firstT === st.firstT && entry.lastT === st.lastT);
+        if (entry.state === "open") {
+          if (!sameMeta) {
+            entry.count = st.count; entry.digest = st.digest; entry.bloom = st.bloom;
+            entry.firstT = st.firstT; entry.lastT = st.lastT;
+            dirty = true;
+          }
+        } else if (!sameMeta) {
+          /* P1（R29）：已冻结段元数据不可被本地损坏/篡改分块覆盖——保留原摘要与链，标 tampered（导出/校验失败，待导入修复） */
+          if (entry.tampered !== true) { entry.tampered = true; dirty = true; }
+        } else if (entry.tampered === true) {
+          delete entry.tampered; dirty = true;
         }
       } else {
         man.segments.push({ seq: seq, state: "open", count: st.count, cap: man.cap,
@@ -370,7 +389,6 @@ window.CasinoCore = window.CasinoCore || {};
       man.gen = (man.gen || 0) + 1;
       man.updatedAt = Date.now();
       _sealManSave(kind, man);
-      _sealOffWrite(kind, man);
     }
     return man;
   }
@@ -462,18 +480,14 @@ window.CasinoCore = window.CasinoCore || {};
       toOff.push(e);
     }
     if (!toOff.length) return { ok: true, offloaded: 0, already: already, seqs: [], bundleId: bundle.bundleId };
-    var oldRaw = null, oldOff = null;
+    var oldRaw = null;
     try { oldRaw = localStorage.getItem(_sealManKey(kind)); } catch (e0) {}
-    try { oldOff = localStorage.getItem(_sealOffKey(kind)); } catch (e1) {}
     var now = Date.now();
     toOff.forEach(function (e) { e.state = "offloaded"; e.offloadedAt = now; e.bundleId = bundle.bundleId; });
     man.gen = (man.gen || 0) + 1; man.updatedAt = now;
-    /* 先写布隆镜像 + 台账并读回验证；任一失败回滚台账、不删本地分块 */
-    var okOff = _sealOffWrite(kind, man);
-    var okMan = okOff && _sealManSave(kind, man);
-    if (!okMan) {
+    /* 先写台账并读回验证（台账即为外置索引的唯一权威）；失败回滚台账、不删本地分块 */
+    if (!_sealManSave(kind, man)) {
       try { if (oldRaw !== null) localStorage.setItem(_sealManKey(kind), oldRaw); else localStorage.removeItem(_sealManKey(kind)); } catch (e2) {}
-      try { if (oldOff !== null) localStorage.setItem(_sealOffKey(kind), oldOff); else localStorage.removeItem(_sealOffKey(kind)); } catch (e3) {}
       return { ok: false, error: "manifest_write_failed" };
     }
     var seqs = [];
@@ -501,7 +515,20 @@ window.CasinoCore = window.CasinoCore || {};
       var e = SS.findSeg(man, seq);
       if (e) {
         if (e.digest !== s.digest || e.chain !== s.chain) return { ok: false, error: "segment_conflict", seq: seq };
-        if (_legacySealPayload(kind, seq)) { skipped++; continue; }
+        var localP = _legacySealPayload(kind, seq);
+        if (localP) {
+          /* P2（R29）：跳过前必须逐字段重算本地分块（数量+摘要+布隆+时间范围）——
+             数量相同但内容被破坏的分块必须按包修复，不能当完整跳过 */
+          var stL = SS.describeRecords(localP);
+          var legacyOk = (typeof s.bloom === "string" && s.bloom.length === 256 &&
+                          SS.buildBloomLegacy(SS.cleanRecords(s.records)) === s.bloom);
+          var same = stL.count === s.count && stL.digest === s.digest &&
+                     (stL.bloom === s.bloom || legacyOk) &&
+                     stL.firstT === s.firstT && stL.lastT === s.lastT;
+          if (same) { skipped++; continue; }
+          plan.push({ seq: seq, src: s, entry: e, mode: "repair" });
+          continue;
+        }
         plan.push({ seq: seq, src: s, entry: e, mode: "restore" });
       } else {
         var maxS = SS.maxSeq(man);
@@ -509,10 +536,9 @@ window.CasinoCore = window.CasinoCore || {};
         plan.push({ seq: seq, src: s, entry: null, mode: "append" });
       }
     }
-    if (!plan.length) return { ok: true, imported: 0, restored: 0, added: 0, skipped: skipped, kind: kind };
-    var oldRaw = null, oldOff = null;
+    if (!plan.length) return { ok: true, imported: 0, restored: 0, added: 0, repaired: 0, skipped: skipped, kind: kind };
+    var oldRaw = null;
     try { oldRaw = localStorage.getItem(_sealManKey(kind)); } catch (e0) {}
-    try { oldOff = localStorage.getItem(_sealOffKey(kind)); } catch (e1) {}
     var writtenKeys = [];
     var now = Date.now();
     for (var p = 0; p < plan.length; p++) {
@@ -536,8 +562,17 @@ window.CasinoCore = window.CasinoCore || {};
       }
       if (it.mode === "restore") {
         it.entry.state = "frozen";
-        delete it.entry.offloadedAt; delete it.entry.bundleId;
+        delete it.entry.offloadedAt; delete it.entry.bundleId; delete it.entry.tampered;
         it.entry.restoredAt = now;
+      } else if (it.mode === "repair") {
+        var er = it.entry;
+        er.state = "frozen"; delete er.offloadedAt; delete er.bundleId; delete er.tampered;
+        er.repairedAt = now;
+        er.count = it.src.count; er.cap = it.src.cap || er.cap;
+        er.digest = it.src.digest; er.bloom = it.src.bloom;
+        er.firstT = it.src.firstT; er.lastT = it.src.lastT;
+        er.prevChain = it.src.prevChain; er.chain = it.src.chain;
+        er.frozenAt = it.src.frozenAt || er.frozenAt || now;
       } else {
         var fr = SS.freezeSegment(man, it.seq, it.src.records, { frozenAt: it.src.frozenAt });
         if (fr.segment.chain !== it.src.chain) {
@@ -552,11 +587,8 @@ window.CasinoCore = window.CasinoCore || {};
       }
     }
     man.gen = (man.gen || 0) + 1; man.updatedAt = now;
-    var okOff = _sealOffWrite(kind, man);
-    var okMan = okOff && _sealManSave(kind, man);
-    if (!okMan) {
+    if (!_sealManSave(kind, man)) {
       try { if (oldRaw !== null) localStorage.setItem(_sealManKey(kind), oldRaw); else localStorage.removeItem(_sealManKey(kind)); } catch (e2) {}
-      try { if (oldOff !== null) localStorage.setItem(_sealOffKey(kind), oldOff); else localStorage.removeItem(_sealOffKey(kind)); } catch (e3) {}
       for (var r3 = 0; r3 < writtenKeys.length; r3++) {
         try {
           if (writtenKeys[r3].had === null) localStorage.removeItem(writtenKeys[r3].key);
@@ -565,9 +597,13 @@ window.CasinoCore = window.CasinoCore || {};
       }
       return { ok: false, error: "manifest_write_failed" };
     }
-    var restored = 0, added = 0;
-    plan.forEach(function (x) { if (x.mode === "restore") restored++; else added++; });
-    return { ok: true, imported: restored + added, restored: restored, added: added, skipped: skipped, kind: kind };
+    var restored = 0, added = 0, repaired = 0;
+    plan.forEach(function (x) {
+      if (x.mode === "restore") restored++;
+      else if (x.mode === "repair") repaired++;
+      else added++;
+    });
+    return { ok: true, imported: restored + added, restored: restored, added: added, repaired: repaired, skipped: skipped, kind: kind };
   }
   var PKEY_P = "slot_pend_";
   /* P2（R18）：待统计事件队列独立键（legacy 后端；IDB 后端用 winEvents 表同事务写入） */
@@ -1322,6 +1358,7 @@ window.CasinoCore = window.CasinoCore || {};
             if (tx && typeof tx === "object") tx.status = r.ok ? "SETTLED" : (r.already && r.already !== "missing" ? r.already : tx.status);
             var out = { ok: !!(r && r.ok === true), already: (r && r.already) ? r.already : null,
                         balance: (r && r.balance != null) ? r.balance : self.balance(), txnId: id };
+            if (r && r.error) out.error = r.error;
             if (r && r.settlement) out.settlement = r.settlement;
             return out;
           });
@@ -1362,7 +1399,8 @@ window.CasinoCore = window.CasinoCore || {};
           return self._afterIdb(r).then(function () {
             if (tx && typeof tx === "object") tx.status = r.ok ? "REFUNDED" : (r.already && r.already !== "missing" ? r.already : tx.status);
             return { ok: !!(r && r.ok === true), already: (r && r.already) ? r.already : null,
-                     balance: (r && r.balance != null) ? r.balance : self.balance(), txnId: id };
+                     balance: (r && r.balance != null) ? r.balance : self.balance(), txnId: id,
+                     error: (r && r.error) ? r.error : undefined };
           });
         });
       }
@@ -1681,6 +1719,7 @@ window.CasinoCore = window.CasinoCore || {};
                         balance: (r && r.balance != null) ? r.balance : self.balance(),
                         closedIds: (r && Array.isArray(r.closedIds)) ? r.closedIds : [] };
             if (r && r.skey) out.skey = r.skey;
+            if (r && r.error) out.error = r.error;
             if (r && r.settlement) out.settlement = r.settlement;
             return out;
           });
@@ -1827,6 +1866,7 @@ window.CasinoCore = window.CasinoCore || {};
             var out = { ok: !!(r && r.ok === true), already: (r && r.already) ? r.already : null,
                         balance: (r && r.balance != null) ? r.balance : self.balance() };
             if (r && r.skey) out.skey = r.skey;
+            if (r && r.error) out.error = r.error;
             if (r && r.settlement) out.settlement = r.settlement;
             return out;
           });
@@ -2254,6 +2294,9 @@ window.CasinoCore = window.CasinoCore || {};
        P1（R28）：记录可能已随段外置（archived 哨兵）→ 仍按终态处理，绝不当作未终结 */
     var seal = _txnSealGet(_settleHash(id));
     if (seal) {
+      if (seal.unavailable) {
+        return { id: id, status: "UNAVAILABLE", game: null, amount: 0, sealed: false, unavailable: true };
+      }
       return { id: id, status: seal.status || "SETTLED", game: seal.game || null,
                amount: (seal.amount != null ? seal.amount : 0), sealed: true,
                archived: (seal.archived === true) || undefined };
@@ -2307,8 +2350,10 @@ window.CasinoCore = window.CasinoCore || {};
     if (!cur) return { ok: false, already: "missing", balance: this.balance() };
     if (cur.status !== "PENDING") {
       if (tx) tx.status = cur.status;
-      /* P2-B（R16）：状态枚举统一小写（与 IDB 及页面判定一致） */
-      return { ok: false, already: String(cur.status || "").toLowerCase(), balance: this.balance() };
+      /* P2-B（R16）：状态枚举统一小写（与 IDB 及页面判定一致）
+         P1（R29）：封存外置索引不可读 → already:"unavailable" + error（fail-closed，绝不重新派彩） */
+      return { ok: false, already: String(cur.status || "").toLowerCase(), balance: this.balance(),
+               error: cur.unavailable ? "seal_index_unavailable" : undefined };
     }
     payout = Math.max(0, Math.floor(payout || 0));
     var st = this._legacyEnsure();
@@ -2349,7 +2394,8 @@ window.CasinoCore = window.CasinoCore || {};
     if (!cur) return { ok: false, already: "missing", balance: this.balance(), txnId: tid };
     if (cur.status !== "PENDING") {
       if (tx) tx.status = cur.status;
-      return { ok: false, already: String(cur.status || "").toLowerCase(), balance: this.balance(), txnId: tid };
+      return { ok: false, already: String(cur.status || "").toLowerCase(), balance: this.balance(), txnId: tid,
+               error: cur.unavailable ? "seal_index_unavailable" : undefined };
     }
     var st = this._legacyEnsure();
     var before = st.credits;
@@ -2428,6 +2474,8 @@ window.CasinoCore = window.CasinoCore || {};
     st.settlements = st.settlements || {};
     var skey = roundKey ? (this.game + "|" + roundKey) : null;
     var exC = skey ? this._settleGet(skey) : null;
+    if (exC != null && exC.unavailable)   /* P1（R29）：外置索引不可读 → fail-closed，禁止当作可结算 */
+      return { ok: false, already: "unavailable", error: "seal_index_unavailable", balance: st.credits, closedIds: [], skey: skey, settlement: exC };
     if (exC != null)    /* P1-1/R25：同 roundKey no-op（含归档幂等记录） */
       return { ok: false, already: "settled", balance: st.credits, closedIds: [], skey: skey, settlement: exC };
     if (!ids.length && !skey && totalReturn > 0)  /* 空 id 无 key：拒绝非零结算 */
@@ -2484,6 +2532,8 @@ window.CasinoCore = window.CasinoCore || {};
     st.settlements = st.settlements || {};
     var skey = this.game + "|" + settlementId;
     var exA = settlementId ? this._settleGet(skey) : null;
+    if (settlementId && exA != null && exA.unavailable)   /* P1（R29）：外置索引不可读 → fail-closed */
+      return { ok: false, already: "unavailable", error: "seal_index_unavailable", balance: st.credits, skey: skey, settlement: exA };
     if (settlementId && exA != null)   /* 同 id no-op（含归档幂等记录） */
       return { ok: false, already: "settled", balance: st.credits, skey: skey, settlement: exA };
     var after = st.credits + amount;
@@ -2529,6 +2579,7 @@ window.CasinoCore = window.CasinoCore || {};
     var e = this._lookupAny(id);
     if (!e) return { ok: false, already: "missing", balance: st.credits };
     if (this.game && e.game && e.game !== this.game) return { ok: false, already: "wrong_game", balance: st.credits };
+    if (e.unavailable) return { ok: false, already: "unavailable", error: "seal_index_unavailable", balance: st.credits };
     if (e.status !== "PENDING") return { ok: false, already: (e.archived ? "archived" : e.status), balance: st.credits };
     var bal = st.credits, jp0 = Math.max(0, Math.floor(st.jackpot || 0));
     /* P1-C（R7）：仅同世代扣池 */
@@ -2554,16 +2605,22 @@ window.CasinoCore = window.CasinoCore || {};
        无令牌 fail-closed：免费转结算键（无注金 id + roundKey）一律拒绝。 */
     if (roundKey && !id && opt.claimTok == null) {
       var anyClaim = this._settleGet("bonus|" + roundKey);
+      if (anyClaim && anyClaim.unavailable)
+        return { ok: false, already: "unavailable", error: "seal_index_unavailable", balance: st.credits };
       return { ok: false,
                already: (anyClaim && anyClaim.type === "bonus_claim" && !anyClaim.done) ? "claim_lost" : "claim_required",
                balance: st.credits };
     }
     var ckey = (roundKey && opt.claimTok != null) ? ("bonus|" + roundKey) : null;
     var ccur = ckey ? this._settleGet(ckey) : null;
+    if (ckey && ccur && ccur.unavailable)
+      return { ok: false, already: "unavailable", error: "seal_index_unavailable", balance: st.credits };
     if (ckey && (!ccur || ccur.type !== "bonus_claim" || ccur.tok !== opt.claimTok ||
                  (opt.claimTab && ccur.tab !== opt.claimTab)))
       return { ok: false, already: "claim_lost", balance: st.credits };
     var exS = skey ? this._settleGet(skey) : null;
+    if (exS != null && exS.unavailable)
+      return { ok: false, already: "unavailable", error: "seal_index_unavailable", balance: st.credits, settlement: exS };
     if (exS != null) {
       return { ok: false, already: "settled", balance: st.credits, settlement: exS };
     }
@@ -2701,6 +2758,9 @@ window.CasinoCore = window.CasinoCore || {};
       try {
         var seal = _txnSealGet(_settleHash(id));
         if (seal) {
+          if (seal.unavailable) {
+            return { id: id, status: "UNAVAILABLE", game: null, amount: 0, sealed: false, unavailable: true };
+          }
           return { id: id, status: seal.status || "SETTLED", game: seal.game || null,
                    amount: (seal.amount != null ? seal.amount : 0), sealed: true,
                    archived: (seal.archived === true) || undefined };
