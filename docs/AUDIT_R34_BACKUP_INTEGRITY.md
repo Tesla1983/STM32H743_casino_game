@@ -1,0 +1,118 @@
+# R34 第二十八轮审计：备份恢复完整性收尾（评审采纳：P1 修复 + 里程碑冻结前验收）
+
+> 评审输入：外部评审确认 R33 方向正确，但指出完整钱包备份恢复存在「备份不完整却可能恢复成功」
+> 的 P1 可靠性缺陷，建议做 R34 收尾后冻结核心功能。本轮全部采纳，真机断电测试仍按用户指示不做。
+
+## 一、评审采纳结论
+
+| 评审意见 | 级别 | 结论 | 落地 |
+| --- | --- | --- | --- |
+| ① 备份缺表可能静默恢复成功（只查备份→库，未反向查库→备份） | 必须 | 采纳 | R34-1 |
+| ② 备份指纹 sha 生成但导入时未校验 | 必须 | 采纳 | R34-1 |
+| ③ 写异常只调 tx.onerror 回调，未真正 tx.abort() | 必须 | 采纳 | R34-1 |
+| ④ keyPath 硬编码表名（txns/winEvents/txnsArchive） | 必须 | 采纳（改运行时 os.keyPath） | R34-1 |
+| ⑤ 备份含设备身份私钥种子、无加密保护 | 强烈建议 | 采纳（WebCrypto 口令加密） | R34-3 |
+| ⑥ legacy 恢复是合并语义非快照，易误导 | 建议 | 采纳（改严格快照，带 undo 链） | R34-1 |
+| ⑦ 审计文档不在仓库（docs/ 被 .gitignore 整目录忽略） | 建议 | 采纳（AUDIT_*.md 放行入库，R28–R33 一并提交） | R34-4 |
+| ⑧ CI 增加 RNG_SIGNER=ON 编译检查 | 建议 | 采纳 | R34-4 |
+| ⑨ 备份功能接入页面 UI | 建议 | 本轮不做（core API + 测试覆盖已完整；单人自用暂无页面入口需求，接口语义见 §四） | 延后 |
+| ⑩ 跨浏览器配置恢复人工验收 | 建议 | 部分采纳（自动测试覆盖等价断言：计数/余额/身份/封存索引；真机跨配置验收由用户自行执行，步骤见 §五） | 记录 |
+| 真机断电恢复测试 | — | 用户明确不做 | 跳过 |
+
+## 二、R34-1 恢复完整性修复（core/idb_store.js + core/wallet.js）
+
+### 2.1 恢复预校验前置（破坏性写之前，失败不触碰原库）
+
+`restoreFullBackup()` 重写为「全部校验通过才开 readwrite 事务」：
+
+1. **store 清单双向一致**：备份 store 集合与当前库 `objectStoreNames` 排序后逐名比对，
+   数量或任一名称不同 → `store_set_mismatch[:name]`（覆盖评审 ①：备份缺表与多表均拒绝；
+   原 `store_missing` 语义并入）。
+2. **行数自洽**：每 store `rows.length === n` 且 `n` 为非负数 → 否则 `count_mismatch:name` /
+   `bad_rows:name` / `bad_count:name`（覆盖评审验收表「截断记录必须拒绝」）。
+3. **指纹重算比对**：与 `fullBackup()` 同口径（排序后 `name|JSON(row)` 串联 hash128），
+   重算结果 ≠ `bk.sha` → `sha_mismatch`；`bk.sha` 缺失或 SealSegments 不可用 →
+   `sha_unavailable`（覆盖评审 ②：篡改任何一行内容——即使数量不变——都被拒绝）。
+
+### 2.2 事务真正中止（覆盖评审 ③）
+
+写回循环中同步异常（如非法键 DataError）改为 `tx.abort()`：真正中止 IndexedDB 事务，
+`clear()` 与已发出的 `put` 一并回滚，原库数据不变；同时 reject `write_failed:name`。
+不再调用 `tx.onerror` 回调（那只是 JS 回调，不等价于 abort）。
+
+### 2.3 keyPath 运行时判定（覆盖评审 ④）
+
+写回时按 `os.keyPath` 属性分支：in-line key store（keyPath 非空）→ `put(row.v)`；
+out-of-line store → `put(row.v, row.k)`。不再硬编码表名，新增 keyPath store 自动正确。
+
+### 2.4 legacy 严格快照语义（覆盖评审 ⑥）
+
+`importWalletBackup` legacy 分支从「合并覆盖」改为**严格快照**：
+
+1. 恢复前对目标端**全部** `slot_*` 键做快照（undo 链覆盖备份外键）。
+2. 删除备份中没有的 `slot_*` 键 → 恢复后状态与备份时刻完全一致。
+3. 写备份内容逐键读回；任一步失败整体回滚（undo 链逆序恢复），原状态不变。
+
+接口语义已在代码注释与本文档声明：恢复是覆盖性操作，调用方须先显式确认。
+
+### 2.5 错误映射统一
+
+新增 `_mapRestoreError()`：预校验/写失败错误码（`store_set_mismatch*`、`sha_*`、
+`count_mismatch:*`、`bad_rows:*`、`bad_count:*`、`write_failed:*`、`bad_backup*`）原样透传，
+其余归 `restore_failed` + detail。调用方可精确区分拒绝原因。
+
+## 三、R34-3 备份口令加密（覆盖评审 ⑤）
+
+**背景**：`fullBackup()` 遍历全部 object store，`sealAuth` 中的设备身份私钥种子随备份导出；
+明文备份不应作为普通数据文件随意分享。
+
+**方案**（WebCrypto，浏览器内自包含，无外部依赖）：
+
+- PBKDF2-SHA256（210000 轮，随机 16B 盐）从口令派生 AES-256-GCM 密钥；
+- 随机 12B IV 加密整个备份 JSON。
+- 封装格式 v2：`{v:2, proto:"casino-wallet-backup-enc", kdf:{algo,iters,salt(b64)}, enc:"AES-GCM", iv(b64), data(b64), at}`。
+- `exportWalletBackup(opts)`：传 `opts.passphrase` → 返回 v2 加密封装（`encrypted:true`）；
+  不传 → 明文 v1 并带 `sensitive:true` 标记（界面应据此提示用户）。
+- `decryptWalletBackup(env, passphrase)`：解封装出 v1 明文备份，再走 `importWalletBackup`。
+  GCM 认证失败（错口令/密文被改）→ `wrong_passphrase`；封装结构非法 → `bad_enc_backup`。
+
+**明确边界**：这是传输/落盘保护，不是防专业攻击者的密钥体系（评审也明确不要求）；
+口令强度由使用者负责，文档如实记录。
+
+## 四、备份功能形态说明（覆盖评审「UI 入口缺失」）
+
+本轮 `exportWalletBackup / decryptWalletBackup / importWalletBackup` 定位为**核心层 API**
+（core/wallet.js），测试覆盖完整（R34-c 系列 + FI-90 系列）。单人自用场景暂不接游戏页面 UI；
+若后续需要，页面侧最小流程为：导出（建议带口令）→ 下载 JSON → 导入前确认覆盖 →
+v2 先解密 → 恢复结果展示（`restored:true` / 具体错误码）。
+
+## 五、跨浏览器配置恢复验收步骤（供用户真机执行）
+
+1. 旧配置：正常游玩产生余额/交易/结算/归档后，`exportWalletBackup({passphrase:"..."})` 导出加密备份。
+2. 新配置（干净浏览器 profile）：打开任意游戏页，控制台
+   `await CasinoCore.wallet.decryptWalletBackup(env, "...")` → `importWalletBackup(fb)`。
+3. 核对：余额一致、`txns` 计数一致、幂等回执（settlements）一致、归档可查、封存链
+   （sealSegments/sealManifest）完整、`sealIdentity().pub` 与备份前一致。
+4. 损坏演练：删除备份中任一 store、篡改一行、截断 rows、错口令——均应被拒绝且新配置原状态不变。
+
+## 六、测试与回归
+
+- `wallet_idb_test.html`：R33-b6 断言适配双向清单语义（`store_set_mismatch`）；
+  新增 R34-c1 备份缺 txns 表拒绝、c2 缺 sealAuth 表拒绝、c3 篡改记录（数量不变）sha 拒绝、
+  c3b 截断 rows 拒绝、c4 重写后正常恢复、c5 拒绝后交易原样保留、c6 加密导出结构、
+  c7 明文 sensitive 标记、c8 错口令拒绝、c9 解密等价（sha 相等）、c10 解密后恢复成功。
+  **106 → 117 项通过。**
+- `fault_injection_test.html`：新增 FI-90a legacy 加密导出、90b 解密等价、
+  90c 严格快照（备份外 `slot_*` 键被删除 + 余额回备份时点）。**182 → 185 项通过。**
+- 全量回归：core 14 + bj 36 + baccarat 11 + fairness 18 + seal_auth 15 + wallet_idb 117 +
+  FI 185 + e2e 48 + pages_load + capacity 2 + fw_sim 4000 轮 + py_compile + rng_audit
+  （偏置拦截 rc=1 / reseed / game 层）全绿。
+
+## 七、已知限制（如实记录）
+
+- 真机断电恢复测试未做（用户指示）；H743 真机 flash 寄存器序列未实测。
+- dice_browser_smoke 本机 3/7 既有失败（R32 起即存在，CI 环境通过；非本轮引入）。
+- `sha` 为 hash128（完整性校验，非抗碰撞认证）——备份可检测**意外损坏**与**无意篡改**，
+  不防拥有数据并重算指纹的主动攻击者（该威胁模型已由 R31/R32 的 Ed25519 签名覆盖）。
+- RNG_SIGNER=ON 业务链路仍未接入；CI 已加 ON 配置编译检查防漂移。
+- 备份页面 UI 入口延后（见 §四）。

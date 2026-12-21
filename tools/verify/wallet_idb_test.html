@@ -688,17 +688,103 @@ window.runIdbTests = async function () {
   var bad33 = await w33.importWalletBackup({ proto: "wrong" });
   t("R33-b5 坏备份 → bad_backup fail-closed（不改动现有库）",
     bad33 && bad33.ok === false && bad33.error === "bad_backup", JSON.stringify(bad33 && bad33.error));
-  /* 备份含未知 store（版本不匹配）→ 拒绝 */
+  /* 备份含未知 store（版本不匹配）→ 拒绝。R34-1：改为双向 store 集合校验，
+     备份多表与缺表同样报 store_set_mismatch（语义更准确） */
   var bkBad33 = JSON.parse(JSON.stringify(bk33.backup));
   bkBad33.stores.__future_store__ = { n: 1, rows: [{ k: "x", v: 1 }] };
   var bad233 = await w33.importWalletBackup(bkBad33);
-  t("R33-b6 含未知 store 的备份 → store_missing 拒绝（版本门禁）",
-    bad233 && bad233.ok === false && bad233.error === "store_missing:__future_store__",
+  t("R33-b6 含未知 store 的备份 → store_set_mismatch 拒绝（R34-1 双向清单校验）",
+    bad233 && bad233.ok === false && bad233.error === "store_set_mismatch",
     JSON.stringify(bad233 && bad233.error));
   /* 恢复失败后钱包仍可用（余额查询正常） */
   var balAfter33 = await w33.balance();
   t("R33-b7 恢复失败路径不影响钱包可用性",
     balAfter33 === balB33, JSON.stringify({ b: balAfter33 }));
+
+  /* ===== R34-1：备份恢复完整性校验（缺表/指纹/事务中止/快照语义） ===== */
+  /* R34-c1 备份缺表（删除 txns store）→ 拒绝，原库不变 */
+  var bkC1 = JSON.parse(JSON.stringify(bk33.backup));
+  delete bkC1.stores.txns;
+  var rsC1 = await w33.importWalletBackup(bkC1);
+  var balC1 = await w33.balance();
+  t("R34-c1 备份缺 txns 表 → store_set_mismatch 拒绝（原余额不变）",
+    rsC1 && rsC1.ok === false && String(rsC1.error).indexOf("store_set_mismatch") === 0 &&
+    balC1 === balB33, JSON.stringify(rsC1 && { e: rsC1.error, bal: balC1 }));
+  /* R34-c2 备份缺 sealAuth 表 → 拒绝（身份材料缺一不可） */
+  var bkC2 = JSON.parse(JSON.stringify(bk33.backup));
+  delete bkC2.stores.sealAuth;
+  var rsC2 = await w33.importWalletBackup(bkC2);
+  t("R34-c2 备份缺 sealAuth 表 → store_set_mismatch 拒绝",
+    rsC2 && rsC2.ok === false && String(rsC2.error).indexOf("store_set_mismatch") === 0,
+    JSON.stringify(rsC2 && rsC2.error));
+  /* R34-c3 篡改一条交易记录（数量不变）→ sha 指纹不匹配拒绝 */
+  var bkC3 = JSON.parse(JSON.stringify(bk33.backup));
+  if (bkC3.stores.txns && bkC3.stores.txns.rows.length > 0) {
+    var r0 = bkC3.stores.txns.rows[0];
+    if (r0.v && typeof r0.v === "object") r0.v.payout = (r0.v.payout || 0) + 12345;
+  }
+  var rsC3 = await w33.importWalletBackup(bkC3);
+  t("R34-c3 篡改交易记录内容（数量不变）→ sha_mismatch 拒绝",
+    rsC3 && rsC3.ok === false && rsC3.error === "sha_mismatch",
+    JSON.stringify(rsC3 && rsC3.error));
+  /* R34-c3b 行数与声明计数不一致 → count_mismatch 拒绝（预校验，不触碰原库） */
+  var bkC3b = JSON.parse(JSON.stringify(bk33.backup));
+  bkC3b.stores.txns.rows.pop();
+  var rsC3b = await w33.importWalletBackup(bkC3b);
+  t("R34-c3b 截断 rows（n 不符）→ count_mismatch 拒绝",
+    rsC3b && rsC3b.ok === false && String(rsC3b.error).indexOf("count_mismatch:") === 0 &&
+    (await w33.balance()) === balB33, JSON.stringify(rsC3b && rsC3b.error));
+  /* R34-c4 正常恢复仍通过（R34-1 重写后的 happy path 回归） */
+  var rsC4 = await w33.importWalletBackup(bk33.backup);
+  var balC4 = await w33.balance();
+  t("R34-c4 重写后正常恢复仍成功、余额一致",
+    rsC4 && rsC4.ok === true && balC4 === balB33,
+    JSON.stringify(rsC4 && { ok: rsC4.ok, err: rsC4.error, det: rsC4.detail, bal: balC4 }));
+  /* R34-c5 损坏备份恢复失败后交易记录原样保留（数量与恢复前一致） */
+  var txnsBeforeC5 = 0, txnsAfterC5 = 0;
+  await new Promise(function (res) {
+    var tx = w33._store.db.transaction(["txns"], "readonly");
+    tx.objectStore("txns").count().onsuccess = function (e) { txnsBeforeC5 = e.target.result; };
+    tx.oncomplete = res;
+  });
+  var rsC5 = await w33.importWalletBackup(bkC3); /* sha_mismatch，拒绝 */
+  await new Promise(function (res) {
+    var tx = w33._store.db.transaction(["txns"], "readonly");
+    tx.objectStore("txns").count().onsuccess = function (e) { txnsAfterC5 = e.target.result; };
+    tx.oncomplete = res;
+  });
+  t("R34-c5 sha_mismatch 拒绝后交易记录原样保留",
+    rsC5 && rsC5.ok === false && rsC5.error === "sha_mismatch" &&
+    txnsAfterC5 === txnsBeforeC5 && txnsAfterC5 > 0,
+    JSON.stringify({ e: rsC5 && rsC5.error, before: txnsBeforeC5, after: txnsAfterC5 }));
+
+  /* ===== R34-3：备份口令加密 ===== */
+  var bkEnc = await w33.exportWalletBackup({ passphrase: "test-pass-340" });
+  t("R34-c6 加密导出：v2 封装结构完整",
+    bkEnc && bkEnc.ok === true && bkEnc.encrypted === true &&
+    bkEnc.backup && bkEnc.backup.proto === "casino-wallet-backup-enc" &&
+    bkEnc.backup.v === 2 && bkEnc.backup.kdf && bkEnc.backup.kdf.iters > 0 &&
+    typeof bkEnc.backup.iv === "string" && typeof bkEnc.backup.data === "string",
+    JSON.stringify(bkEnc && { ok: bkEnc.ok, proto: bkEnc.backup && bkEnc.backup.proto, enc: bkEnc.encrypted }));
+  var bkPlain = await w33.exportWalletBackup();
+  t("R34-c7 明文导出带 sensitive 标记（含设备身份私钥警示）",
+    bkPlain && bkPlain.ok === true && bkPlain.encrypted === false && bkPlain.sensitive === true &&
+    bkPlain.backup.proto === "casino-wallet-backup",
+    JSON.stringify(bkPlain && { enc: bkPlain.encrypted, s: bkPlain.sensitive }));
+  var decWrong = await w33.decryptWalletBackup(bkEnc.backup, "wrong-pass");
+  t("R34-c8 错口令 → wrong_passphrase 拒绝",
+    decWrong && decWrong.ok === false && decWrong.error === "wrong_passphrase",
+    JSON.stringify(decWrong && decWrong.error));
+  var decOk = await w33.decryptWalletBackup(bkEnc.backup, "test-pass-340");
+  t("R34-c9 正确口令解密出等价 v1 备份",
+    decOk && decOk.ok === true && decOk.backup && decOk.backup.proto === "casino-wallet-backup" &&
+    decOk.backup.sha === bk33.backup.sha,
+    JSON.stringify(decOk && { ok: decOk.ok, shaEq: !!(decOk.backup && decOk.backup.sha === bk33.backup.sha) }));
+  var rsEnc = decOk.ok ? await w33.importWalletBackup(decOk.backup) : null;
+  var balEnc = await w33.balance();
+  t("R34-c10 加密备份解密后恢复成功、余额一致",
+    rsEnc && rsEnc.ok === true && balEnc === balB33,
+    JSON.stringify(rsEnc && { ok: rsEnc.ok, err: rsEnc.error, bal: balEnc }));
 
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");

@@ -3940,6 +3940,40 @@ window.runFaultTests = async function () {
       JSON.stringify({ rs: rs89f && rs89f.ok, threw: threw89, bal: bal89f }));
   }
 
+  /* FI-90（R34-1/R34-3）：legacy 严格快照语义 + 备份加密。
+   * 严格快照：恢复删除备份外 slot_* 键（不再合并覆盖）；加密：legacy 后端同样可加解密。 */
+  await reset();
+  {
+    _setupLegacy78(50000);
+    var w90 = await _openLegacy78();
+    var tx90 = await w90.bet(100);
+    await w90.settleTx(tx90, 150);
+    var bk90 = await w90.exportWalletBackup({ passphrase: "fi90-pass" });
+    t("FI-90a legacy 加密导出：v2 封装结构完整",
+      bk90 && bk90.ok === true && bk90.encrypted === true &&
+      bk90.backup && bk90.backup.proto === "casino-wallet-backup-enc" &&
+      bk90.backup.kdf && typeof bk90.backup.data === "string",
+      JSON.stringify(bk90 && { enc: bk90.encrypted, proto: bk90.backup && bk90.backup.proto }));
+    var dec90 = await w90.decryptWalletBackup(bk90.backup, "fi90-pass");
+    t("FI-90b legacy 解密出 v1 备份（sha 与明文导出口径一致）",
+      dec90 && dec90.ok === true && dec90.backup && dec90.backup.proto === "casino-wallet-backup",
+      JSON.stringify(dec90 && { ok: dec90.ok, err: dec90.error }));
+    /* 严格快照：恢复前先塞两个备份外的 slot_* 键 → 恢复后必须被删除 */
+    var bk90p = dec90.ok ? dec90.backup : null;
+    if (bk90p) {
+      localStorage.setItem("slot_extra_a", "1");
+      localStorage.setItem("slot_extra_b", "2");
+      var rs90 = await w90.importWalletBackup(bk90p);
+      var extraGone = true;
+      try { extraGone = localStorage.getItem("slot_extra_a") === null &&
+                         localStorage.getItem("slot_extra_b") === null; } catch (eX) { extraGone = false; }
+      var bal90 = await w90.balance();
+      t("FI-90c legacy 严格快照恢复：备份外 slot_* 键被删除、余额回到备份时点",
+        rs90 && rs90.ok === true && extraGone && bal90 === 50050,
+        JSON.stringify({ ok: rs90 && rs90.ok, extraGone: extraGone, bal: bal90 }));
+    }
+  }
+
   unpatchAll();
 
   var dom = document.getElementById("out");

@@ -111,6 +111,10 @@ jobs:
         run: |
           cmake -S firmware/rng_dongle -B build-dongle -G Ninja
           cmake --build build-dongle
+      - name: RNG_SIGNER=ON 配置编译检查（保留路径不漂移）
+        run: |
+          cmake -S firmware/rng_dongle -B build-dongle-on -G Ninja -DRNG_SIGNER=ON
+          cmake --build build-dongle-on
       - name: 构建产物与预编译镜像 SHA-256 一致性
         run: |
           ACTUAL=$(sha256sum build-dongle/rng_dongle.bin | awk '{print $1}')

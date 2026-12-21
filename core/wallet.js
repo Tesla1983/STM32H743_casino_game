@@ -3188,14 +3188,85 @@ window.CasinoCore = window.CasinoCore || {};
    *     幂等回执键数与备份一致）。
    *   · legacy：slot_* 全键写回 + 读回比对。
    * 恢复是覆盖性操作：调用方（页面）须先显式确认；本方法不合并、不清空无关键以外的状态。 */
+  /* R34-3：备份口令加密（WebCrypto，浏览器内自包含，无外部依赖）。
+     方案：PBKDF2-SHA256（210000 轮，随机 16B 盐）派生 AES-256-GCM 密钥，
+     随机 12B IV 加密整个备份 JSON。封装格式 v2：
+     { v:2, proto:"casino-wallet-backup-enc", kdf:{algo:"PBKDF2-SHA256", iters, salt(b64)},
+       enc:"AES-GCM", iv(b64), data(b64), at }
+     未加密格式保持 v1（proto "casino-wallet-backup"），import 侧 decryptWalletBackup 解封装。
+     注意：v1 明文备份含设备身份私钥种子（sealAuth store），导出结果带 sensitive 标记，
+     调用方必须提示用户不要当普通文件分享；提供口令则整包加密。 */
+  var PBKDF2_ITERS = 210000;
+  function _b64(buf) {
+    var u = new Uint8Array(buf), s = "";
+    for (var i = 0; i < u.length; i++) s += String.fromCharCode(u[i]);
+    return btoa(s);
+  }
+  function _unb64(s) {
+    var b = atob(String(s)), u = new Uint8Array(b.length);
+    for (var i = 0; i < b.length; i++) u[i] = b.charCodeAt(i);
+    return u;
+  }
+  function _encBackup(backupJson, passphrase) {
+    if (!window.crypto || !window.crypto.subtle || !window.TextEncoder) {
+      return Promise.reject(new Error("crypto_unavailable"));
+    }
+    var salt = window.crypto.getRandomValues(new Uint8Array(16));
+    var iv = window.crypto.getRandomValues(new Uint8Array(12));
+    var te = new TextEncoder();
+    return window.crypto.subtle.importKey("raw", te.encode(String(passphrase)), "PBKDF2", false, ["deriveKey"])
+      .then(function (pk) {
+        return window.crypto.subtle.deriveKey(
+          { name: "PBKDF2", salt: salt, iterations: PBKDF2_ITERS, hash: "SHA-256" },
+          pk, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+      })
+      .then(function (key) {
+        return window.crypto.subtle.encrypt({ name: "AES-GCM", iv: iv }, key, te.encode(backupJson));
+      })
+      .then(function (ct) {
+        return {
+          v: 2, proto: "casino-wallet-backup-enc", at: Date.now(),
+          kdf: { algo: "PBKDF2-SHA256", iters: PBKDF2_ITERS, salt: _b64(salt) },
+          enc: "AES-GCM", iv: _b64(iv), data: _b64(ct)
+        };
+      });
+  }
+  function _decBackup(env, passphrase) {
+    if (!env || env.proto !== "casino-wallet-backup-enc" || !env.kdf || !env.iv || !env.data) {
+      return Promise.reject(new Error("bad_enc_backup"));
+    }
+    var td = new TextDecoder();
+    var te = new TextEncoder();
+    return window.crypto.subtle.importKey("raw", te.encode(String(passphrase)), "PBKDF2", false, ["deriveKey"])
+      .then(function (pk) {
+        return window.crypto.subtle.deriveKey(
+          { name: "PBKDF2", salt: _unb64(env.kdf.salt), iterations: env.kdf.iters || PBKDF2_ITERS, hash: "SHA-256" },
+          pk, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+      })
+      .then(function (key) {
+        return window.crypto.subtle.decrypt({ name: "AES-GCM", iv: _unb64(env.iv) }, key, _unb64(env.data));
+      })
+      .then(function (pt) { return JSON.parse(td.decode(pt)); })
+      .catch(function (e) {
+        /* GCM 认证失败（错口令或密文被改）与其他错误区分 */
+        throw new Error(e && e.name === "OperationError" ? "wrong_passphrase" : "decrypt_failed");
+      });
+  }
   var LS_PREFIX = "slot_";
-  Wallet.prototype.exportWalletBackup = function () {
+  Wallet.prototype.exportWalletBackup = function (opts) {
     var self = this;
     return this.ready.then(function () {
+      function finish(fb) {
+        if (opts && opts.passphrase) {
+          return _encBackup(JSON.stringify(fb), opts.passphrase).then(function (env) {
+            return { ok: true, backend: (self.backend === "idb" ? "idb" : "legacy"), backup: env, encrypted: true };
+          });
+        }
+        /* 明文导出：含设备身份私钥种子，标记 sensitive 供界面警示 */
+        return { ok: true, backend: (self.backend === "idb" ? "idb" : "legacy"), backup: fb, encrypted: false, sensitive: true };
+      }
       if (self.backend === "idb" && self._store && self._store.fullBackup) {
-        return self._store.fullBackup().then(function (fb) {
-          return { ok: true, backend: "idb", backup: fb };
-        });
+        return self._store.fullBackup().then(finish);
       }
       if (self.backend === "blocked") return { ok: false, error: "idb_blocked" };
       /* legacy：全 slot_* 键快照 */
@@ -3212,13 +3283,37 @@ window.CasinoCore = window.CasinoCore || {};
       var SS = _SS();
       var parts = [];
       rows.forEach(function (r) { parts.push(r.k + "|" + String(r.v)); });
-      return { ok: true, backend: "legacy", backup: {
+      return finish({
         v: 1, proto: "casino-wallet-backup", at: Date.now(),
         stores: { __local__ : { n: n, rows: rows } },
         sha: SS ? SS.hash128(parts.join("|")) : null
-      } };
-    }).catch(function () { return { ok: false, error: "backup_failed" }; });
+      });
+    }).catch(function (e) {
+      if (e && e.message === "crypto_unavailable") return { ok: false, error: "crypto_unavailable" };
+      return { ok: false, error: "backup_failed" };
+    });
   };
+  /* R34-3：v2 加密封装解封装（解出 v1 明文备份后再走 importWalletBackup） */
+  Wallet.prototype.decryptWalletBackup = function (env, passphrase) {
+    return _decBackup(env, passphrase).then(function (fb) {
+      return { ok: true, backup: fb };
+    }).catch(function (e) {
+      return { ok: false, error: e && e.message ? e.message : "decrypt_failed" };
+    });
+  };
+  /* R34-1：恢复预校验错误统一映射（store_set_mismatch/sha_mismatch/count_mismatch/
+     bad_rows/sha_unavailable 等来自 idb_store 预校验，透传给调用方区分原因） */
+  function _mapRestoreError(msg) {
+    var m = String(msg || "");
+    if (m === "bad_backup" || m === "bad_backup_local" ||
+        m.indexOf("store_missing:") === 0 || m.indexOf("store_set_mismatch") === 0 ||
+        m.indexOf("count_mismatch:") === 0 || m.indexOf("bad_rows:") === 0 ||
+        m.indexOf("bad_count:") === 0 || m.indexOf("sha_") === 0 ||
+        m.indexOf("write_failed:") === 0) {
+      return { ok: false, error: m };
+    }
+    return { ok: false, error: "restore_failed", detail: m };
+  }
   Wallet.prototype.importWalletBackup = function (backup) {
     var self = this;
     return this.ready.then(function () {
@@ -3228,8 +3323,8 @@ window.CasinoCore = window.CasinoCore || {};
       }
       if (self.backend === "idb" && self._store && self._store.restoreFullBackup) {
         return self._store.restoreFullBackup(backup).then(function (counts) {
-          /* fail-closed：任一 store 计数与备份不一致 → 恢复失败结论（数据已写入，
-             但调用方必须提示用户恢复不完整并重试/回退，不得当成功） */
+          /* R34-1：预校验（store 双向一致 + sha + 行数）已前置到写库之前，
+             写库本身是单事务原子操作（失败 abort 原库不变），此处只剩读回计数复核 */
           var mismatch = [];
           Object.keys(backup.stores).forEach(function (name) {
             var want = (backup.stores[name] && backup.stores[name].n) || 0;
@@ -3245,25 +3340,36 @@ window.CasinoCore = window.CasinoCore || {};
             return { ok: true, restored: true, backend: "idb", counts: counts };
           }).catch(function () { return { ok: true, restored: true, backend: "idb", counts: counts, warn: "balance_check_skipped" }; });
         }).catch(function (e) {
-          var msg = e && e.message ? String(e.message) : "";
-          if (msg === "bad_backup" || msg.indexOf("store_missing:") === 0) return { ok: false, error: msg };
-          return { ok: false, error: "restore_failed", detail: msg };
+          return _mapRestoreError(e && e.message ? e.message : "");
         });
       }
       if (self.backend === "blocked") return { ok: false, error: "idb_blocked" };
-      /* legacy：slot_* 全键写回 + 读回比对 */
+      /* R34-1：legacy 恢复改为严格快照语义——删除目标端全部备份外 slot_* 键，
+         使恢复后状态与备份时刻完全一致（不再是合并覆盖）。带完整 undo 链：
+         任一步失败整体回滚，原状态不变。 */
       var src = backup.stores.__local__;
       if (!src || !Array.isArray(src.rows)) return { ok: false, error: "bad_backup_local" };
       var undo = [], failed = null;
       try {
-        /* 先记录现有关键状态以便失败回退（不删现有 slot_* 键——恢复语义是合并覆盖，
-           备份内的键覆盖当前值；备份外的键保留，避免误删无关状态） */
-        for (var i = 0; i < src.rows.length; i++) {
-          var row = src.rows[i];
+        /* 先对目标端全部 slot_* 键做快照（无论是否在备份中——严格快照需要能删掉多出来的键） */
+        var lsKeys = [];
+        for (var i = 0; i < localStorage.length; i++) {
+          var ck = localStorage.key(i);
+          if (ck && ck.indexOf(LS_PREFIX) === 0) lsKeys.push(ck);
+        }
+        lsKeys.forEach(function (ck) {
+          try { undo.push({ k: ck, v: localStorage.getItem(ck) }); } catch (eG) { undo.push({ k: ck, v: null }); }
+        });
+        /* 删除备份中没有的键 */
+        var bkKeys = {};
+        src.rows.forEach(function (r) { if (r && typeof r.k === "string") bkKeys[r.k] = 1; });
+        lsKeys.forEach(function (ck) { if (!bkKeys[ck]) { localStorage.removeItem(ck); } });
+        /* 写备份内容并逐键读回 */
+        for (var i2 = 0; i2 < src.rows.length; i2++) {
+          var row = src.rows[i2];
           if (!row || typeof row.k !== "string" || row.k.indexOf(LS_PREFIX) !== 0) {
             failed = "bad_key"; break;
           }
-          try { undo.push({ k: row.k, v: localStorage.getItem(row.k) }); } catch (eG) { undo.push({ k: row.k, v: null }); }
           localStorage.setItem(row.k, String(row.v));
           if (localStorage.getItem(row.k) !== String(row.v)) { failed = "readback_mismatch"; break; }
         }

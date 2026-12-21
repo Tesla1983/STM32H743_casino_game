@@ -1554,8 +1554,8 @@ window.CasinoCore = window.CasinoCore || {};
 
   /* R33-2：完整钱包备份——遍历全部 object store 导出所有键值（不做结构假设，
      新增 store 自动覆盖），带 store 清单与计数 + sha（hash128 串联指纹）。
-     恢复流程要求「先入临时库校验再切换」，由 Wallet 层编排；本方法只负责可靠的
-     数据导出/导入与基础一致性校验（store 清单一致 + 计数一致 + sha 一致）。 */
+     R34-1：恢复端（restoreFullBackup）会重算该指纹并比对——sha 缺失/不一致一律拒绝，
+     保证备份内容的完整性可检测。 */
   Store.prototype.fullBackup = function () {
     var self = this;
     return new Promise(function (resolve, reject) {
@@ -1592,41 +1592,78 @@ window.CasinoCore = window.CasinoCore || {};
       });
     });
   };
-  /* R33-2：恢复完整备份——清空全部 store 后原样写回（键与值均来自备份）。
-     仅做基础校验（proto/store 清单/计数/sha）；业务级校验（余额守恒/封存链）由调用方执行。
-     返回写回后的实测计数（调用方据其与备份计数比对）。 */
+  /* R33-2 / R34-1：恢复完整备份。
+     R34-1 修复（外部评审 P1）：
+     1. store 清单双向校验——备份与当前库的 store 集合必须完全一致（备份缺表 = 损坏，
+        拒绝恢复；当前库多表 = 版本迁移规则，v1 不允许，同样拒绝）。
+     2. 导入前重算 hash128 指纹并与 bk.sha 比对（备份生成时的 sha 真正接上校验；
+        篡改任何一行内容——即使数量不变——都会 mismatch 被拒绝）。sha 缺失同样拒绝。
+     3. 计数/行数预校验前置到破坏性写之前：全部校验通过才开 readwrite 事务清库写回，
+        任何写入异常（同步 DataError 或异步请求错误）调用 tx.abort() 真正中止事务，
+        原库数据保持不变；校验失败路径根本不触碰原库。
+     4. keyPath 判定改为运行时 os.keyPath 属性，不再硬编码表名。 */
   Store.prototype.restoreFullBackup = function (bk) {
     var self = this;
+    var SS = (window.CasinoCore && window.CasinoCore.SealSegments) ? window.CasinoCore.SealSegments : null;
+    function prevalidate(bk, names) {
+      /* store 清单双向一致 */
+      var bkNames = Object.keys(bk.stores).sort(), dbNames = names.slice().sort();
+      if (bkNames.length !== dbNames.length) return "store_set_mismatch";
+      for (var i = 0; i < bkNames.length; i++) {
+        if (bkNames[i] !== dbNames[i]) return "store_set_mismatch:" + bkNames[i];
+      }
+      /* 行数与声明计数一致 */
+      for (var nm in bk.stores) {
+        var st = bk.stores[nm] || { n: 0, rows: [] };
+        if (!Array.isArray(st.rows)) return "bad_rows:" + nm;
+        if (st.n !== st.rows.length) return "count_mismatch:" + nm;
+        if (typeof st.n !== "number" || st.n < 0) return "bad_count:" + nm;
+      }
+      /* 指纹重算比对（与 fullBackup 同口径：排序后按 name|JSON(row) 串联 hash128） */
+      if (!SS || !bk.sha) return "sha_unavailable";
+      try {
+        var parts = [];
+        bkNames.forEach(function (nm) {
+          bk.stores[nm].rows.forEach(function (row) { parts.push(nm + "|" + JSON.stringify(row)); });
+        });
+        if (SS.hash128(parts.join("|")) !== bk.sha) return "sha_mismatch";
+      } catch (eH) { return "sha_error"; }
+      return null;
+    }
     return new Promise(function (resolve, reject) {
       if (!bk || typeof bk !== "object" || bk.proto !== "casino-wallet-backup" || !bk.stores) {
         return reject(new Error("bad_backup"));
       }
       var names = Array.prototype.slice.call(self.db.objectStoreNames);
-      /* 备份里的 store 必须全部存在于当前库（缺失 = 版本不匹配，拒绝恢复） */
-      for (var k in bk.stores) {
-        if (names.indexOf(k) < 0) return reject(new Error("store_missing:" + k));
-      }
+      /* 全部预校验在破坏性事务之前完成——失败路径不触碰原库 */
+      var perr = prevalidate(bk, names);
+      if (perr) return reject(new Error(perr));
       var tx = self.db.transaction(names, "readwrite");
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("restore failed")); };
       names.forEach(function (name) { tx.objectStore(name).clear(); });
-      var afterCounts = {};
-      /* keyPath store（txns/winEvents/txnsArchive，键在 value.id）不能显式传键——
-         put(v, k) 会抛 DataError 使整个事务 abort；out-of-line store 才传 row.k */
-      var keyPathStores = { txns: 1, winEvents: 1, txnsArchive: 1 };
+      var aborted = false;
       Object.keys(bk.stores).forEach(function (name) {
         var st = bk.stores[name] || { n: 0, rows: [] };
         var os = tx.objectStore(name);
         st.rows.forEach(function (row) {
           try {
-            if (keyPathStores[name]) os.put(row.v);
-            else os.put(row.v, row.k);
-          } catch (eP) { /* 键格式不合法 → 事务 abort，上层校验失败 */ tx.onerror(eP); }
+            if (os.keyPath && os.keyPath !== null && (!Array.isArray(os.keyPath) || os.keyPath.length)) {
+              /* in-line key store：键来自 value.keyPath，显式传键 DataError */
+              os.put(row.v);
+            } else {
+              os.put(row.v, row.k);
+            }
+          } catch (eP) {
+            /* 同步异常（非法键等）：必须真正 abort 事务，不能只调 onerror 回调 */
+            if (!aborted) { aborted = true; try { tx.abort(); } catch (eA) {} reject(new Error("write_failed:" + name)); }
+          }
         });
       });
       tx.oncomplete = function () {
+        if (aborted) return;
         /* 读回实测计数（fail-closed：读回失败按 0 处理，让上层比对失败） */
         var tx2 = self.db.transaction(names, "readonly");
-        var pending = names.length;
+        var afterCounts = {}, pending = names.length;
         tx2.onerror = tx2.onabort = function () { reject(tx2.error || new Error("verify failed")); };
         names.forEach(function (name) {
           var rq = tx2.objectStore(name).count();
