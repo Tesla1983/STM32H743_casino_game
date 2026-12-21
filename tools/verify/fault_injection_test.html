@@ -4,6 +4,7 @@
 <title>casino — 故障注入矩阵（崩溃模拟）</title>
 <body>
 <pre id="out">running...</pre>
+<script src="../../core/seal_segments.js"></script>
 <script src="../../core/idb_store.js"></script>
 <script src="../../core/wallet.js"></script>
 <script src="../../core/round_store.js"></script>
@@ -2495,6 +2496,345 @@ window.runFaultTests = async function () {
       keys2_82.join(",") === "slot|m-second,slot|a-third",
       JSON.stringify({ keysAll: keysAll82, keys2: keys2_82,
                        ts: all82.map(function (x) { return x.rec && x.rec.t; }) }));
+  }
+
+  /* ================= FI-83（R28）：永久封存指纹「分段协议 v1」================= */
+  var SS83 = CC.SealSegments;
+  function _sleep83(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function _countKeys83(prefix) {
+    var n = 0;
+    for (var k in localStorage) if (k.indexOf(prefix) === 0) n++;
+    return n;
+  }
+  function _sumSegCounts83(man) {
+    var n = 0;
+    (man && man.segments || []).forEach(function (s) { n += (+s.count || 0); });
+    return n;
+  }
+
+  /* FI-83a legacy：分段台账——每段严格有界、摘要/链检查点自洽、导出确定性且封段后写入开新段 */
+  await reset();
+  {
+    _setupLegacy78(200000);
+    var w83a = await _openLegacy78();
+    var okArch83a = true;
+    for (var it83a = 0; it83a < 3; it83a++) {
+      var st83a = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+      for (var j83a = 0; j83a < 260; j83a++) {
+        st83a.journal.push({ id: "f83a-" + it83a + "-" + j83a, game: "slot", type: "SETTLE", amount: 1,
+                             before: 0, after: 0, status: "SETTLED", t: 100000 + it83a * 1000 + j83a });
+      }
+      localStorage.setItem("slot_wallet_state", JSON.stringify(st83a));
+      var ar83a = await w83a.archiveHistory({ coldCap: 10, txnSealChunkMax: 12 });
+      if (!ar83a || ar83a.ok !== true) okArch83a = false;
+    }
+    var stCountA = await w83a.archiveStats();
+    var man83a = await w83a.sealManifest("txn");
+    var vm83a = SS83.verifyManifest(man83a);
+    var maxSeg83a = 0;
+    (man83a && man83a.segments || []).forEach(function (s) { if (+s.count > maxSeg83a) maxSeg83a = +s.count; });
+    var sumSeg83a = _sumSegCounts83(man83a);
+    var exp1_83a = await w83a.exportSealBundle("txn", {});
+    var exp2_83a = await w83a.exportSealBundle("txn", {});
+    var vr83a = exp1_83a && exp1_83a.bundle ? await w83a.verifySealBundle(exp1_83a.bundle) : { ok: false };
+    var manAfterExp83a = await w83a.sealManifest("txn");
+    var man83a2 = await w83a.sealManifest("txn");
+    t("FI-83a legacy 分段台账：段 ≤ 12 条且链连续、记录总数与封存一致；导出包校验通过且 bundleId 确定可复现",
+      okArch83a && man83a && vm83a.ok === true && maxSeg83a > 0 && maxSeg83a <= 12 &&
+      sumSeg83a === stCountA.txnSeals && sumSeg83a >= 120 &&
+      man83a.gen > 0 && man83a.nextSeq === SS83.maxSeq(man83a) + 1 &&
+      exp1_83a && exp1_83a.ok === true && vr83a.ok === true &&
+      exp1_83a.bundle.recordCount === sumSeg83a &&
+      exp1_83a.bundle.segments.length === (manAfterExp83a.segments || []).filter(function (s) { return s.state === "frozen"; }).length &&
+      exp2_83a && exp2_83a.ok === true && exp2_83a.bundle.bundleId === exp1_83a.bundle.bundleId &&
+      SS83.verifyManifest(man83a2).ok === true,
+      JSON.stringify({ vm: vm83a, stats: stCountA, maxSeg: maxSeg83a, sum: sumSeg83a,
+                       segs: (man83a && man83a.segments || []).length, gen: man83a && man83a.gen,
+                       exp: exp1_83a && { ok: exp1_83a.ok, rc: exp1_83a.bundle && exp1_83a.bundle.recordCount },
+                       vr: vr83a && vr83a.errors }));
+  }
+
+  /* FI-83b legacy：导出 → 篡改检测 → 外置裁剪 → 三态查询/资金 API fail-closed → 导入恢复（幂等） */
+  await reset();
+  {
+    _setupLegacy78(10000);
+    var w83b = await _openLegacy78();
+    var tx83b = await w83b.bet(100);                         /* 9900 */
+    var set83b = await w83b.settleTx(tx83b, 150);            /* 10050 */
+    await _pushOutOfHot78(tx83b.id);
+    var ar83b = await w83b.archiveHistory({ coldCap: 3, txnSealChunkMax: 4 });
+    var bal0_83b = w83b.balance();
+    var exp83b = await w83b.exportSealBundle("txn", {});
+    var vr83b = exp83b && exp83b.bundle ? await w83b.verifySealBundle(exp83b.bundle) : { ok: false };
+    var bad83b = JSON.parse(JSON.stringify(exp83b.bundle));
+    var h83b = Object.keys(bad83b.segments[0].records)[0];
+    bad83b.segments[0].records[h83b].amount = 999999;
+    var vrBad83b = await w83b.verifySealBundle(bad83b);
+    var offBad83b = await w83b.offloadSealSegments("txn", bad83b);
+    var offWrongKind83b = await w83b.offloadSealSegments("settle", exp83b.bundle);
+    var chunksBeforeOff83b = _countKeys83("slot_txnseal_");
+    var byBad83b = await w83b.byId(tx83b.id);
+    var off83b = await w83b.offloadSealSegments("txn", exp83b.bundle);
+    var chunksAfterOff83b = _countKeys83("slot_txnseal_");
+    var manOff83b = await w83b.sealManifest("txn");
+    var vmOff83b = SS83.verifyManifest(manOff83b);
+    var offCnt83b = (manOff83b.segments || []).filter(function (s) { return s.state === "offloaded"; }).length;
+    var byOff83b = await w83b.byId(tx83b.id);
+    var archOff83b = await w83b.getArchivedTxn(tx83b.id);
+    var sOff83b = await w83b.settleTx({ id: tx83b.id }, 99);
+    var rOff83b = await w83b.refundTx({ id: tx83b.id });
+    var recOff83b = await w83b.recover({ game: "slot", minAgeMs: 0 });
+    var offBloom83b = SS83.offloadedBloom(manOff83b);
+    var unk83b = null;
+    for (var u83b = 0; u83b < 200; u83b++) {
+      var cand83b = "r28b-unknown-" + u83b;
+      if (!SS83.bloomHas(offBloom83b, SS83.hash128(cand83b))) { unk83b = cand83b; break; }
+    }
+    var byUnk83b = await w83b.byId(unk83b);
+    var sUnk83b = await w83b.settleTx({ id: unk83b }, 5);
+    var imp83b = await w83b.importSealBundle(exp83b.bundle);
+    var manBack83b = await w83b.sealManifest("txn");
+    var vmBack83b = SS83.verifyManifest(manBack83b);
+    var chunksBack83b = _countKeys83("slot_txnseal_");
+    var byBack83b = await w83b.byId(tx83b.id);
+    var sBack83b = await w83b.settleTx({ id: tx83b.id }, 99);
+    var rBack83b = await w83b.refundTx({ id: tx83b.id });
+    var imp2_83b = await w83b.importSealBundle(exp83b.bundle);
+    var bal1_83b = w83b.balance();
+    t("FI-83b legacy 段协议闭环：篡改/错类包被拒；外置后归档键删净，旧交易按 archived fail-closed（不重复结算/退款）；未知键仍 missing；导入恢复精确查询",
+      set83b && set83b.ok === true && exp83b && exp83b.ok === true && vr83b.ok === true &&
+      vrBad83b.ok === false && offBad83b.ok === false && offBad83b.error === "invalid_bundle" &&
+      offWrongKind83b.ok === false && offWrongKind83b.error === "invalid_bundle" &&
+      chunksBeforeOff83b > 0 && byBad83b && byBad83b.status === "SETTLED" && !byBad83b.archived &&
+      off83b && off83b.ok === true && off83b.offloaded === exp83b.bundle.segments.length &&
+      chunksAfterOff83b === 0 &&
+      vmOff83b.ok === true && offCnt83b === exp83b.bundle.segments.length &&
+      byOff83b && byOff83b.archived === true && byOff83b.status === "ARCHIVED" &&
+      archOff83b && archOff83b.archived === true &&
+      sOff83b && sOff83b.ok === false && sOff83b.already === "archived" &&
+      rOff83b && rOff83b.ok === false && rOff83b.already === "archived" &&
+      recOff83b === 0 &&
+      unk83b && byUnk83b === null && sUnk83b && sUnk83b.ok === false && sUnk83b.already === "missing" &&
+      imp83b && imp83b.ok === true && imp83b.restored === exp83b.bundle.segments.length &&
+      vmBack83b.ok === true && chunksBack83b === exp83b.bundle.segments.length &&
+      byBack83b && byBack83b.sealed === true && !byBack83b.archived && byBack83b.status === "SETTLED" &&
+      sBack83b && sBack83b.ok === false && sBack83b.already === "settled" &&
+      rBack83b && rBack83b.ok === false && rBack83b.already === "settled" &&
+      imp2_83b && imp2_83b.ok === true && imp2_83b.imported === 0 &&
+      imp2_83b.skipped === exp83b.bundle.segments.length &&
+      bal0_83b === 10050 && bal1_83b === 10050,
+      JSON.stringify({ exp: exp83b && { ok: exp83b.ok, err: exp83b.error }, vrBad: vrBad83b, offBad: offBad83b,
+                       chunks: [chunksBeforeOff83b, chunksAfterOff83b, chunksBack83b], off: off83b,
+                       vmOff: vmOff83b, byOff: byOff83b && { st: byOff83b.status, ar: byOff83b.archived },
+                       sOff: sOff83b && { ok: sOff83b.ok, a: sOff83b.already }, rOff: rOff83b && { ok: rOff83b.ok, a: rOff83b.already },
+                       recOff: recOff83b, unk: { by: byUnk83b, s: sUnk83b && { ok: sUnk83b.ok, a: sUnk83b.already } },
+                       imp: imp83b, imp2: imp2_83b, byBack: byBack83b && { st: byBack83b.status, sealed: byBack83b.sealed },
+                       vmBack: vmBack83b, bal: [bal0_83b, bal1_83b] }));
+  }
+
+  /* FI-83c legacy：结算封存段——分段有界、导出/外置后结算重放 fail-closed、导入恢复 */
+  await reset();
+  {
+    _setupLegacy78(30000);
+    var w83c = await _openLegacy78();
+    var loopOk83c = true;
+    for (var i83c = 0; i83c < 240; i83c++) {
+      w83c._sealChunkOverride = 6;
+      w83c._arcCapOverride = 4;
+      var rr83c = await w83c.adjustOnceTx("r28c-" + i83c, 1, "ADJ");
+      if (!rr83c || rr83c.ok !== true) loopOk83c = false;
+    }
+    var stats83c = await w83c.archiveStats();
+    var man83c = await w83c.sealManifest("settle");
+    var vm83c = SS83.verifyManifest(man83c);
+    var maxSeg83c = 0;
+    (man83c.segments || []).forEach(function (s) { if (+s.count > maxSeg83c) maxSeg83c = +s.count; });
+    var sumSeg83c = _sumSegCounts83(man83c);
+    var bal0_83c = w83c.balance();
+    var exp83c = await w83c.exportSealBundle("settle", {});
+    var off83c = await w83c.offloadSealSegments("settle", exp83c.bundle);
+    var chunksAfter83c = _countKeys83("slot_settleseal_");
+    var sbOff83c = await w83c.settlementByKey("slot|r28c-0");
+    var adjOff83c = await w83c.adjustOnceTx("r28c-0", 1, "ADJ");
+    var crOff83c = await w83c.closeRoundTx([], 5, "r28c-0");
+    var imp83c = await w83c.importSealBundle(exp83c.bundle);
+    var sbBack83c = await w83c.settlementByKey("slot|r28c-0");
+    var adjBack83c = await w83c.adjustOnceTx("r28c-0", 1, "ADJ");
+    var bal1_83c = w83c.balance();
+    t("FI-83c legacy 结算封存分段：每段 ≤ 6 且链自洽；外置后归档键删净，归档结算重放不重复入账；导入恢复精确认知",
+      loopOk83c && stats83c.settlementsArchive === 4 && stats83c.settlementSeals === 36 &&
+      man83c && vm83c.ok === true && maxSeg83c > 0 && maxSeg83c <= 6 && sumSeg83c === 36 &&
+      exp83c && exp83c.ok === true && exp83c.bundle.recordCount === 36 &&
+      off83c && off83c.ok === true && chunksAfter83c === 0 &&
+      sbOff83c && sbOff83c.archived === true && sbOff83c.sealed === true &&
+      adjOff83c && adjOff83c.ok === false && adjOff83c.already === "settled" &&
+      crOff83c && crOff83c.ok === false && crOff83c.already === "settled" &&
+      imp83c && imp83c.ok === true && imp83c.restored === exp83c.bundle.segments.length &&
+      sbBack83c && sbBack83c.sealed === true && !sbBack83c.archived && sbBack83c.total === 1 &&
+      adjBack83c && adjBack83c.ok === false && adjBack83c.already === "settled" &&
+      bal0_83c === 30240 && bal1_83c === 30240,
+      JSON.stringify({ stats: stats83c, vm: vm83c, maxSeg: maxSeg83c, sum: sumSeg83c,
+                       exp: exp83c && { ok: exp83c.ok, rc: exp83c.bundle && exp83c.bundle.recordCount },
+                       off: off83c, chunksAfter: chunksAfter83c,
+                       sbOff: sbOff83c && { ar: sbOff83c.archived, sealed: sbOff83c.sealed },
+                       adjOff: adjOff83c && { ok: adjOff83c.ok, a: adjOff83c.already },
+                       crOff: crOff83c && { ok: crOff83c.ok, a: crOff83c.already },
+                       imp: imp83c, sbBack: sbBack83c, bal: [bal0_83c, bal1_83c] }));
+  }
+
+  /* FI-83d IDB：分段台账 + 导出/外置/三态/导入（txn 与 settle 两类） */
+  await reset();
+  {
+    var w83d = new CC.Wallet("slot"); await w83d.ready;
+    await w83d.setTo(50000, "TOPUP");
+    var ids83d = [];
+    for (var i83d = 0; i83d < 7; i83d++) {
+      var bt83d = await w83d.bet(100);
+      ids83d.push(bt83d.id);
+      var stl83d = await w83d.settleTx(bt83d, 120);
+      if (!stl83d || stl83d.ok !== true) throw new Error("FI-83d settle failed");
+      await _sleep83(4);
+    }
+    for (var a83d = 0; a83d < 12; a83d++) { await w83d.adjustOnce("r28d-" + a83d, 1, "ADJ"); await _sleep83(4); }
+    var st83d = await CC.IdbStore.open();
+    var ar83d = await st83d.archiveHistory({ txnBefore: Date.now() + 100000, settleBefore: Date.now() + 100000,
+      logKeep: 4, logArchiveCap: 100, txnArchiveCap: 3, settleArchiveCap: 2 });
+    var stats0_83d = await st83d.archiveStats();
+    var manD = await w83d.sealManifest("txn");
+    var vmD = SS83.verifyManifest(manD);
+    var sumD = _sumSegCounts83(manD);
+    var maxSegD = 0;
+    (manD.segments || []).forEach(function (s) { if (+s.count > maxSegD) maxSegD = +s.count; });
+    var expD = await w83d.exportSealBundle("txn", {});
+    var expD2 = await w83d.exportSealBundle("txn", {});
+    var vrD = expD && expD.bundle ? await w83d.verifySealBundle(expD.bundle) : { ok: false };
+    var badD = JSON.parse(JSON.stringify(expD.bundle));
+    var hD = Object.keys(badD.segments[0].records)[0];
+    badD.segments[0].records[hD].amount = 999999;
+    var vrBadD = await w83d.verifySealBundle(badD);
+    var offBadD = await w83d.offloadSealSegments("txn", badD);
+    var statsBadD = await st83d.archiveStats();
+    var offD = await w83d.offloadSealSegments("txn", expD.bundle);
+    var statsOffD = await st83d.archiveStats();
+    var manOffD = await w83d.sealManifest("txn");
+    var vmOffD = SS83.verifyManifest(manOffD);
+    var offCntD = (manOffD.segments || []).filter(function (s) { return s.state === "offloaded"; }).length;
+    var byOffD = await w83d.byId(ids83d[0]);
+    var sOffD = await w83d.settleTx({ id: ids83d[0] }, 99);
+    var rOffD = await w83d.refundTx({ id: ids83d[0] });
+    var recOffD = await w83d.recover({ game: "slot", minAgeMs: 0 });
+    var offBloomD = SS83.offloadedBloom(manOffD);
+    var unkD = null;
+    for (var uD = 0; uD < 200; uD++) {
+      var candD = "r28d-unknown-" + uD;
+      if (!SS83.bloomHas(offBloomD, SS83.hash128(candD))) { unkD = candD; break; }
+    }
+    var byUnkD = await w83d.byId(unkD);
+    var sUnkD = await w83d.settleTx({ id: unkD }, 5);
+    var impD = await w83d.importSealBundle(expD.bundle);
+    var statsImpD = await st83d.archiveStats();
+    var manBackD = await w83d.sealManifest("txn");
+    var vmBackD = SS83.verifyManifest(manBackD);
+    var byBackD = await w83d.byId(ids83d[0]);
+    var sBackD = await w83d.settleTx({ id: ids83d[0] }, 99);
+    var impD2 = await w83d.importSealBundle(expD.bundle);
+    /* settle 类同流程 */
+    var manSD = await w83d.sealManifest("settle");
+    var vmSD = SS83.verifyManifest(manSD);
+    var expSD = await w83d.exportSealBundle("settle", {});
+    var offSD = await w83d.offloadSealSegments("settle", expSD.bundle);
+    var statsOffSD = await st83d.archiveStats();
+    var sbOffSD = await w83d.settlementByKey("slot|r28d-0");
+    var adjOffSD = await w83d.adjustOnceTx("r28d-0", 1, "ADJ");
+    var crOffSD = await w83d.closeRoundTx([], 5, "r28d-0");
+    var impSD = await w83d.importSealBundle(expSD.bundle);
+    var statsImpSD = await st83d.archiveStats();
+    var sbBackSD = await w83d.settlementByKey("slot|r28d-0");
+    var adjBackSD = await w83d.adjustOnceTx("r28d-0", 1, "ADJ");
+    var balD = await w83d.balance();
+    t("FI-83d IDB 段协议闭环：txn/settle 分段链自洽；篡改包拒绝；外置删本地行并保留台账检查点，三态 fail-closed；导入恢复且幂等",
+      ar83d && ar83d.ok === true && stats0_83d.txnSeals === 4 && stats0_83d.settlementSeals === 10 &&
+      manD && vmD.ok === true && sumD === 4 && maxSegD > 0 && maxSegD <= 300 &&
+      expD && expD.ok === true && vrD.ok === true && expD.bundle.recordCount === 4 &&
+      expD2 && expD2.ok === true && expD2.bundle.bundleId === expD.bundle.bundleId &&
+      vrBadD.ok === false && offBadD.ok === false && offBadD.error === "invalid_bundle" && statsBadD.txnSeals === 4 &&
+      offD && offD.ok === true && offD.offloaded === expD.bundle.segments.length &&
+      statsOffD.txnSeals === 0 && vmOffD.ok === true && offCntD === expD.bundle.segments.length &&
+      byOffD && byOffD.archived === true && byOffD.status === "ARCHIVED" &&
+      sOffD && sOffD.ok === false && sOffD.already === "archived" &&
+      rOffD && rOffD.ok === false && rOffD.already === "archived" &&
+      recOffD === 0 &&
+      unkD && byUnkD === null && sUnkD && sUnkD.ok === false && sUnkD.already === "missing" &&
+      impD && impD.ok === true && impD.imported === expD.bundle.segments.length &&
+      statsImpD.txnSeals === 4 && vmBackD.ok === true &&
+      byBackD && byBackD.sealed === true && !byBackD.archived && byBackD.status === "SETTLED" &&
+      sBackD && sBackD.ok === false && sBackD.already === "settled" &&
+      impD2 && impD2.ok === true && impD2.imported === 0 && impD2.skipped === expD.bundle.segments.length &&
+      manSD && vmSD.ok === true && _sumSegCounts83(manSD) === 10 &&
+      expSD && expSD.ok === true && expSD.bundle.recordCount === 10 &&
+      offSD && offSD.ok === true && statsOffSD.settlementSeals === 0 &&
+      sbOffSD && sbOffSD.archived === true && sbOffSD.sealed === true &&
+      adjOffSD && adjOffSD.ok === false && adjOffSD.already === "settled" &&
+      crOffSD && crOffSD.ok === false && crOffSD.already === "settled" &&
+      impSD && impSD.ok === true && statsImpSD.settlementSeals === 10 &&
+      sbBackSD && sbBackSD.sealed === true && !sbBackSD.archived && sbBackSD.total === 1 &&
+      adjBackSD && adjBackSD.ok === false && adjBackSD.already === "settled" &&
+      balD === 50152,
+      JSON.stringify({ ar: ar83d, stats0: stats0_83d, vmD: vmD, sumD: sumD, maxSegD: maxSegD,
+                       expD: expD && { ok: expD.ok, err: expD.error, rc: expD.bundle && expD.bundle.recordCount },
+                       vrBadD: vrBadD, offBadD: offBadD, offD: offD, statsOffD: statsOffD,
+                       vmOffD: vmOffD, byOffD: byOffD && { st: byOffD.status, ar: byOffD.archived },
+                       sOffD: sOffD && { ok: sOffD.ok, a: sOffD.already }, rOffD: rOffD && { ok: rOffD.ok, a: rOffD.already },
+                       recOffD: recOffD, unkD: { by: byUnkD, s: sUnkD && { ok: sUnkD.ok, a: sUnkD.already } },
+                       impD: impD, statsImpD: statsImpD, vmBackD: vmBackD,
+                       byBackD: byBackD && { st: byBackD.status, sealed: byBackD.sealed },
+                       sBackD: sBackD && { ok: sBackD.ok, a: sBackD.already }, impD2: impD2,
+                       manSD: manSD && { vm: vmSD, sum: _sumSegCounts83(manSD) }, expSD: expSD && { ok: expSD.ok, err: expSD.error },
+                       offSD: offSD, statsOffSD: statsOffSD, sbOffSD: sbOffSD,
+                       adjOffSD: adjOffSD && { ok: adjOffSD.ok, a: adjOffSD.already },
+                       impSD: impSD, statsImpSD: statsImpSD, sbBackSD: sbBackSD, balD: balD }));
+  }
+
+  /* FI-83e legacy：外置时台账写入失败（配额）→ 回滚布隆镜像、不删除任何本地分块、查询仍精确；恢复后重试成功 */
+  await reset();
+  {
+    _setupLegacy78(10000);
+    var w83e = await _openLegacy78();
+    var tx83e = await w83e.bet(100);
+    var set83e = await w83e.settleTx(tx83e, 150);            /* 余额 10050 */
+    await _pushOutOfHot78(tx83e.id);
+    await w83e.archiveHistory({ coldCap: 3, txnSealChunkMax: 5 });
+    var exp83e = await w83e.exportSealBundle("txn", {});
+    var chunksPre83e = _countKeys83("slot_txnseal_");
+    var origSet83e = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k).indexOf("slot_sealman_txn") === 0) throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      return origSet83e.call(this, k, v);
+    };
+    var offFail83e;
+    try { offFail83e = await w83e.offloadSealSegments("txn", exp83e.bundle); }
+    finally { Storage.prototype.setItem = origSet83e; }
+    var chunksPostFail83e = _countKeys83("slot_txnseal_");
+    var offMirrorFail83e = localStorage.getItem("slot_lsealoff_txn");
+    var byFail83e = await w83e.byId(tx83e.id);
+    var manFail83e = await w83e.sealManifest("txn");
+    var offCntFail83e = (manFail83e.segments || []).filter(function (s) { return s.state === "offloaded"; }).length;
+    var vmFail83e = SS83.verifyManifest(manFail83e);
+    var offRetry83e = await w83e.offloadSealSegments("txn", exp83e.bundle);
+    var chunksPostRetry83e = _countKeys83("slot_txnseal_");
+    var bal83e = w83e.balance();
+    t("FI-83e 外置台账写入失败：返回 manifest_write_failed、布隆镜像回滚、本地分块一个不删、旧交易仍精确 sealed；恢复后重试外置成功",
+      set83e && set83e.ok === true && exp83e && exp83e.ok === true && chunksPre83e > 0 &&
+      offFail83e && offFail83e.ok === false && offFail83e.error === "manifest_write_failed" &&
+      chunksPostFail83e === chunksPre83e && offMirrorFail83e === null &&
+      byFail83e && byFail83e.sealed === true && !byFail83e.archived && byFail83e.status === "SETTLED" &&
+      offCntFail83e === 0 && vmFail83e.ok === true &&
+      offRetry83e && offRetry83e.ok === true && chunksPostRetry83e === 0 &&
+      bal83e === 10050,
+      JSON.stringify({ chunks: [chunksPre83e, chunksPostFail83e, chunksPostRetry83e],
+                       offFail: offFail83e, mirror: offMirrorFail83e,
+                       byFail: byFail83e && { st: byFail83e.status, sealed: byFail83e.sealed, ar: byFail83e.archived },
+                       offCnt: offCntFail83e, vm: vmFail83e, retry: offRetry83e, bal: bal83e }));
   }
 
   unpatchAll();

@@ -94,6 +94,8 @@ window.CasinoCore = window.CasinoCore || {};
         if (m && m[hash]) return m[hash];
       } catch (e) {}
     }
+    /* P1（R28）：本地未命中 → 查外置段布隆过滤器（archived 三态，fail-closed） */
+    if (_sealOffPossible("settle", hash)) return { archived: true, sealed: true, t: 0, total: null };
     return null;
   }
   /* P2（R26）：终态交易封存——冷流水表被滚动挤出时压成幂等指纹（哈希 → status/game/amount），
@@ -113,28 +115,41 @@ window.CasinoCore = window.CasinoCore || {};
         if (m && m[hash]) return m[hash];
       } catch (e) {}
     }
+    /* P1（R28）：本地未命中 → 外置段布隆过滤器（可能已外置 → archived 哨兵，绝不当作未终结） */
+    if (_sealOffPossible("txn", hash)) {
+      return { archived: true, sealed: true, status: "ARCHIVED", game: null, amount: 0, t: 0 };
+    }
     return null;
   }
-  /* P1（R27）：分块初始化 + 写入前容量检查（单块严格有界，满则先切新块） */
+  /* P1（R27）：分块初始化 + 写入前容量检查（单块严格有界，满则先切新块）
+     P1（R28）：分块序号 = 段序号-1，分配必须尊重台账 nextSeq（外置段不复用序号）且已封段不可追加 */
   function _sealChunkState(prefix, keys, chunkMax) {
     chunkMax = Math.max(1, Math.floor(chunkMax != null ? +chunkMax : 1));
+    var kind = (prefix === SEALKEY_P) ? "settle" : "txn";
     var curKey = null, curMap = null, lastIdx = -1;
     for (var i = 0; i < keys.length; i++) {
       var n = +keys[i].slice(prefix.length) || 0;
       if (n > lastIdx) lastIdx = n;
     }
+    var minIdx = _sealNextChunkIdx(kind);
+    if (lastIdx < minIdx - 1) lastIdx = minIdx - 1;
     if (keys.length) {
       curKey = keys[keys.length - 1];
       try { curMap = JSON.parse(localStorage.getItem(curKey)); } catch (e) { curMap = null; }
       if (!curMap || typeof curMap !== "object") { curKey = null; curMap = null; }
+      else if (_sealTailFrozen(kind, lastIdx)) { curKey = null; curMap = null; }   /* 已封段 immutable */
     }
-    if (!curKey) { curKey = prefix + (lastIdx + 1); curMap = {}; }
-    return { prefix: prefix, chunkMax: chunkMax, curKey: curKey, curMap: curMap, lastIdx: lastIdx };
+    if (!curKey) { curKey = prefix + Math.max(lastIdx + 1, minIdx); curMap = {}; }
+    return { prefix: prefix, kind: kind, chunkMax: chunkMax, curKey: curKey, curMap: curMap,
+             lastIdx: lastIdx, minIdx: minIdx };
   }
   function _sealChunkRoll(st) {
     var idx = +st.curKey.slice(st.prefix.length) || 0;
-    st.curKey = st.prefix + ((idx > st.lastIdx ? idx : st.lastIdx) + 1);
-    st.lastIdx = +st.curKey.slice(st.prefix.length) || 0;
+    var next = (idx > st.lastIdx ? idx : st.lastIdx) + 1;
+    var minIdx = (st.minIdx != null) ? st.minIdx : 0;
+    if (next < minIdx) next = minIdx;
+    st.curKey = st.prefix + next;
+    st.lastIdx = next;
     st.curMap = {};
   }
   function _txnSealAdd(entries, chunkMax) {
@@ -181,6 +196,8 @@ window.CasinoCore = window.CasinoCore || {};
         return { ok: false, added: 0 };
       }
     }
+    /* P1（R28）：分块落盘后同步台账（段摘要/链检查点）；失败由下次同步自愈 */
+    if (added) { try { _sealManSync("txn"); } catch (eMan) {} }
     return { ok: true, added: added };
   }
   function _txnSealCount() {
@@ -192,6 +209,365 @@ window.CasinoCore = window.CasinoCore || {};
       } catch (e) {}
     });
     return n;
+  }
+
+  /* ================= P1（R28）：封存段协议 v1 —— legacy 适配层 =================
+   * 分块 slot_txnseal_<n>/slot_settleseal_<n> 即段载荷（seq = n+1）；
+   * 台账 slot_sealman_<kind> 记录每段摘要/链检查点/外置状态；
+   * slot_lsealoff_<kind> 是外置段并集布隆（本地未命中时判定 archived 三态）。 */
+  var SEALMAN_P = "slot_sealman_";
+  var SEALOFF_P = "slot_lsealoff_";
+  function _SS() {
+    return (typeof window !== "undefined" && window.CasinoCore && window.CasinoCore.SealSegments) || null;
+  }
+  function _normSealKind(k) { return (k === "txn" || k === "settle") ? k : null; }
+  function _sealPrefixOf(kind) { return kind === "settle" ? SEALKEY_P : TSEALKEY_P; }
+  function _sealChunkKeysOf(kind) { return kind === "settle" ? _sealChunkKeys() : _txnSealChunkKeys(); }
+  function _sealManKey(kind) { return SEALMAN_P + kind; }
+  function _sealOffKey(kind) { return SEALOFF_P + kind; }
+  function _sealManLoad(kind) {
+    var SS = _SS();
+    if (!SS) return null;
+    var raw = null;
+    try { raw = localStorage.getItem(_sealManKey(kind)); } catch (e) {}
+    var man = null;
+    if (raw) { try { man = JSON.parse(raw); } catch (e2) { man = null; } }
+    if (!man || typeof man !== "object" || man.proto !== SS.PROTO || man.kind !== kind) {
+      man = SS.newManifest(kind, kind === "settle" ? SEAL_CHUNK_MAX : TSEAL_CHUNK_MAX);
+    }
+    if (!Array.isArray(man.segments)) man.segments = [];
+    if (man.cap == null) man.cap = (kind === "settle" ? SEAL_CHUNK_MAX : TSEAL_CHUNK_MAX);
+    if (man.nextSeq == null) man.nextSeq = 1;
+    if (!man.headChain) man.headChain = SS.genesis(kind);
+    man.gen = Math.max(0, Math.floor(+man.gen || 0));
+    return man;
+  }
+  function _sealManSave(kind, man) {
+    try {
+      var s = JSON.stringify(man);
+      localStorage.setItem(_sealManKey(kind), s);
+      return localStorage.getItem(_sealManKey(kind)) === s;
+    } catch (e) { return false; }
+  }
+  function _sealOffWrite(kind, man) {
+    var SS = _SS();
+    if (!SS) return false;
+    var bloom = SS.offloadedBloom(man);
+    var key = _sealOffKey(kind);
+    try {
+      if (bloom) {
+        var s = JSON.stringify({ v: 1, kind: kind, bloom: bloom });
+        localStorage.setItem(key, s);
+        return localStorage.getItem(key) === s;
+      }
+      localStorage.removeItem(key);
+      return localStorage.getItem(key) === null;
+    } catch (e) { return false; }
+  }
+  function _sealOffPossible(kind, hash) {
+    var SS = _SS();
+    if (!SS) return false;
+    try {
+      var raw = localStorage.getItem(_sealOffKey(kind));
+      if (!raw) return false;
+      var o = JSON.parse(raw);
+      if (!o || !o.bloom) return false;
+      return SS.bloomHas(o.bloom, hash);
+    } catch (e) { return false; }
+  }
+  function _sealNextChunkIdx(kind) {
+    var SS = _SS();
+    if (!SS) return 0;
+    var man = _sealManLoad(kind);
+    return Math.max(0, (man && man.nextSeq ? +man.nextSeq : 1) - 1);
+  }
+  function _sealTailFrozen(kind, lastIdx) {
+    var SS = _SS();
+    if (!SS) return false;
+    var e = SS.findSeg(_sealManLoad(kind), lastIdx + 1);
+    return !!(e && (e.state === "frozen" || e.state === "offloaded"));
+  }
+  /* 台账自愈同步：扫描本地分块 → 新建/校正段条目 → 按序重建链检查点 → 保存台账与布隆镜像 */
+  function _sealManSync(kind, opts) {
+    var SS = _SS();
+    if (!SS) return null;
+    kind = _normSealKind(kind);
+    if (!kind) return null;
+    var man = _sealManLoad(kind);
+    var prefix = _sealPrefixOf(kind);
+    var keys = _sealChunkKeysOf(kind);
+    var dirty = false;
+    var localSeqs = {};
+    var lastLocalSeq = 0;
+    for (var i = 0; i < keys.length; i++) {
+      var n = +keys[i].slice(prefix.length) || 0;
+      var payload = null;
+      try { payload = JSON.parse(localStorage.getItem(keys[i])); } catch (e) {}
+      if (!payload || typeof payload !== "object") continue;
+      var seq = n + 1;
+      var st = SS.describeRecords(payload);
+      localSeqs[seq] = true;
+      if (seq > lastLocalSeq) lastLocalSeq = seq;
+      var entry = SS.findSeg(man, seq);
+      if (entry) {
+        if (entry.state === "offloaded") {
+          /* 崩溃窗口：台账已标外置但分块仍在 → 以本地数据为准恢复 frozen（自愈） */
+          entry.state = "frozen";
+          delete entry.offloadedAt; delete entry.bundleId;
+          entry.restoredAt = Date.now();
+          dirty = true;
+        }
+        if (entry.count !== st.count || entry.digest !== st.digest || entry.bloom !== st.bloom ||
+            entry.firstT !== st.firstT || entry.lastT !== st.lastT) {
+          entry.count = st.count; entry.digest = st.digest; entry.bloom = st.bloom;
+          entry.firstT = st.firstT; entry.lastT = st.lastT;
+          dirty = true;
+        }
+      } else {
+        man.segments.push({ seq: seq, state: "open", count: st.count, cap: man.cap,
+                            digest: st.digest, bloom: st.bloom, firstT: st.firstT, lastT: st.lastT,
+                            prevChain: null, chain: null, createdAt: Date.now(), frozenAt: null });
+        if (man.nextSeq <= seq) man.nextSeq = seq + 1;
+        dirty = true;
+      }
+    }
+    /* 只有最后一个本地分块可以是 open；已满段/非尾声分块一律冻结；
+       已显式冻结（封段）的段绝不被同步重新打开（否则封段/外置语义失效）。 */
+    man.segments.sort(function (a, b) { return +a.seq - +b.seq; });
+    for (var s = 0; s < man.segments.length; s++) {
+      var sg = man.segments[s];
+      if (!localSeqs[+sg.seq]) continue;
+      var wantOpen = (+sg.seq === lastLocalSeq) && (+sg.count < +man.cap);
+      if (!wantOpen && sg.state === "open") {
+        sg.state = "frozen"; sg.frozenAt = sg.frozenAt || Date.now(); dirty = true;
+      }
+    }
+    /* 按序重建冻结段链检查点（确定性，自愈任何链/摘要偏差） */
+    var prev = SS.genesis(kind);
+    var anyOpenBefore = false;
+    for (var c = 0; c < man.segments.length; c++) {
+      var e2 = man.segments[c];
+      if (e2.state === "open") {
+        if (e2.chain || e2.prevChain) { e2.chain = null; e2.prevChain = null; dirty = true; }
+        if (c !== man.segments.length - 1) {
+          /* 中间遗留 open（异常）→ 冻结以保持链完整 */
+          e2.state = "frozen"; e2.frozenAt = e2.frozenAt || Date.now(); dirty = true;
+        } else continue;
+      }
+      if (e2.state !== "frozen" && e2.state !== "offloaded") continue;
+      var wantPrev = prev;
+      var wantChain = SS.chainOf(wantPrev, kind, e2.seq, e2.digest);
+      if (e2.prevChain !== wantPrev || e2.chain !== wantChain) {
+        e2.prevChain = wantPrev; e2.chain = wantChain; dirty = true;
+      }
+      prev = wantChain;
+    }
+    if (man.headChain !== prev) { man.headChain = prev; dirty = true; }
+    var maxS = 0;
+    for (var m = 0; m < man.segments.length; m++) if (+man.segments[m].seq > maxS) maxS = +man.segments[m].seq;
+    if (man.nextSeq <= maxS) { man.nextSeq = maxS + 1; dirty = true; }
+    if (dirty) {
+      man.gen = (man.gen || 0) + 1;
+      man.updatedAt = Date.now();
+      _sealManSave(kind, man);
+      _sealOffWrite(kind, man);
+    }
+    return man;
+  }
+  /* 显式封段：把当前 open 尾段冻结进链检查点（导出/外置前调用；之后写入自动开新段） */
+  function _sealFreezeTail(kind, opts) {
+    var SS = _SS();
+    if (!SS) return { ok: false, error: "protocol_unavailable" };
+    kind = _normSealKind(kind);
+    if (!kind) return { ok: false, error: "bad_kind" };
+    var man = _sealManSync(kind, opts);
+    if (!man) return { ok: false, error: "protocol_unavailable" };
+    var last = man.segments.length ? man.segments[man.segments.length - 1] : null;
+    if (!last || last.state !== "open") return { ok: true, frozen: 0, manifest: man };
+    if (!(+last.count)) {
+      var rmSeq = +last.seq;
+      man.segments = man.segments.filter(function (s) { return +s.seq !== rmSeq; });
+      if (man.nextSeq > rmSeq) man.nextSeq = rmSeq;
+      man.gen = (man.gen || 0) + 1; man.updatedAt = Date.now();
+      if (!_sealManSave(kind, man)) return { ok: false, error: "manifest_write_failed" };
+      return { ok: true, frozen: 0, manifest: man };
+    }
+    var payload = _legacySealPayload(kind, last.seq);
+    if (!payload) return { ok: false, error: "payload_missing" };
+    SS.freezeSegment(man, last.seq, payload, { createdAt: last.createdAt });
+    if (!_sealManSave(kind, man)) return { ok: false, error: "manifest_write_failed" };
+    return { ok: true, frozen: 1, manifest: man };
+  }
+  function _legacySealPayload(kind, seq) {
+    var key = _sealPrefixOf(kind) + (Math.floor(+seq) - 1);
+    try {
+      var raw = localStorage.getItem(key);
+      if (raw == null) return null;
+      var o = JSON.parse(raw);
+      return (o && typeof o === "object") ? o : null;
+    } catch (e) { return null; }
+  }
+  function _legacyExportSealBundle(kind, opts) {
+    var SS = _SS();
+    if (!SS) return { ok: false, error: "protocol_unavailable" };
+    kind = _normSealKind(kind);
+    if (!kind) return { ok: false, error: "bad_kind" };
+    opts = opts || {};
+    if (opts.freezeOpen !== false) {
+      var fr = _sealFreezeTail(kind, opts);
+      if (!fr.ok) return { ok: false, error: fr.error };
+    }
+    var man = _sealManSync(kind, opts);
+    if (!man) return { ok: false, error: "protocol_unavailable" };
+    var wantSeqs = null;
+    if (Array.isArray(opts.seqs)) {
+      wantSeqs = {};
+      opts.seqs.forEach(function (x) { wantSeqs[+x] = 1; });
+    }
+    var items = [];
+    for (var i = 0; i < man.segments.length; i++) {
+      var e = man.segments[i];
+      if (e.state !== "frozen") continue;
+      if (wantSeqs && !wantSeqs[+e.seq]) continue;
+      if (opts.fromSeq != null && +e.seq < +opts.fromSeq) continue;
+      if (opts.toSeq != null && +e.seq > +opts.toSeq) continue;
+      var payload = _legacySealPayload(kind, e.seq);
+      if (!payload) continue;   /* 已外置/本地缺失的段无载荷可导出 */
+      items.push({ seq: e.seq, records: payload, createdAt: e.createdAt, frozenAt: e.frozenAt });
+    }
+    if (!items.length) return { ok: false, error: "no_frozen_segments" };
+    var b = SS.makeBundle(man, items);
+    if (!b) return { ok: false, error: "bundle_inconsistent" };
+    var vr = SS.verifyBundle(b);
+    if (!vr.ok) return { ok: false, error: "bundle_verify_failed", errors: vr.errors };
+    return { ok: true, bundle: b };
+  }
+  function _legacyOffloadSealSegments(kind, bundle) {
+    var SS = _SS();
+    if (!SS) return { ok: false, error: "protocol_unavailable" };
+    kind = _normSealKind(kind);
+    if (!kind) return { ok: false, error: "bad_kind" };
+    var vr = SS.verifyBundle(bundle);
+    if (!vr.ok || vr.kind !== kind) return { ok: false, error: "invalid_bundle", errors: vr.errors };
+    var man = _sealManSync(kind);
+    if (!man) return { ok: false, error: "protocol_unavailable" };
+    var toOff = [], already = 0;
+    for (var i = 0; i < bundle.segments.length; i++) {
+      var s = bundle.segments[i];
+      var e = SS.findSeg(man, s.seq);
+      if (!e) return { ok: false, error: "unknown_segment", seq: s.seq };
+      if (e.digest !== s.digest || e.chain !== s.chain) return { ok: false, error: "segment_conflict", seq: s.seq };
+      if (e.state === "offloaded") { already++; continue; }
+      if (e.state !== "frozen") return { ok: false, error: "not_frozen", seq: s.seq };
+      toOff.push(e);
+    }
+    if (!toOff.length) return { ok: true, offloaded: 0, already: already, seqs: [], bundleId: bundle.bundleId };
+    var oldRaw = null, oldOff = null;
+    try { oldRaw = localStorage.getItem(_sealManKey(kind)); } catch (e0) {}
+    try { oldOff = localStorage.getItem(_sealOffKey(kind)); } catch (e1) {}
+    var now = Date.now();
+    toOff.forEach(function (e) { e.state = "offloaded"; e.offloadedAt = now; e.bundleId = bundle.bundleId; });
+    man.gen = (man.gen || 0) + 1; man.updatedAt = now;
+    /* 先写布隆镜像 + 台账并读回验证；任一失败回滚台账、不删本地分块 */
+    var okOff = _sealOffWrite(kind, man);
+    var okMan = okOff && _sealManSave(kind, man);
+    if (!okMan) {
+      try { if (oldRaw !== null) localStorage.setItem(_sealManKey(kind), oldRaw); else localStorage.removeItem(_sealManKey(kind)); } catch (e2) {}
+      try { if (oldOff !== null) localStorage.setItem(_sealOffKey(kind), oldOff); else localStorage.removeItem(_sealOffKey(kind)); } catch (e3) {}
+      return { ok: false, error: "manifest_write_failed" };
+    }
+    var seqs = [];
+    toOff.forEach(function (e) {
+      seqs.push(+e.seq);
+      try { localStorage.removeItem(_sealPrefixOf(kind) + (+e.seq - 1)); } catch (eD) {}
+    });
+    return { ok: true, offloaded: toOff.length, already: already, seqs: seqs, bundleId: bundle.bundleId };
+  }
+  function _legacyImportSealBundle(bundle) {
+    var SS = _SS();
+    if (!SS) return { ok: false, error: "protocol_unavailable" };
+    var vr = SS.verifyBundle(bundle);
+    if (!vr.ok) return { ok: false, error: "invalid_bundle", errors: vr.errors };
+    var kind = vr.kind;
+    var man = _sealManSync(kind);
+    if (!man) return { ok: false, error: "protocol_unavailable" };
+    var plan = [], skipped = 0;
+    for (var i = 0; i < bundle.segments.length; i++) {
+      var s = bundle.segments[i], seq = +s.seq;
+      var prevEntry = (seq === 1) ? null : SS.findSeg(man, seq - 1);
+      var expectedPrev = (seq === 1) ? SS.genesis(kind) : ((prevEntry && prevEntry.chain) ? prevEntry.chain : null);
+      if (!expectedPrev) return { ok: false, error: "gap", seq: seq };
+      if (s.prevChain !== expectedPrev) return { ok: false, error: "chain_mismatch", seq: seq };
+      var e = SS.findSeg(man, seq);
+      if (e) {
+        if (e.digest !== s.digest || e.chain !== s.chain) return { ok: false, error: "segment_conflict", seq: seq };
+        if (_legacySealPayload(kind, seq)) { skipped++; continue; }
+        plan.push({ seq: seq, src: s, entry: e, mode: "restore" });
+      } else {
+        var maxS = SS.maxSeq(man);
+        if (seq !== Math.max(+man.nextSeq || 1, maxS + 1)) return { ok: false, error: "gap", seq: seq };
+        plan.push({ seq: seq, src: s, entry: null, mode: "append" });
+      }
+    }
+    if (!plan.length) return { ok: true, imported: 0, restored: 0, added: 0, skipped: skipped, kind: kind };
+    var oldRaw = null, oldOff = null;
+    try { oldRaw = localStorage.getItem(_sealManKey(kind)); } catch (e0) {}
+    try { oldOff = localStorage.getItem(_sealOffKey(kind)); } catch (e1) {}
+    var writtenKeys = [];
+    var now = Date.now();
+    for (var p = 0; p < plan.length; p++) {
+      var it = plan[p];
+      var key = _sealPrefixOf(kind) + (it.seq - 1);
+      var had = null;
+      try { had = localStorage.getItem(key); } catch (eH) {}
+      var body = JSON.stringify(SS.cleanRecords(it.src.records));
+      try {
+        localStorage.setItem(key, body);
+        if (localStorage.getItem(key) !== body) throw new Error("readback mismatch");
+        writtenKeys.push({ key: key, had: had });
+      } catch (eW) {
+        for (var r = 0; r < writtenKeys.length; r++) {
+          try {
+            if (writtenKeys[r].had === null) localStorage.removeItem(writtenKeys[r].key);
+            else localStorage.setItem(writtenKeys[r].key, writtenKeys[r].had);
+          } catch (eR) {}
+        }
+        return { ok: false, error: "write_failed", seq: it.seq };
+      }
+      if (it.mode === "restore") {
+        it.entry.state = "frozen";
+        delete it.entry.offloadedAt; delete it.entry.bundleId;
+        it.entry.restoredAt = now;
+      } else {
+        var fr = SS.freezeSegment(man, it.seq, it.src.records, { frozenAt: it.src.frozenAt });
+        if (fr.segment.chain !== it.src.chain) {
+          for (var r2 = 0; r2 < writtenKeys.length; r2++) {
+            try {
+              if (writtenKeys[r2].had === null) localStorage.removeItem(writtenKeys[r2].key);
+              else localStorage.setItem(writtenKeys[r2].key, writtenKeys[r2].had);
+            } catch (eR2) {}
+          }
+          return { ok: false, error: "chain_mismatch", seq: it.seq };
+        }
+      }
+    }
+    man.gen = (man.gen || 0) + 1; man.updatedAt = now;
+    var okOff = _sealOffWrite(kind, man);
+    var okMan = okOff && _sealManSave(kind, man);
+    if (!okMan) {
+      try { if (oldRaw !== null) localStorage.setItem(_sealManKey(kind), oldRaw); else localStorage.removeItem(_sealManKey(kind)); } catch (e2) {}
+      try { if (oldOff !== null) localStorage.setItem(_sealOffKey(kind), oldOff); else localStorage.removeItem(_sealOffKey(kind)); } catch (e3) {}
+      for (var r3 = 0; r3 < writtenKeys.length; r3++) {
+        try {
+          if (writtenKeys[r3].had === null) localStorage.removeItem(writtenKeys[r3].key);
+          else localStorage.setItem(writtenKeys[r3].key, writtenKeys[r3].had);
+        } catch (eR3) {}
+      }
+      return { ok: false, error: "manifest_write_failed" };
+    }
+    var restored = 0, added = 0;
+    plan.forEach(function (x) { if (x.mode === "restore") restored++; else added++; });
+    return { ok: true, imported: restored + added, restored: restored, added: added, skipped: skipped, kind: kind };
   }
   var PKEY_P = "slot_pend_";
   /* P2（R18）：待统计事件队列独立键（legacy 后端；IDB 后端用 winEvents 表同事务写入） */
@@ -474,10 +850,13 @@ window.CasinoCore = window.CasinoCore || {};
       ? CasinoCore.IdbStore.open().then(function (store) {
           self._store = store;
           self.backend = "idb";
-          /* 首次运行引导：IDB 还没有账户记录时，用页面初值 / 镜像播种 */
+          /* 首次运行引导：IDB 还没有账户记录时，用页面初值 / 镜像播种。
+             P1（R28）：启动先按 IDB 台账刷新封存外置布隆镜像（供事务内同步三态判定）。 */
           var sc = (self._seed != null) ? self._seed : loadNum(self.creditsKey, NaN);
           var sk = (self._seedCard != null) ? self._seedCard : loadNum(self.cardKey, NaN);
-          return store.bootstrap(isFinite(sc) ? sc : null, isFinite(sk) ? sk : null)
+          return (store.syncSealMirror ? store.syncSealMirror() : Promise.resolve())
+            .catch(function () {})
+            .then(function () { return store.bootstrap(isFinite(sc) ? sc : null, isFinite(sk) ? sk : null); })
             .then(function () { return store.balances(); })
             .then(function (b) {
               return store.recentLog(200).then(function (logs) {
@@ -1737,40 +2116,22 @@ window.CasinoCore = window.CasinoCore || {};
         });
         _arcArr.sort(function (a, b) { return a.t - b.t; });
         var _excessArc = _arcArr.length - _arcCap;
-        var _chunkKeys = _sealChunkKeys();
-        var _curKey = null, _curMap = null;
-        if (_chunkKeys.length) {
-          _curKey = _chunkKeys[_chunkKeys.length - 1];
-          try { _curMap = JSON.parse(_raw(_curKey)); } catch (eCm) { _curMap = null; }
-          if (!_curMap || typeof _curMap !== "object") { _curKey = null; _curMap = null; }
-        }
-        if (!_curKey) {
-          var _nextIdx = 0;
-          for (var _ci = 0; _ci < _chunkKeys.length; _ci++) {
-            var _cn = +_chunkKeys[_ci].slice(SEALKEY_P.length) || 0;
-            if (_cn >= _nextIdx) _nextIdx = _cn + 1;
-          }
-          _curKey = SEALKEY_P + _nextIdx;
-          _curMap = {};
-        }
+        /* P1（R28）：分块分配走统一入口（尊重台账 nextSeq；已封段不追加） */
+        var _stSeal = _sealChunkState(SEALKEY_P, _sealChunkKeys(), _chunkMax);
         var _sealWrites = {};
         for (var _si = 0; _si < _excessArc; _si++) {
           var _it = _arcArr[_si];
           if (!_it) continue;
           if (!_it.v) { _del(_it.k); continue; }
           /* P2（R27）：写入前检查当前分块容量，满则先切新块（单块严格有界） */
-          if (Object.keys(_curMap).length >= _chunkMax) {
-            var _lastIdx = +_curKey.slice(SEALKEY_P.length) || 0;
-            _curKey = SEALKEY_P + (_lastIdx + 1);
-            _curMap = {};
-          }
+          if (Object.keys(_stSeal.curMap).length >= _chunkMax) _sealChunkRoll(_stSeal);
           var _skeyArc = decodeURIComponent(_it.k.slice(ARCKEY_P.length));
           var _hArc = _settleHash(_skeyArc);
-          if (!_curMap[_hArc]) {
-            _curMap[_hArc] = { t: +_it.v.t || 0, total: (_it.v.total != null ? _it.v.total : null),
-                               type: _it.v.type || null, done: (_it.v.done === true) || undefined, sealed: true };
+          if (!_stSeal.curMap[_hArc]) {
+            _stSeal.curMap[_hArc] = { t: +_it.v.t || 0, total: (_it.v.total != null ? _it.v.total : null),
+                                      type: _it.v.type || null, done: (_it.v.done === true) || undefined, sealed: true };
           }
-          _sealWrites[_curKey] = JSON.stringify(_curMap);
+          _sealWrites[_stSeal.curKey] = JSON.stringify(_stSeal.curMap);
           _del(_it.k);
           _sealedNow++;
         }
@@ -1841,11 +2202,17 @@ window.CasinoCore = window.CasinoCore || {};
     save(this.creditsKey, st.credits);
     save(this.cardKey, st.card);
     saveJournal(_trimJ);
+    /* P1（R28）：内存热流水同步裁剪结果——否则被裁掉/封存的旧记录仍留在 _st.journal，
+       同实例后续 byId/_lookup 命中陈旧内存副本，会掩盖封存/外置（archived）三态语义 */
+    st.journal = _trimJ;
+    this.journal = _trimJ;
     /* P2（R22）：成功提交后再把裁掉的历史写入冷表（尽力而为，不反向影响资金提交）
        P2（R26）：archiveHistory 可临时覆盖冷表上限（_coldCapOverride），提交后复位。 */
     if (_tj.dropped && _tj.dropped.length) this._lastColdAdded = _coldAppend(_tj.dropped, this._coldCapOverride, this._txnSealChunkOverride);
     /* P1（R27）：PENDING 独立键已删除且冷表/封存已持久化后，清理不再需要的终态墓碑 */
     try { _tombPrune(); } catch (eTombPrune) {}
+    /* P1（R28）：结算封存落盘后同步分段台账（段摘要/链检查点；失败由下次同步自愈） */
+    if (_sealedNow) { try { _sealManSync("settle"); } catch (eManS) {} }
     this._coldCapOverride = null;
     this._arcCapOverride = null;
     this._sealChunkOverride = null;
@@ -1883,11 +2250,13 @@ window.CasinoCore = window.CasinoCore || {};
     for (var i = cold.length - 1; i >= 0; i--) {
       if (cold[i] && cold[i].id === id) return cold[i];
     }
-    /* P2（R26）：冷流水被滚动挤出后压成的幂等封存指纹——旧交易重放仍识别为已终结 */
+    /* P2（R26）：冷流水被滚动挤出后压成的幂等封存指纹——旧交易重放仍识别为已终结
+       P1（R28）：记录可能已随段外置（archived 哨兵）→ 仍按终态处理，绝不当作未终结 */
     var seal = _txnSealGet(_settleHash(id));
     if (seal) {
       return { id: id, status: seal.status || "SETTLED", game: seal.game || null,
-               amount: (seal.amount != null ? seal.amount : 0), sealed: true };
+               amount: (seal.amount != null ? seal.amount : 0), sealed: true,
+               archived: (seal.archived === true) || undefined };
     }
     /* P1（R27）：崩溃窗口（状态已提交、冷表未写、残留 PENDING 键已清理）时墓碑仍提供终态识别 */
     var tombSt = _tombLoad()[id];
@@ -2023,8 +2392,11 @@ window.CasinoCore = window.CasinoCore || {};
     } catch (e) {}
     var st = this._legacyEnsure();
     var n = 0, failed = false;
-    for (var i = 0; i < this.journal.length; i++) {
-      var tx = this.journal[i];
+    /* P1（R28）：提交成功会裁剪并同步 this.journal，逐笔退款期间数组会变短/前移；
+       先快照待恢复列表，避免边提交边按下标遍历时跳过后续 PENDING */
+    var _recList = this.journal.slice();
+    for (var i = 0; i < _recList.length; i++) {
+      var tx = _recList[i];
       if (tx.status !== "PENDING" || skip[tx.id]) continue;
       if (opt.game && tx.game !== opt.game) continue;
       if (minAge && now - (+tx.t || 0) < minAge) continue;
@@ -2157,7 +2529,7 @@ window.CasinoCore = window.CasinoCore || {};
     var e = this._lookupAny(id);
     if (!e) return { ok: false, already: "missing", balance: st.credits };
     if (this.game && e.game && e.game !== this.game) return { ok: false, already: "wrong_game", balance: st.credits };
-    if (e.status !== "PENDING") return { ok: false, already: e.status, balance: st.credits };
+    if (e.status !== "PENDING") return { ok: false, already: (e.archived ? "archived" : e.status), balance: st.credits };
     var bal = st.credits, jp0 = Math.max(0, Math.floor(st.jackpot || 0));
     /* P1-C（R7）：仅同世代扣池 */
     var ep = Math.max(0, Math.floor(st.jpepoch || 0));
@@ -2325,16 +2697,82 @@ window.CasinoCore = window.CasinoCore || {};
       for (var i = entries.length - 1; i >= 0; i--) {
         if (entries[i] && entries[i].id === id) return entries[i];
       }
-      /* P2（R26）：冷表滚动挤出后的交易封存指纹仍可查询终态 */
+      /* P2（R26/R28）：冷表滚动挤出后的交易封存指纹仍可查询终态（外置段返回 archived 哨兵） */
       try {
         var seal = _txnSealGet(_settleHash(id));
         if (seal) {
           return { id: id, status: seal.status || "SETTLED", game: seal.game || null,
-                   amount: (seal.amount != null ? seal.amount : 0), sealed: true };
+                   amount: (seal.amount != null ? seal.amount : 0), sealed: true,
+                   archived: (seal.archived === true) || undefined };
         }
       } catch (e) {}
       return null;
     }).catch(function () { return null; });
+  };
+
+  /* ================= P1（R28）：永久封存指纹「分段协议」公开接口 =================
+   * sealManifest(kind)             → 台账（段列表/摘要/链检查点/外置状态），先自愈同步
+   * exportSealBundle(kind, opts)   → {ok, bundle} | {ok:false, error}（默认先冻结 open 尾段）
+   * verifySealBundle(bundle)       → {ok, errors, kind, fromSeq, toSeq, count}（全量重算校验）
+   * importSealBundle(bundle)       → {ok, imported, restored, added, skipped} | {ok:false, error}
+   * offloadSealSegments(kind, b)   → {ok, offloaded, seqs}：校验通过才删本地记录，保留台账与布隆检查点
+   * kind: "txn"（交易封存）| "settle"（结算封存） */
+  Wallet.prototype.sealManifest = function (kind) {
+    var self = this;
+    kind = _normSealKind(kind);
+    if (!kind) return Promise.resolve(null);
+    return this.ready.then(function () {
+      if (self.backend === "idb" && self._store && self._store.sealManifest) {
+        return self._store.sealManifest(kind).catch(function () { return null; });
+      }
+      if (self.backend === "blocked") return null;
+      return self._locked(function () { return _sealManSync(kind); }).then(function (r) { return r || null; });
+    }).catch(function () { return null; });
+  };
+  Wallet.prototype.exportSealBundle = function (kind, opts) {
+    var self = this;
+    kind = _normSealKind(kind);
+    if (!kind) return Promise.resolve({ ok: false, error: "bad_kind" });
+    return this.ready.then(function () {
+      if (self.backend === "idb" && self._store && self._store.exportSealBundle) {
+        return self._store.exportSealBundle(kind, opts || {}).catch(function () { return { ok: false, error: "store_error" }; });
+      }
+      if (self.backend === "blocked") return { ok: false, error: "idb_blocked" };
+      return self._locked(function () { return _legacyExportSealBundle(kind, opts); }).then(function (r) {
+        return r || { ok: false, error: "lock_failed" };
+      });
+    }).catch(function () { return { ok: false, error: "export_failed" }; });
+  };
+  Wallet.prototype.verifySealBundle = function (bundle) {
+    var SS = _SS();
+    if (!SS) return Promise.resolve({ ok: false, errors: ["protocol_unavailable"] });
+    return Promise.resolve(SS.verifyBundle(bundle));
+  };
+  Wallet.prototype.importSealBundle = function (bundle) {
+    var self = this;
+    return this.ready.then(function () {
+      if (self.backend === "idb" && self._store && self._store.importSealBundle) {
+        return self._store.importSealBundle(bundle).catch(function () { return { ok: false, error: "store_error" }; });
+      }
+      if (self.backend === "blocked") return { ok: false, error: "idb_blocked" };
+      return self._locked(function () { return _legacyImportSealBundle(bundle); }).then(function (r) {
+        return r || { ok: false, error: "lock_failed" };
+      });
+    }).catch(function () { return { ok: false, error: "import_failed" }; });
+  };
+  Wallet.prototype.offloadSealSegments = function (kind, bundle) {
+    var self = this;
+    kind = _normSealKind(kind);
+    if (!kind) return Promise.resolve({ ok: false, error: "bad_kind" });
+    return this.ready.then(function () {
+      if (self.backend === "idb" && self._store && self._store.offloadSealSegments) {
+        return self._store.offloadSealSegments(kind, bundle).catch(function () { return { ok: false, error: "store_error" }; });
+      }
+      if (self.backend === "blocked") return { ok: false, error: "idb_blocked" };
+      return self._locked(function () { return _legacyOffloadSealSegments(kind, bundle); }).then(function (r) {
+        return r || { ok: false, error: "lock_failed" };
+      });
+    }).catch(function () { return { ok: false, error: "offload_failed" }; });
   };
 
   /* P2（R26）：冷表容量观测（IDB 四表计数；legacy 冷流水/归档结算/封存计数） */

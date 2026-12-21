@@ -38,8 +38,12 @@ window.CasinoCore = window.CasinoCore || {};
   "use strict";
 
   var DB_NAME = "casino_wallet";
-  var DB_VER = 9;
+  var DB_VER = 10;
   var LOG_CAP = 200;
+  /* P1（R28）：封存段协议——IDB 段容量（每段最多 SEAL_SEG_CAP 条记录）与外置布隆镜像键前缀 */
+  var SEAL_SEG_CAP = 300;
+  var SEAL_OFF_P = "slot_isealoff_";
+  var SEAL_SEG_STORE = { txn: "txnSeals", settle: "settlementSeals" };
   /* P2（R26）：冷表容量上限——logArchive/txnsArchive 滚动保留最近 N 条；
      settlementsArchive 超限后最老记录压成 128-bit 封存指纹（幂等证据永续、体积可控）。 */
   var LOG_ARCHIVE_CAP = 2000;
@@ -137,6 +141,9 @@ window.CasinoCore = window.CasinoCore || {};
         if (!db.objectStoreNames.contains("settlementSeals")) db.createObjectStore("settlementSeals");
         /* P2（R26）：终态交易冷表超限后的幂等封存（哈希 → 极简元数据，专区独立避免与结算键混淆） */
         if (!db.objectStoreNames.contains("txnSeals")) db.createObjectStore("txnSeals");
+        /* P1（R28）：封存段协议 v1——段头表（kind:seq → 段元数据）与台账表（kind → manifest 检查点） */
+        if (!db.objectStoreNames.contains("sealSegments")) db.createObjectStore("sealSegments");
+        if (!db.objectStoreNames.contains("sealManifest")) db.createObjectStore("sealManifest");
         /* P2（R27）：settlementsArchive 按时间索引——最近 N 条按 t 排序而非主键字典序 */
         try {
           var _vt = req.transaction;
@@ -479,7 +486,41 @@ window.CasinoCore = window.CasinoCore || {};
     });
   };
 
-  /* P2（R25/R26）：结算幂等记录读取——热表 → 归档冷表 → 封存指纹（归档压缩后仍识别已结算） */
+  /* ================= P1（R28）：封存段协议 v1 —— IDB 适配辅助 ================= */
+  function sealSS() {
+    return (typeof window !== "undefined" && window.CasinoCore && window.CasinoCore.SealSegments) || null;
+  }
+  function sealSegKey(kind, seq) { return kind + ":" + Math.floor(+seq); }
+  /* 外置段布隆镜像（localStorage）：查询助手在同一 IDB 事务内同步判定 archived 三态，
+     不必给每个读写事务都加 sealManifest 表。台账在 IDB 中仍是权威，镜像在导入/外置/启动时刷新。 */
+  function sealOffPossible(kind, hash) {
+    var SS = sealSS();
+    if (!SS) return false;
+    try {
+      var raw = localStorage.getItem(SEAL_OFF_P + kind);
+      if (!raw) return false;
+      var o = JSON.parse(raw);
+      return !!(o && o.bloom && SS.bloomHas(o.bloom, hash));
+    } catch (e) { return false; }
+  }
+  function sealMirrorWrite(kind, man) {
+    var SS = sealSS();
+    if (!SS) return false;
+    var bloom = SS.offloadedBloom(man);
+    var key = SEAL_OFF_P + kind;
+    try {
+      if (bloom) {
+        var s = JSON.stringify({ v: 1, kind: kind, bloom: bloom });
+        localStorage.setItem(key, s);
+        return localStorage.getItem(key) === s;
+      }
+      localStorage.removeItem(key);
+      return localStorage.getItem(key) === null;
+    } catch (e) { return false; }
+  }
+
+  /* P2（R25/R26）：结算幂等记录读取——热表 → 归档冷表 → 封存指纹（归档压缩后仍识别已结算）
+     P1（R28）：三级均未命中时查外置段布隆 → 可能已外置返回 archived 哨兵（fail-closed） */
   function settleGet(hot, arch, seals, key, cb) {
     hot.get(key).onsuccess = function (e) {
       var v = e.target.result;
@@ -493,6 +534,8 @@ window.CasinoCore = window.CasinoCore || {};
           if (sv !== undefined && sv !== null) {
             cb({ sealed: true, t: sv.t || 0, total: (sv.total != null ? sv.total : undefined),
                  type: sv.type || undefined, done: (sv.done === true) || undefined }, true);
+          } else if (sealOffPossible("settle", settleHash(key))) {
+            cb({ archived: true, sealed: true, t: 0, total: undefined }, true);
           } else cb(null, false);
         };
       };
@@ -500,7 +543,8 @@ window.CasinoCore = window.CasinoCore || {};
   }
 
   /* P2（R26）：终态交易幂等读取——热表 → 归档冷表 → 封存指纹；返回 {txn, seal}，
-     seal 为封存指纹时 txn 形如 {id, status, sealed:true}（足以判定重复结算/退款）。 */
+     seal 为封存指纹时 txn 形如 {id, status, sealed:true}（足以判定重复结算/退款）。
+     P1（R28）：外置段可能含该哈希 → 返回 status:"ARCHIVED" 哨兵（终态、不可再动资金）。 */
   function txnGet(hot, arch, seals, id, expectedGame, cb) {
     hot.get(id).onsuccess = function (e) {
       var t = e.target.result;
@@ -514,6 +558,8 @@ window.CasinoCore = window.CasinoCore || {};
           if (sv !== undefined && sv !== null) {
             cb({ id: id, status: sv.status || "SETTLED", game: sv.game || null,
                  amount: (sv.amount != null ? sv.amount : 0), sealed: true }, true);
+          } else if (sealOffPossible("txn", settleHash(id))) {
+            cb({ id: id, status: "ARCHIVED", game: null, amount: 0, sealed: true, archived: true }, true);
           } else cb(null, false);
         };
       };
@@ -696,6 +742,467 @@ window.CasinoCore = window.CasinoCore || {};
         };
       });
       tx.onerror = function () { resolve(out); };
+    });
+  };
+
+  /* ================= P1（R28）：封存段协议 v1 —— IDB 实现 =================
+   * txnSeals / settlementSeals 存记录（哈希 → 元数据 + s: 段序号）；
+   * sealSegments 存段头（kind:seq → 段元数据/摘要/布隆/链）；
+   * sealManifest 存台账（kind → manifest：gen/nextSeq/headChain/segments 检查点）。
+   * 段划分/冻结/链检查点全由 syncSealSegments 确定性重建（崩溃/中断可自愈）。 */
+  Store.prototype.syncSealSegments = function (kind, opts) {
+    var self = this, SS = sealSS();
+    kind = SS ? SS.normKind(kind) : null;
+    if (!SS || !kind) return Promise.reject(new Error("seal protocol unavailable"));
+    opts = opts || {};
+    return new Promise(function (resolve, reject) {
+      var sealName = SEAL_SEG_STORE[kind];
+      var tx = self.db.transaction([sealName, "sealSegments", "sealManifest"], "readwrite");
+      var sealSt = tx.objectStore(sealName), segSt = tx.objectStore("sealSegments"), manSt = tx.objectStore("sealManifest");
+      var out = null;
+      tx.oncomplete = function () {
+        try { sealMirrorWrite(kind, out); } catch (eM) {}
+        resolve(out);
+      };
+      tx.onerror = tx.onabort = function () {
+        if (out && out.ok === false) resolve(out);
+        else reject(tx.error || new Error("syncSealSegments failed"));
+      };
+      manSt.get(kind).onsuccess = function (me) {
+        var man = me.target.result;
+        if (!man || typeof man !== "object" || man.proto !== SS.PROTO || man.kind !== kind) {
+          man = SS.newManifest(kind, opts.cap != null ? +opts.cap : SEAL_SEG_CAP);
+        }
+        if (!Array.isArray(man.segments)) man.segments = [];
+        if (!man.cap) man.cap = (opts.cap != null ? +opts.cap : SEAL_SEG_CAP);
+        if (!man.headChain) man.headChain = SS.genesis(kind);
+        if (man.nextSeq == null) man.nextSeq = 1;
+        man.gen = Math.max(0, Math.floor(+man.gen || 0));
+        var rows = {};
+        sealSt.openCursor().onsuccess = function (ce) {
+          var cur = ce.target.result;
+          if (cur) { rows[cur.primaryKey] = cur.value; cur.continue(); return; }
+          out = finalizeSync(man, rows);
+        };
+      };
+      function finalizeSync(man, rows) {
+        var dirty = false, now = Date.now();
+        var entryBySeq = {};
+        for (var i = 0; i < man.segments.length; i++) entryBySeq[+man.segments[i].seq] = man.segments[i];
+        var bySeq = {}, pending = [];
+        var hs = Object.keys(rows).sort();
+        for (var r = 0; r < hs.length; r++) {
+          var h = hs[r], v = rows[h];
+          var sq = (v && typeof v === "object" && typeof v.s === "number") ? +v.s : null;
+          if (sq != null && entryBySeq[sq]) {
+            if (!bySeq[sq]) bySeq[sq] = {};
+            bySeq[sq][h] = v;
+          } else pending.push(h);
+        }
+        /* 1) 本地有行的段校正元数据；offloaded 但行仍在 → 恢复 frozen（崩溃窗口自愈） */
+        for (var sq2 in bySeq) {
+          if (!Object.prototype.hasOwnProperty.call(bySeq, sq2)) continue;
+          var e0 = entryBySeq[sq2];
+          if (!e0) continue;
+          if (e0.state === "offloaded") {
+            e0.state = "frozen"; delete e0.offloadedAt; delete e0.bundleId; e0.restoredAt = now; dirty = true;
+          }
+          var st0 = SS.describeRecords(bySeq[sq2]);
+          if (e0.count !== st0.count || e0.digest !== st0.digest || e0.bloom !== st0.bloom ||
+              e0.firstT !== st0.firstT || e0.lastT !== st0.lastT) {
+            e0.count = st0.count; e0.digest = st0.digest; e0.bloom = st0.bloom;
+            e0.firstT = st0.firstT; e0.lastT = st0.lastT; dirty = true;
+          }
+        }
+        /* 2) 未分配行先填 open 尾段，再顺延开新段（每段严格 <= cap） */
+        var rowWrites = {};
+        var openSeg = null;
+        for (var j = 0; j < man.segments.length; j++) {
+          if (man.segments[j].state === "open") { openSeg = man.segments[j]; break; }
+        }
+        var pi = 0;
+        if (openSeg) {
+          var curMap = bySeq[+openSeg.seq] || (bySeq[+openSeg.seq] = {});
+          while (pi < pending.length && Object.keys(curMap).length < man.cap) {
+            var ph = pending[pi++];
+            if (!curMap[ph]) { curMap[ph] = rows[ph]; rowWrites[ph] = +openSeg.seq; }
+          }
+          var stO = SS.describeRecords(curMap);
+          if (openSeg.count !== stO.count || openSeg.digest !== stO.digest || openSeg.bloom !== stO.bloom ||
+              openSeg.firstT !== stO.firstT || openSeg.lastT !== stO.lastT) {
+            openSeg.count = stO.count; openSeg.digest = stO.digest; openSeg.bloom = stO.bloom;
+            openSeg.firstT = stO.firstT; openSeg.lastT = stO.lastT; dirty = true;
+          }
+          if (openSeg.count >= man.cap) {
+            SS.freezeSegment(man, openSeg.seq, curMap, { createdAt: openSeg.createdAt, frozenAt: now });
+            dirty = true;
+          } else if (openSeg.count === 0) {
+            var rmSeq = +openSeg.seq;
+            man.segments = man.segments.filter(function (x) { return +x.seq !== rmSeq; });
+            delete entryBySeq[rmSeq];
+            if (+man.nextSeq > rmSeq) man.nextSeq = rmSeq;
+            dirty = true;
+          }
+        }
+        while (pi < pending.length) {
+          var seq = Math.max(+man.nextSeq || 1, SS.maxSeq(man) + 1);
+          var rm = {};
+          while (pi < pending.length && Object.keys(rm).length < man.cap) {
+            var ph2 = pending[pi++];
+            rm[ph2] = rows[ph2];
+            rowWrites[ph2] = seq;
+          }
+          var res = SS.openSegment(man, seq, rm, { createdAt: now });
+          entryBySeq[seq] = res.segment;
+          dirty = true;
+          if (res.segment.count >= man.cap) {
+            SS.freezeSegment(man, seq, rm, { createdAt: now, frozenAt: now });
+            entryBySeq[seq] = SS.findSeg(man, seq);
+          }
+        }
+        /* 3) open 只能是最后一段；按序重建链检查点（确定性自愈） */
+        man.segments.sort(function (a, b) { return +a.seq - +b.seq; });
+        for (var k = 0; k < man.segments.length - 1; k++) {
+          var sg = man.segments[k];
+          if (sg.state === "open") {
+            SS.freezeSegment(man, sg.seq, bySeq[+sg.seq] || {}, { createdAt: sg.createdAt, frozenAt: now });
+            dirty = true;
+          }
+        }
+        man.segments.sort(function (a, b) { return +a.seq - +b.seq; });
+        var prev = SS.genesis(kind);
+        for (var c = 0; c < man.segments.length; c++) {
+          var e2 = man.segments[c];
+          if (e2.state === "open") {
+            if (e2.chain || e2.prevChain) { e2.chain = null; e2.prevChain = null; dirty = true; }
+            continue;
+          }
+          if (e2.state !== "frozen" && e2.state !== "offloaded") continue;
+          var wantPrev = prev;
+          var wantChain = SS.chainOf(wantPrev, kind, e2.seq, e2.digest);
+          if (e2.prevChain !== wantPrev || e2.chain !== wantChain) {
+            e2.prevChain = wantPrev; e2.chain = wantChain; dirty = true;
+          }
+          prev = wantChain;
+        }
+        if (man.headChain !== prev) { man.headChain = prev; dirty = true; }
+        var mx = 0;
+        for (var m = 0; m < man.segments.length; m++) if (+man.segments[m].seq > mx) mx = +man.segments[m].seq;
+        if (+man.nextSeq <= mx) { man.nextSeq = mx + 1; dirty = true; }
+        var assigned = Object.keys(rowWrites).length > 0;
+        if (dirty || assigned) {
+          man.gen = (man.gen || 0) + 1;
+          man.updatedAt = now;
+          for (var hw in rowWrites) {
+            if (!Object.prototype.hasOwnProperty.call(rowWrites, hw)) continue;
+            var obj = SS.cleanValue(rows[hw]);
+            obj.s = rowWrites[hw];
+            sealSt.put(obj, hw);
+          }
+          for (var q = 0; q < man.segments.length; q++) {
+            segSt.put(man.segments[q], sealSegKey(kind, man.segments[q].seq));
+          }
+          manSt.put(man, kind);
+        }
+        return man;
+      }
+    });
+  };
+
+  /* 同步台账并返回（wallet.sealManifest 后端入口） */
+  Store.prototype.sealManifest = function (kind, opts) {
+    return this.syncSealSegments(kind, opts);
+  };
+
+  /* 显式封段：冻结 open 尾段使其进入检查点链（导出/外置前自动调用） */
+  Store.prototype._sealFreezeTail = function (kind, opts) {
+    var self = this, SS = sealSS();
+    kind = SS ? SS.normKind(kind) : null;
+    if (!SS || !kind) return Promise.resolve({ ok: false, error: "protocol_unavailable" });
+    return self.syncSealSegments(kind, opts).then(function (man) {
+      if (!man) return { ok: false, error: "sync_failed" };
+      var last = man.segments.length ? man.segments[man.segments.length - 1] : null;
+      if (!last || last.state !== "open") return { ok: true, frozen: 0, manifest: man };
+      return new Promise(function (resolve, reject) {
+        var sealName = SEAL_SEG_STORE[kind];
+        var tx = self.db.transaction([sealName, "sealSegments", "sealManifest"], "readwrite");
+        var sealSt = tx.objectStore(sealName), segSt = tx.objectStore("sealSegments"), manSt = tx.objectStore("sealManifest");
+        var out = null, postMan = null;
+        tx.oncomplete = function () {
+          if (postMan) { try { sealMirrorWrite(kind, postMan); } catch (eM) {} }
+          resolve(out);
+        };
+        tx.onerror = tx.onabort = function () { reject(tx.error || new Error("freeze tail failed")); };
+        manSt.get(kind).onsuccess = function (me) {
+          var m2 = me.target.result;
+          if (!m2) { out = { ok: false, error: "no_manifest" }; return; }
+          var l2 = m2.segments.length ? m2.segments[m2.segments.length - 1] : null;
+          if (!l2 || l2.state !== "open") { out = { ok: true, frozen: 0, manifest: m2 }; return; }
+          var seq = +l2.seq;
+          var recs = {};
+          sealSt.openCursor().onsuccess = function (ce) {
+            var cur = ce.target.result;
+            if (cur) {
+              var v = cur.value;
+              if (v && typeof v.s === "number" && +v.s === seq) recs[cur.primaryKey] = SS.cleanValue(v);
+              cur.continue(); return;
+            }
+            if (!Object.keys(recs).length) {
+              m2.segments = m2.segments.filter(function (x) { return +x.seq !== seq; });
+              if (+m2.nextSeq > seq) m2.nextSeq = seq;
+              m2.gen = (m2.gen || 0) + 1; m2.updatedAt = Date.now();
+              manSt.put(m2, kind); postMan = m2;
+              out = { ok: true, frozen: 0, manifest: m2 };
+              return;
+            }
+            var fr = SS.freezeSegment(m2, seq, recs, { createdAt: l2.createdAt });
+            segSt.put(fr.segment, sealSegKey(kind, seq));
+            manSt.put(m2, kind); postMan = m2;
+            out = { ok: true, frozen: 1, manifest: m2 };
+          };
+        };
+      });
+    });
+  };
+
+  /* 导出连续已冻结段为可移植段包（默认先冻结 open 尾段） */
+  Store.prototype.exportSealBundle = function (kind, opts) {
+    var self = this, SS = sealSS();
+    kind = SS ? SS.normKind(kind) : null;
+    if (!SS || !kind) return Promise.resolve({ ok: false, error: "bad_kind" });
+    opts = opts || {};
+    var prep = (opts.freezeOpen === false) ? self.syncSealSegments(kind, opts)
+      : self._sealFreezeTail(kind, opts).then(function (r) {
+          if (!r || r.ok === false) throw new Error((r && r.error) || "freeze_failed");
+          return r.manifest;
+        });
+    return prep.then(function () {
+      return new Promise(function (resolve, reject) {
+        var sealName = SEAL_SEG_STORE[kind];
+        var tx = self.db.transaction([sealName, "sealManifest"], "readonly");
+        var sealSt = tx.objectStore(sealName), manSt = tx.objectStore("sealManifest");
+        var out = null;
+        tx.oncomplete = function () { resolve(out); };
+        tx.onerror = tx.onabort = function () { reject(tx.error || new Error("export failed")); };
+        manSt.get(kind).onsuccess = function (me) {
+          var man = me.target.result;
+          if (!man) { out = { ok: false, error: "no_manifest" }; return; }
+          var want = null;
+          if (Array.isArray(opts.seqs)) {
+            want = {};
+            opts.seqs.forEach(function (x) { want[+x] = 1; });
+          }
+          var sel = [];
+          for (var i = 0; i < man.segments.length; i++) {
+            var e = man.segments[i];
+            if (e.state !== "frozen") continue;
+            if (want && !want[+e.seq]) continue;
+            if (opts.fromSeq != null && +e.seq < +opts.fromSeq) continue;
+            if (opts.toSeq != null && +e.seq > +opts.toSeq) continue;
+            sel.push(e);
+          }
+          if (!sel.length) { out = { ok: false, error: "no_frozen_segments" }; return; }
+          sel.sort(function (a, b) { return +a.seq - +b.seq; });
+          var recsBySeq = {};
+          sel.forEach(function (e) { recsBySeq[+e.seq] = {}; });
+          sealSt.openCursor().onsuccess = function (ce) {
+            var cur = ce.target.result;
+            if (cur) {
+              var v = cur.value;
+              var sq = (v && typeof v.s === "number") ? +v.s : null;
+              if (sq != null && recsBySeq[sq]) recsBySeq[sq][cur.primaryKey] = v;
+              cur.continue(); return;
+            }
+            var items = [];
+            for (var j = 0; j < sel.length; j++) {
+              var e2 = sel[j];
+              items.push({ seq: +e2.seq, records: SS.cleanRecords(recsBySeq[+e2.seq]),
+                           createdAt: e2.createdAt, frozenAt: e2.frozenAt });
+            }
+            var b = SS.makeBundle(man, items);
+            if (!b) { out = { ok: false, error: "bundle_inconsistent" }; return; }
+            var vr = SS.verifyBundle(b);
+            out = vr.ok ? { ok: true, bundle: b } : { ok: false, error: "bundle_verify_failed", errors: vr.errors };
+          };
+        };
+      });
+    }).catch(function (e) { return { ok: false, error: (e && e.message) || "export_failed" }; });
+  };
+
+  /* 外置：段包校验通过且与台账摘要/链一致后，删除本地记录行，台账保留摘要/布隆/链检查点 */
+  Store.prototype.offloadSealSegments = function (kind, bundle) {
+    var self = this, SS = sealSS();
+    kind = SS ? SS.normKind(kind) : null;
+    if (!SS || !kind) return Promise.resolve({ ok: false, error: "bad_kind" });
+    var vr = SS.verifyBundle(bundle);
+    if (!vr.ok || vr.kind !== kind) return Promise.resolve({ ok: false, error: "invalid_bundle", errors: vr.errors });
+    return new Promise(function (resolve, reject) {
+      var sealName = SEAL_SEG_STORE[kind];
+      var tx = self.db.transaction([sealName, "sealSegments", "sealManifest"], "readwrite");
+      var sealSt = tx.objectStore(sealName), segSt = tx.objectStore("sealSegments"), manSt = tx.objectStore("sealManifest");
+      var out = null, postMan = null;
+      tx.oncomplete = function () {
+        if (postMan) { try { sealMirrorWrite(kind, postMan); } catch (eM) {} }
+        resolve(out);
+      };
+      tx.onerror = tx.onabort = function () {
+        if (out && out.ok === false) resolve(out);
+        else reject(tx.error || new Error("offload failed"));
+      };
+      manSt.get(kind).onsuccess = function (me) {
+        var man = me.target.result;
+        if (!man) { out = { ok: false, error: "no_manifest" }; return; }
+        var toOff = [], already = 0;
+        for (var i = 0; i < bundle.segments.length; i++) {
+          var s = bundle.segments[i];
+          var e = SS.findSeg(man, s.seq);
+          if (!e) { out = { ok: false, error: "unknown_segment", seq: s.seq }; return; }
+          if (e.digest !== s.digest || e.chain !== s.chain) { out = { ok: false, error: "segment_conflict", seq: s.seq }; return; }
+          if (e.state === "offloaded") { already++; continue; }
+          if (e.state !== "frozen") { out = { ok: false, error: "not_frozen", seq: s.seq }; return; }
+          toOff.push({ entry: e, src: s });
+        }
+        if (!toOff.length) { out = { ok: true, offloaded: 0, already: already, seqs: [], bundleId: bundle.bundleId }; return; }
+        var now = Date.now();
+        var seqs = [];
+        toOff.forEach(function (x) {
+          var e2 = x.entry;
+          e2.state = "offloaded"; e2.offloadedAt = now; e2.bundleId = bundle.bundleId;
+          seqs.push(+e2.seq);
+          segSt.put(e2, sealSegKey(kind, e2.seq));
+          var hs = x.src.records ? Object.keys(x.src.records) : [];
+          for (var j = 0; j < hs.length; j++) sealSt.delete(hs[j]);
+        });
+        man.gen = (man.gen || 0) + 1; man.updatedAt = now;
+        manSt.put(man, kind);
+        postMan = man;
+        out = { ok: true, offloaded: toOff.length, already: already, seqs: seqs, bundleId: bundle.bundleId };
+      };
+    });
+  };
+
+  /* 导入段包：按序号连续合并（幂等；同序号不同摘要 → 冲突拒绝；可恢复已外置段） */
+  Store.prototype.importSealBundle = function (bundle) {
+    var self = this, SS = sealSS();
+    if (!SS) return Promise.resolve({ ok: false, error: "protocol_unavailable" });
+    var vr = SS.verifyBundle(bundle);
+    if (!vr.ok) return Promise.resolve({ ok: false, error: "invalid_bundle", errors: vr.errors });
+    var kind = vr.kind;
+    return new Promise(function (resolve, reject) {
+      var sealName = SEAL_SEG_STORE[kind];
+      var tx = self.db.transaction([sealName, "sealSegments", "sealManifest"], "readwrite");
+      var sealSt = tx.objectStore(sealName), segSt = tx.objectStore("sealSegments"), manSt = tx.objectStore("sealManifest");
+      var out = null, postMan = null;
+      tx.oncomplete = function () {
+        if (postMan) { try { sealMirrorWrite(kind, postMan); } catch (eM) {} }
+        resolve(out);
+      };
+      tx.onerror = tx.onabort = function () {
+        if (out && out.ok === false) resolve(out);
+        else reject(tx.error || new Error("import failed"));
+      };
+      manSt.get(kind).onsuccess = function (me) {
+        var man = me.target.result;
+        if (!man || typeof man !== "object" || man.proto !== SS.PROTO || man.kind !== kind) {
+          man = SS.newManifest(kind, SEAL_SEG_CAP);
+        }
+        if (!Array.isArray(man.segments)) man.segments = [];
+        if (!man.headChain) man.headChain = SS.genesis(kind);
+        if (man.nextSeq == null) man.nextSeq = 1;
+        man.gen = Math.max(0, Math.floor(+man.gen || 0));
+        var plan = [];
+        for (var i = 0; i < bundle.segments.length; i++) {
+          var s = bundle.segments[i], seq = +s.seq;
+          var prevEntry = (seq === 1) ? null : SS.findSeg(man, seq - 1);
+          var expectedPrev = (seq === 1) ? SS.genesis(kind) : ((prevEntry && prevEntry.chain) ? prevEntry.chain : null);
+          if (!expectedPrev) { out = { ok: false, error: "gap", seq: seq }; return; }
+          if (s.prevChain !== expectedPrev) { out = { ok: false, error: "chain_mismatch", seq: seq }; return; }
+          var e = SS.findSeg(man, seq);
+          if (e) {
+            if (e.digest !== s.digest || e.chain !== s.chain) { out = { ok: false, error: "segment_conflict", seq: seq }; return; }
+            if (e.state === "offloaded") plan.push({ seq: seq, src: s, entry: e, mode: "restore" });
+            else plan.push({ seq: seq, src: s, entry: e, mode: "maybe" });
+          } else {
+            var mx = SS.maxSeq(man);
+            if (seq !== Math.max(+man.nextSeq || 1, mx + 1)) { out = { ok: false, error: "gap", seq: seq }; return; }
+            if (SS.chainOf(expectedPrev, kind, seq, s.digest) !== s.chain) { out = { ok: false, error: "chain_mismatch", seq: seq }; return; }
+            plan.push({ seq: seq, src: s, entry: null, mode: "append" });
+          }
+        }
+        var need = {};
+        plan.forEach(function (p) { if (p.mode === "maybe") need[p.seq] = 0; });
+        sealSt.openCursor().onsuccess = function (ce) {
+          var cur = ce.target.result;
+          if (cur) {
+            var v = cur.value;
+            if (v && typeof v.s === "number" && need.hasOwnProperty(v.s)) need[v.s]++;
+            cur.continue(); return;
+          }
+          var now = Date.now(), imported = 0, skipped = 0, dirty = false;
+          for (var p = 0; p < plan.length; p++) {
+            var it = plan[p];
+            var recs = SS.cleanRecords(it.src.records);
+            var hs = Object.keys(recs);
+            if (it.mode === "maybe") {
+              if ((need[it.seq] || 0) >= it.src.count) { skipped++; continue; }
+              for (var x = 0; x < hs.length; x++) {
+                var o1 = SS.cleanValue(recs[hs[x]]); o1.s = it.seq; sealSt.put(o1, hs[x]);
+              }
+              var e1 = it.entry;
+              e1.state = "frozen"; e1.count = it.src.count; e1.cap = it.src.cap || e1.cap;
+              e1.digest = it.src.digest; e1.bloom = it.src.bloom; e1.firstT = it.src.firstT; e1.lastT = it.src.lastT;
+              e1.prevChain = it.src.prevChain; e1.chain = it.src.chain;
+              e1.frozenAt = it.src.frozenAt || e1.frozenAt || now;
+              segSt.put(e1, sealSegKey(kind, it.seq));
+              imported++; dirty = true;
+              continue;
+            }
+            for (var y = 0; y < hs.length; y++) {
+              var o2 = SS.cleanValue(recs[hs[y]]); o2.s = it.seq; sealSt.put(o2, hs[y]);
+            }
+            if (it.mode === "restore") {
+              var e2 = it.entry;
+              e2.state = "frozen"; delete e2.offloadedAt; delete e2.bundleId; e2.restoredAt = now;
+              e2.count = it.src.count; e2.cap = it.src.cap || e2.cap;
+              e2.digest = it.src.digest; e2.bloom = it.src.bloom; e2.firstT = it.src.firstT; e2.lastT = it.src.lastT;
+              e2.prevChain = it.src.prevChain; e2.chain = it.src.chain;
+              e2.frozenAt = it.src.frozenAt || e2.frozenAt || now;
+              segSt.put(e2, sealSegKey(kind, it.seq));
+            } else {
+              var fr = SS.freezeSegment(man, it.seq, recs, { frozenAt: it.src.frozenAt });
+              fr.segment.cap = it.src.cap || fr.segment.cap;
+              segSt.put(fr.segment, sealSegKey(kind, it.seq));
+            }
+            imported++; dirty = true;
+          }
+          if (dirty) {
+            man.gen = (man.gen || 0) + 1; man.updatedAt = now;
+            manSt.put(man, kind); postMan = man;
+          }
+          out = { ok: true, imported: imported, skipped: skipped, kind: kind, fromSeq: vr.fromSeq, toSeq: vr.toSeq };
+        };
+      };
+    });
+  };
+
+  /* 启动/恢复时刷新外置布隆镜像（台账权威在 IDB；镜像仅用于事务内同步三态判定） */
+  Store.prototype.syncSealMirror = function () {
+    var self = this, SS = sealSS();
+    if (!SS) return Promise.resolve(false);
+    return new Promise(function (resolve) {
+      try {
+        var tx = self.db.transaction(["sealManifest"], "readonly");
+        var st = tx.objectStore("sealManifest");
+        var kinds = ["txn", "settle"];
+        tx.oncomplete = function () { resolve(true); };
+        tx.onerror = function () { resolve(false); };
+        kinds.forEach(function (k) {
+          st.get(k).onsuccess = function (e) {
+            var man = e.target.result;
+            try { sealMirrorWrite(k, man || null); } catch (eW) {}
+          };
+        });
+      } catch (e) { resolve(false); }
     });
   };
 
@@ -1190,6 +1697,8 @@ window.CasinoCore = window.CasinoCore || {};
       tx.oncomplete = function () { resolve(result || { ok: false, already: "noop" }); };   /* P2/R12：等事务提交后再 resolve */
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("finishBonusSpin failed")); };
       settleGet(st, setArch, setSeals, key, function (cur, archived) {
+        /* P1（R28）：外置段 archived 哨兵——该认领记录可能已外置，按已终结 fail-closed 拒绝 */
+        if (cur && cur.archived) { result = { ok: false, already: "archived" }; return; }
         if (!cur || cur.tab !== tabId) { result = { ok: false, already: "not_owner" }; return; }
         if (mode === "done") {
           st.put({ type: "bonus_claim", bonusId: bonusId, idx: idx,
@@ -1230,6 +1739,7 @@ window.CasinoCore = window.CasinoCore || {};
       };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("claimBonusSpin failed")); };
       settleGet(st, setArch, setSeals, key, function (cur, archived) {
+        if (cur && cur.archived) { result = { ok: false, already: "archived" }; return; }   /* P1（R28）：fail-closed */
         if (cur && cur.type === "bonus_claim" && cur.done === true) {
           result = { ok: false, already: "settled", by: cur.tab }; return;   /* 该序号已结算 */
         }
@@ -1613,7 +2123,7 @@ window.CasinoCore = window.CasinoCore || {};
   Store.prototype.clearAll = function () {
     var self = this;
     return new Promise(function (resolve, reject) {
-      var tx = self.db.transaction(["accounts", "txns", "log", "rounds", "settlements", "settlementsArchive", "settlementSeals", "winEvents", "logArchive", "txnsArchive", "txnSeals", "winMarks"], "readwrite");
+      var tx = self.db.transaction(["accounts", "txns", "log", "rounds", "settlements", "settlementsArchive", "settlementSeals", "winEvents", "logArchive", "txnsArchive", "txnSeals", "winMarks", "sealSegments", "sealManifest"], "readwrite");
       tx.objectStore("accounts").clear();
       tx.objectStore("txns").clear();
       tx.objectStore("log").clear();
@@ -1626,6 +2136,8 @@ window.CasinoCore = window.CasinoCore || {};
       tx.objectStore("txnsArchive").clear();
       tx.objectStore("txnSeals").clear();
       tx.objectStore("winMarks").clear();
+      tx.objectStore("sealSegments").clear();
+      tx.objectStore("sealManifest").clear();
       tx.oncomplete = function () { resolve(true); };
       tx.onerror = function () { reject(tx.error || new Error("clear error")); };
     });
