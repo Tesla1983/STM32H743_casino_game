@@ -923,6 +923,146 @@ try {
     r72pre === true && s.won === 800 && s.maxwin === 500 && q72 === 0,
     JSON.stringify({ won: s.won, maxwin: s.maxwin, q: q72 }));
 
+  /* FI-73a（R20）：随机源失败且 slotRefund 失败时，不得用通用退款兜底（积分退了奖池没退） */
+  log("FI-73a");
+  const fi73a = await page.evaluate(`(async function(){
+    var WP = CasinoCore.Wallet.prototype;
+    var origRefund = WP.slotRefund, origRefundTx = WP.refundTx, origRefundById = WP.refundById;
+    var calls = { slotRefund: 0, refundTx: 0, refundById: 0 };
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    var beforeJp = await w.jackpot();
+    var beforeCredits = w.balance();
+    var beforeWon = localStorage.getItem("slot_won");
+    var origFetch = window.fetch;
+    window.fetch = function(u, o){
+      var _u = String(u);
+      if (_u.indexOf("/status") >= 0) {
+        return Promise.resolve(new Response(JSON.stringify({ buffered: 2, reconnects: 0, mode: "offline", ok: true, strict: false }),
+          { status: 200, headers: { "Content-Type": "application/json" } }));
+      }
+      if (_u.indexOf("/rnd") >= 0) return Promise.reject(new Error("FI-73a rnd down"));
+      return origFetch(u, o);
+    };
+    WP.slotRefund = function(){ calls.slotRefund++; return Promise.resolve(null); };
+    WP.refundTx = function(){ calls.refundTx++; return Promise.resolve({ ok: true, balance: 999999, txnId: "x" }); };
+    WP.refundById = function(){ calls.refundById++; return Promise.resolve(999999); };
+    try {
+      document.getElementById("spinBtn").click();
+      await new Promise(function(r){ setTimeout(r, 1400); });
+    } finally {
+      WP.slotRefund = origRefund; WP.refundTx = origRefundTx; WP.refundById = origRefundById;
+      window.fetch = origFetch;
+    }
+    var afterJp = await w.jackpot();
+    var store = await CasinoCore.IdbStore.open();
+    var txns = await new Promise(function(res){
+      var tx = store.db.transaction(["txns"], "readonly");
+      tx.objectStore("txns").getAll().onsuccess = function(e){ res(e.target.result || []); };
+    });
+    var pendBet = txns.filter(function(t){ return t && t.game === "slot" && t.status === "PENDING"; }).length;
+    var out = { calls: calls, beforeJp: beforeJp, afterJp: afterJp, beforeCredits: beforeCredits,
+                bal: w.balance(), mirror: localStorage.getItem("slot_credits"), pendBet: pendBet,
+                wonBefore: beforeWon, wonAfter: localStorage.getItem("slot_won") };
+    try { await w.recoverTx({ game: "slot", minAgeMs: 0 }); } catch(e){}
+    return out;
+  })()`);
+  t("FI-73a slotRefund 失败不走通用退款兜底：不调用 refundTx/refundById，PENDING 保留、奖池账本未被假回滚",
+    fi73a && fi73a.calls.slotRefund === 1 && fi73a.calls.refundTx === 0 && fi73a.calls.refundById === 0 &&
+    fi73a.pendBet === 1 && fi73a.afterJp >= fi73a.beforeJp &&
+    fi73a.bal < fi73a.beforeCredits && String(fi73a.bal) === fi73a.mirror &&
+    fi73a.wonAfter === fi73a.wonBefore,
+    JSON.stringify(fi73a));
+
+  /* FI-73c（R20）：v3 旧连接占库阻塞 v4 升级 → 新页钱包 blocked（不回退 legacy），旧连接关闭后可升级成功 */
+  log("FI-73c");
+  await navWait(HARNESS, "/tools/verify/e2e_harness.html");
+  await page.evaluate(`(async function(){
+    await CasinoCore.IdbStore._resetForTest();
+    Object.keys(localStorage).forEach(function(k){ localStorage.removeItem(k); });
+    localStorage.setItem("slot_seed_done", "1");
+    localStorage.setItem("slot_credits", "7777");
+    await new Promise(function(res, rej){
+      var req = indexedDB.open("casino_wallet", 3);
+      req.onupgradeneeded = function(){
+        var db = req.result;
+        db.createObjectStore("accounts");
+        db.createObjectStore("txns", { keyPath: "id" });
+        db.createObjectStore("log", { autoIncrement: true });
+        db.createObjectStore("rounds");
+        db.createObjectStore("settlements");
+        req.transaction.objectStore("accounts").put(7777, "credits");
+      };
+      req.onsuccess = function(){ window.__v3db = req.result; res(true); };
+      req.onerror = function(){ rej(req.error); };
+    });
+    return true;
+  })()`);
+  const t73c = await fetch(`http://127.0.0.1:${DBG}/json/new?${encodeURIComponent(HARNESS)}`, { method: "PUT" }).then(r => r.json());
+  const tabB73 = makeConn(t73c.webSocketDebuggerUrl);
+  await tabB73.ready;
+  conns.push(tabB73);
+  await tabB73.send("Runtime.enable");
+  await tabB73.send("Page.enable");
+  await sleep(1400);
+  const b73 = await tabB73.evaluate(`(async function(){
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    var betRes = await w.bet(100);
+    return { backend: w.backend, bet: betRes,
+             state: localStorage.getItem("slot_wallet_state"),
+             credits: localStorage.getItem("slot_credits"),
+             pend: Object.keys(localStorage).filter(function(k){ return k.indexOf("slot_pend_") === 0; }).length };
+  })()`);
+  await page.evaluate(`(function(){ try { window.__v3db.close(); } catch(e){} window.__v3db = null; return true; })()`);
+  await sleep(600);
+  const b73b = await tabB73.evaluate(`(async function(){
+    var w2 = new CasinoCore.Wallet("slot"); await w2.ready;
+    return { backend: w2.backend, bal: w2.balance() };
+  })()`);
+  t("FI-73c 升级阻塞时新页钱包 blocked 且不写 legacy；旧连接关闭后重试升级为 idb",
+    b73 && b73.backend === "blocked" && b73.bet === null &&
+    b73.state === null && b73.credits === "7777" && b73.pend === 0 &&
+    b73b && b73b.backend === "idb" && b73b.bal === 7777,
+    JSON.stringify({ blocked: b73, after: b73b }));
+  await fetch(`http://127.0.0.1:${DBG}/json/close/${t73c.id}`).catch(() => {});
+  try { tabB73.ws.close(); } catch {}
+  await sleep(300);
+
+  /* FI-74（R20）：无 Web Locks + 无 IndexedDB 的页面启动 → 非资金 UI 仍完成初始化，钱包只读并提示 */
+  log("FI-74");
+  await navWait(HARNESS, "/tools/verify/e2e_harness.html");
+  await page.evaluate(`(function(){
+    Object.keys(localStorage).forEach(function(k){ localStorage.removeItem(k); });
+    localStorage.setItem("slot_seed_done", "1");
+    localStorage.setItem("slot_credits", "5000");
+    localStorage.setItem("slot_jackpot", "1250000");
+    return true;
+  })()`);
+  const sc74 = await page.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(function(){ try { Object.defineProperty(window, "indexedDB", { value: undefined, configurable: true }); } catch(e){} try { Object.defineProperty(navigator, "locks", { value: undefined, configurable: true }); } catch(e){} })();`
+  });
+  await navWait(SLOT, "/slot_machine.html");
+  await sleep(1600);
+  const fi74 = await page.evaluate(`(async function(){
+    var banner = document.getElementById("walletReadOnlyBanner");
+    var spin = document.getElementById("spinBtn");
+    var c0 = localStorage.getItem("slot_credits");
+    var st0 = localStorage.getItem("slot_wallet_state");
+    if (spin) spin.click();
+    await new Promise(function(r){ setTimeout(r, 300); });
+    return { banner: !!banner, text: banner ? banner.textContent : "",
+             spinDisabled: !!(spin && spin.disabled),
+             creditsBefore: c0, creditsAfter: localStorage.getItem("slot_credits"),
+             stateBefore: st0, stateAfter: localStorage.getItem("slot_wallet_state"),
+             pageReady: typeof window.__applyWinStats === "function",
+             hud: !!document.getElementById("credits") };
+  })()`);
+  t("FI-74 无 Web Locks/IDB 启动：页面完整初始化并显示只读提示，资金入口禁用且不写账本",
+    fi74 && fi74.banner === true && /Wallet unavailable/.test(fi74.text) &&
+    fi74.spinDisabled === true && fi74.pageReady === true && fi74.hud === true &&
+    fi74.creditsAfter === fi74.creditsBefore && fi74.stateAfter === fi74.stateBefore,
+    JSON.stringify(fi74));
+  await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: sc74.identifier }).catch(() => {});
+
   /* FI-24：__jackpot.payout 认领失败（epoch_stale）时不得通过 adjust 派发整池 */
   log("FI-24");
   await page.send("Page.navigate", { url: SLOT });

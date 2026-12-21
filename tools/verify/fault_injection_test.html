@@ -1625,6 +1625,57 @@ window.runFaultTests = async function () {
       JSON.stringify({ qkeys: qkeys71, q: ql71.length }));
   }
 
+  /* ================= FI-73b（R20）：legacy 退款/恢复奖池世代检查 ================= */
+
+  /* FI-73b 第 1 代老虎机 PENDING 注单，奖池推进到第 2 代后 legacy 恢复：只退积分、不扣新世代奖池 */
+  await reset();
+  {
+    localStorage.clear();
+    localStorage.setItem("slot_wallet_state", JSON.stringify({
+      v: 2, credits: 10000, card: 0, journal: [], settlements: {}, jackpot: JP_BASE, jpepoch: 1 }));
+    localStorage.setItem("slot_credits", "10000");
+    localStorage.setItem("slot_seed_done", "1");
+    var origOpen73 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w73 = new CC.Wallet("slot"); await w73.ready;
+    CC.IdbStore.open = origOpen73;
+    var sb73 = await w73.slotBet(1000, BETOPT);
+    var jpGen1 = await w73.jackpot();
+    await w73.setJackpot(JP_BASE + 5000);        /* 进入第 2 代：jackpot=1255000, jpepoch=2 */
+    var jpGen2 = await w73.jackpot();
+    var rr73 = await w73.recoverTx({ game: "slot", minAgeMs: 0 });
+    var tx73 = await w73.byId(sb73.txn.id);
+    t("FI-73b 旧世代老虎机注单 legacy 恢复：积分退一次（10000），新世代奖池不变（1255000）",
+      sb73 && sb73.ok === true && jpGen1 === JP_BASE + 15 && jpGen2 === JP_BASE + 5000 &&
+      rr73 && rr73.ok === true && rr73.count === 1 && rr73.balance === 10000 &&
+      w73.balance() === 10000 && (await w73.jackpot()) === JP_BASE + 5000 &&
+      tx73 && tx73.status === "REFUNDED",
+      JSON.stringify({ jp1: jpGen1, jp2: jpGen2, rec: rr73, bal: w73.balance(), jp: await w73.jackpot(), st: tx73 && tx73.status }));
+  }
+
+  /* FI-73b2 同世代通用退款仍按原语义回滚奖池份额（世代检查不破坏正常路径） */
+  await reset();
+  {
+    localStorage.clear();
+    localStorage.setItem("slot_wallet_state", JSON.stringify({
+      v: 2, credits: 10000, card: 0, journal: [], settlements: {}, jackpot: JP_BASE, jpepoch: 1 }));
+    localStorage.setItem("slot_credits", "10000");
+    localStorage.setItem("slot_seed_done", "1");
+    var origOpen73b = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w73b = new CC.Wallet("slot"); await w73b.ready;
+    CC.IdbStore.open = origOpen73b;
+    var sb73b = await w73b.slotBet(1000, BETOPT);
+    var jp73b1 = await w73b.jackpot();
+    var rf73b = await w73b.refundTx(sb73b.txn.id);
+    var jp73b2 = await w73b.jackpot();
+    t("FI-73b2 同世代 legacy 退款：退积分 10000 且奖池扣回 15（回到池底）",
+      sb73b && sb73b.ok === true && jp73b1 === JP_BASE + 15 &&
+      rf73b && rf73b.ok === true && rf73b.balance === 10000 &&
+      jp73b2 === JP_BASE && w73b.balance() === 10000,
+      JSON.stringify({ jp1: jp73b1, jp2: jp73b2, rf: rf73b && { ok: rf73b.ok, bal: rf73b.balance }, bal: w73b.balance() }));
+  }
+
   unpatchAll();
 
   var dom = document.getElementById("out");

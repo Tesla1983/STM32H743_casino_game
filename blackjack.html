@@ -1818,15 +1818,44 @@
   var roundSettled = false;
   var roundKey = "";             /* P1-1：整局结算登记键（IDB settlements 幂等）——
                                     局开始生成并随快照持久化，崩溃恢复后同 key 不重复派彩 */
+  /* P2（R20）：钱包只读/待升级状态——非资金 UI 继续初始化，但资金入口禁用并明确提示 */
+  var walletReadOnly = null;
+  function markWalletReadOnly(reason){
+    if (walletReadOnly) return;
+    walletReadOnly = String(reason || "unavailable");
+    try {
+      if (!document.getElementById("walletReadOnlyBanner")) {
+        var _d = document.createElement("div");
+        _d.id = "walletReadOnlyBanner";
+        _d.setAttribute("role", "alert");
+        _d.style.cssText = "position:fixed;left:50%;top:10px;transform:translateX(-50%);z-index:99999;background:#7a1f1f;color:#fff;padding:8px 14px;border-radius:8px;font:13px/1.4 sans-serif;max-width:92vw;text-align:center;box-shadow:0 4px 16px rgba(0,0,0,.35)";
+        _d.textContent = "钱包暂不可用 / Wallet unavailable (" + walletReadOnly + ")：当前环境无法安全执行资金操作，请刷新页面或关闭旧标签页后重试 / refresh or close old tabs.";
+        (document.body || document.documentElement).appendChild(_d);
+      }
+    } catch(e){}
+    try {
+      ["spinBtn","dealBtn","rollBtn","actFold","actCheck","actCall","actRaise","actAllin","verdictStart"].forEach(function(id){
+        var _b = document.getElementById(id); if (_b) _b.disabled = true;
+      });
+    } catch(e){}
+  }
   var placedTxs = [];            /* 下注阶段逐筹码下注的流水 id（PENDING，未开牌） */
   wallet.ready.then(function () {
     credits = wallet.balance(); cardBalance = wallet.cardBalance();
     var skip = [];
     try { var _raw = loadHand(); if (_raw && Array.isArray(_raw.txs)) skip = _raw.txs.slice(); } catch (e) {}
-    return wallet.recover({ game: "blackjack", minAgeMs: 8000, skipIds: skip });
-  }).then(function (rec) {
-    if (rec){ credits = wallet.balance(); if (typeof updateHUD === "function") updateHUD(); }
+    return wallet.recoverTx({ game: "blackjack", minAgeMs: 8000, skipIds: skip });
+  }).then(function (rr) {
+    if (!rr || rr.ok !== true) {
+      markWalletReadOnly((rr && rr.already) || "unavailable");
+      if (typeof updateHUD === "function") updateHUD();
+      return;
+    }
+    if (rr.count){ credits = wallet.balance(); if (typeof updateHUD === "function") updateHUD(); }
     wallet.heartbeat();   /* P2-5（R5）：活动期持续续期，别的标签页据此识别本游戏仍活跃 */
+  }).catch(function () {
+    markWalletReadOnly("recover_error");
+    if (typeof updateHUD === "function") updateHUD();
   });
   var cardBalance = Math.max(0, Math.floor(lsLoad(LS.card, 0)));
   var statPeak = Math.max(0, Math.floor(lsLoad(LS.peak, 0)));
@@ -2696,6 +2725,7 @@
    *  发牌（M2 将接管视觉流程；M0 版本先做纯数据 + 简单渲染）
    * ===================================================================== */
   async function deal(){
+    if (walletReadOnly) return;   /* P2（R20）：钱包只读时禁止资金操作 */
     if (dealing) return;
     if (entropyStrictDenied()){ setHintKey("msg.srcDenied"); return; }
     // insMask/结算弹层打开时禁止重入（Space 直接调 deal() 不走 dealBtn.disabled）

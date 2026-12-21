@@ -1473,18 +1473,56 @@
      - 首次运行用页面初值播种（credits；卡余额由镜像/默认 0 播种）；
      - 就绪后以账本为准同步视图；
      - 启动只恢复「本游戏 + 已过租约（8s）」的遗留 PENDING，绝不碰别的游戏的牌局。 */
+  /* P2（R20）：钱包只读/待升级状态——非资金 UI 继续初始化，但资金入口禁用并明确提示 */
+  var walletReadOnly = null;
+  function markWalletReadOnly(reason){
+    if (walletReadOnly) return;
+    walletReadOnly = String(reason || "unavailable");
+    try {
+      if (!document.getElementById("walletReadOnlyBanner")) {
+        var _d = document.createElement("div");
+        _d.id = "walletReadOnlyBanner";
+        _d.setAttribute("role", "alert");
+        _d.style.cssText = "position:fixed;left:50%;top:10px;transform:translateX(-50%);z-index:99999;background:#7a1f1f;color:#fff;padding:8px 14px;border-radius:8px;font:13px/1.4 sans-serif;max-width:92vw;text-align:center;box-shadow:0 4px 16px rgba(0,0,0,.35)";
+        _d.textContent = "钱包暂不可用 / Wallet unavailable (" + walletReadOnly + ")：当前环境无法安全执行资金操作，请刷新页面或关闭旧标签页后重试 / refresh or close old tabs.";
+        (document.body || document.documentElement).appendChild(_d);
+      }
+    } catch(e){}
+    try {
+      ["spinBtn","dealBtn","rollBtn","actFold","actCheck","actCall","actRaise","actAllin","verdictStart"].forEach(function(id){
+        var _b = document.getElementById(id); if (_b) _b.disabled = true;
+      });
+    } catch(e){}
+  }
   var wallet = new CasinoCore.Wallet("slot", { seed: credits });
   wallet.ready.then(function () {
     credits = wallet.balance();
     if (typeof cardBalance === "number") cardBalance = wallet.cardBalance();
     if (typeof updateHUD === "function") updateHUD();
+    if (wallet.backend === "blocked") return null;
     /* P1-3（R5）：奖池一次性迁移——账本无记录则用页面旧 localStorage 值播种，
        已有权威值则以账本为准（多标签页不会互相覆盖）。 */
     return wallet.ensureJackpot(jackpot);
   }).then(function (jp) {
     if (typeof jp === "number"){ jackpot = jp; renderJackpot(false); }
-    return wallet.recover({ game: "slot", minAgeMs: 8000 });
-  }).then(async function (rec) {
+    return wallet.recoverTx({ game: "slot", minAgeMs: 8000 }).catch(function () {
+      return { ok: false, already: "recover_error", count: 0 };
+    });
+  }, function (eJp) {
+    /* P2（R20）：ensureJackpot 失败不吞异常也不绕过锁——转入只读，仍继续非资金 UI 初始化 */
+    var _why = wallet.backend === "blocked" ? "idb_blocked"
+             : ((eJp && /锁/.test(String(eJp.message || ""))) ? "lock_failed" : "ensure_jackpot_failed");
+    return { ok: false, already: _why, count: 0 };
+  }).then(async function (rr) {
+    /* P2（R20）：恢复被拒（无 Web Locks / 升级阻塞 / 持久化失败）——不整体中断启动：
+       标记只读并提示，免费转视图等非资金 UI 继续同步，禁止继续执行资金操作 */
+    if (!rr || rr.ok !== true) {
+      markWalletReadOnly((rr && rr.already) || "unavailable");
+      if (typeof updateHUD === "function") updateHUD();
+      try { bonus = loadBonus(); syncFreeFromBonus(); } catch(eRO){}
+      return;
+    }
+    var rec = rr.count;
     if (rec){ credits = wallet.balance(); if (typeof updateHUD === "function") updateHUD(); }
     /* P1-1（R6）：崩溃恢复若回滚了本局的奖池注入份额，视图必须同步权威值 */
     if (wallet.lastRecoverJackpot != null){ jackpot = wallet.lastRecoverJackpot; renderJackpot(false); }
@@ -3691,10 +3729,10 @@
     // 只有「现金和卡都空」的真·破产才禁用：卡里还有钱时点 SPIN 会弹「取出继续」。
     var brokeNoCash = credits < 1 && cardBalance < 1;
     var shortOfCredits = !brokeNoCash && freeSpinsLeft === 0 && !spinning && credits < betVal();
-    spinBtn.disabled = locked || spinning || (brokeNoCash && freeSpinsLeft === 0);
+    spinBtn.disabled = !!walletReadOnly || locked || spinning || (brokeNoCash && freeSpinsLeft === 0);
     spinBtn.classList.toggle("short", shortOfCredits);
     [lineUpBtn, lineDownBtn, betUpBtn, betDownBtn, denomUpBtn, denomDownBtn]
-      .forEach(function(b){ if (b) b.disabled = locked; });
+      .forEach(function(b){ if (b) b.disabled = !!walletReadOnly || locked; });
     // 注档随手存档（刷新后保持上次的线数/币数/面额）
     lsSave("slot_coinIdx", coinIdx);
     lsSave("slot_lineIdx", lineIdx);
@@ -3735,6 +3773,7 @@
     finally { _spinBusy = false; }
   }
   async function doSpinInner(){
+    if (walletReadOnly) return;   /* P2（R20）：钱包只读/待升级时禁止任何资金操作 */
     if (spinning) return;
     var myOp = ++_opSeq;
     var isFree = freeSpinsLeft > 0;
@@ -3840,22 +3879,21 @@
       // 本局作废：积分与「注入奖金池」必须成对回滚。P1-3（R5）下二者同处一个账本
       // 事务（slotRefund）——退注与奖池扣减一起提交，随机源掉线也不再让池子白吃本局 1.5%。
       if (!isFree){
-        /* P1（R19）：退款必须明确 ok===true 才算完成；失败对象/空值进入兜底，绝不把失败当成功 */
+        /* P1（R19/R20）：退款必须明确 ok===true 才算完成；且老虎机注单禁止用通用退款兜底
+           （普通退款不原子回滚奖池，会造成「积分已退、奖池没退」的账本分叉）。
+           专用 slotRefund 失败时保留 PENDING，由启动 recover / 下次重试按同事务处理；
+           视图以权威账本余额与奖池为准，不做仅内存的假回滚。 */
         var _rf = null;
         try { _rf = spinTx ? await wallet.slotRefund(spinTx.id) : null; } catch(eSf){ _rf = null; }
         if (_rf && _rf.ok === true){
           credits = (_rf.balance != null) ? _rf.balance : wallet.balance();
           if (typeof _rf.jackpot === "number"){ jackpot = _rf.jackpot; renderJackpot(true); }
+          statLost = Math.max(0, statLost - wager);   // 累计输分同步回滚，否则掉线会白记一次输
+          lsSave(LS_LOST, statLost);
         } else {
-          var _fbOk = !spinTx;
-          if (spinTx){
-            try { credits = await wallet.refundById(spinTx.id); _fbOk = true; }  // legacy 兜底
-            catch(eRf){ credits = wallet.balance(); }   /* P1（R18）：退款持久化失败保留 PENDING 待恢复 */
-          } else credits = credits + wager;
-          if (_fbOk) revertJackpot(jpAdded);    // 兜底路径：视图镜像回滚（真正回滚已在账本内）
+          credits = wallet.balance();
+          try { var _jpA = await wallet.jackpot(); if (typeof _jpA === "number"){ jackpot = _jpA; renderJackpot(true); } } catch(eJp){}
         }
-        statLost = Math.max(0, statLost - wager);   // 累计输分同步回滚，否则掉线会白记一次输
-        lsSave(LS_LOST, statLost);
       } else {
         freeSpinsLeft++;           // 免费转同样退回：这一转没真正用掉，不能白扣
         /* P1-A（R7）：掉线退回的免费转必须同步落盘——否则刷新后持久化记录少一次 */

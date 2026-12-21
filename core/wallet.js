@@ -213,7 +213,17 @@ window.CasinoCore = window.CasinoCore || {};
             });
         })
       : Promise.reject(new Error("no IdbStore")))
-      .catch(function () {
+      .catch(function (e) {
+        /* P1（R20）：IDB 升级被旧标签页阻塞时**绝不回退 legacy**——否则新旧两页各走一套
+           后端、互不共享事务与锁，资金会分叉。进入 blocked（只读/待升级）状态，
+           所有资金操作 fail-closed，页面提示刷新/关闭旧标签页。 */
+        if (e && (e.__idbBlocked || e.code === "IDB_BLOCKED")) {
+          self.backend = "blocked";
+          self._idbBlocked = true;
+          if (typeof console !== "undefined" && console.warn)
+            console.warn("[wallet] IndexedDB 升级被旧页面占用，钱包进入只读待升级状态（不回退 legacy）");
+          return "blocked";
+        }
         self.backend = "legacy";
         /* P0-2：降级口径必须显式——legacy 不承诺跨标签页原子性（短租约锁缓解） */
         if (typeof console !== "undefined" && console.warn)
@@ -588,7 +598,8 @@ window.CasinoCore = window.CasinoCore || {};
   /* P1（R18）：持久化失败不得静默当成功——旧数值接口在 persist_failed/lock_failed
      时明确 reject；页面应优先使用 *Tx/结果接口确认 ok 或 already==="settled"。 */
   function _persistFailed(r) {
-    return !!(r && r.ok === false && (r.already === "persist_failed" || r.already === "lock_failed"));
+    return !!(r && r.ok === false &&
+      (r.already === "persist_failed" || r.already === "lock_failed" || r.already === "idb_blocked"));
   }
   function _rejectIfPersistFail(r, api) {
     if (_persistFailed(r)) throw new Error(api + ": " + r.already);
@@ -1049,7 +1060,7 @@ window.CasinoCore = window.CasinoCore || {};
   /* 兼容数值返回：锁失败/持久化失败明确 reject，不再用 0 掩盖未执行 */
   Wallet.prototype.recover = function (opt) {
     return this.recoverTx(opt).then(function (r) {
-      if (r && r.ok === false && (r.already === "lock_failed" || r.already === "persist_failed"))
+      if (r && r.ok === false && (r.already === "lock_failed" || r.already === "persist_failed" || r.already === "idb_blocked"))
         throw new Error("recover: " + r.already);
       return (r && r.count) || 0;
     });
@@ -1478,9 +1489,11 @@ window.CasinoCore = window.CasinoCore || {};
     var before = st.credits;
     var after = before + cur.amount;
     st.credits = after;
-    /* P1-1（R6）：崩溃恢复同 legacy 语义——若该注曾注入奖池（jpAdded>0），
-       退款时一并等额扣回，避免奖池白吃改注。 */
-    if (cur.jpAdded > 0 && st.jackpot != null) {
+    /* P1-1（R6）/P1（R20）：崩溃恢复同 legacy 语义——仅当该注所属奖池世代仍有效
+       （cur.jpepoch 存在且等于当前世代）才回滚池份额；旧世代/缺失世代只退积分，
+       绝不让旧注扣减新世代奖池。 */
+    var _epRef = Math.max(0, Math.floor(st.jpepoch || 0));
+    if (cur.jpAdded > 0 && st.jackpot != null && cur.jpepoch != null && cur.jpepoch === _epRef) {
       var jpBack = Math.floor(cur.jpAdded);
       st.jackpot = Math.max(0, Math.floor(st.jackpot) - jpBack);
     }
@@ -1747,6 +1760,56 @@ window.CasinoCore = window.CasinoCore || {};
     }
     return { ok: true, credits: cr, card: cd, amount: amt };
   };
+
+  /* P1（R20）：backend === "blocked"（IDB 升级被旧标签页阻塞）时所有资金/账本操作
+     fail-closed，绝不落入 legacy 分支造成双后端并行。返回结构与正常失败语义一致。 */
+  (function installBlockedGuards() {
+    var DENY = {
+      roundSettlement: function () { return null; },
+      recentSettled: function () { return []; },
+      listWinEvents: function () { return []; },
+      ackWinEvent: function () { return false; },
+      refresh: function () { return { credits: this.balance(), card: this.cardBalance(), jackpot: null, jpepoch: 0 }; },
+      bet: function () { return null; },
+      stake: function () { return null; },
+      settleTx: function () { return { ok: false, already: "idb_blocked", balance: this.balance() }; },
+      refundTx: function () { return { ok: false, already: "idb_blocked", balance: this.balance() }; },
+      closeRoundTx: function () { return { ok: false, already: "idb_blocked", balance: this.balance(), closedIds: [] }; },
+      adjustTx: function () { return { ok: false, already: "idb_blocked", balance: this.balance() }; },
+      adjustOnceTx: function () { return { ok: false, already: "idb_blocked", balance: this.balance() }; },
+      setToTx: function () { return { ok: false, already: "idb_blocked", balance: this.balance() }; },
+      slotBet: function () { return null; },
+      slotRefund: function () { return null; },
+      slotSettle: function () { return { ok: false, already: "idb_blocked", balance: this.balance() }; },
+      jackpot: function () { return null; },
+      jackpotState: function () { return { jackpot: null, jpepoch: 0 }; },
+      setJackpot: function () { return Promise.reject(new Error("setJackpot: idb_blocked")); },
+      ensureJackpot: function () { return Promise.reject(new Error("ensureJackpot: idb_blocked")); },
+      claimBonusSpin: function () { return { ok: false, already: "idb_blocked" }; },
+      finishBonusSpin: function () { return { ok: false, already: "idb_blocked" }; },
+      recoverTx: function () { return { ok: false, already: "idb_blocked", count: 0, balance: this.balance() }; },
+      byId: function () { return null; },
+      transferCard: function () { return { ok: false, already: "idb_blocked", credits: this.balance(), card: this.cardBalance() }; }
+    };
+    Object.keys(DENY).forEach(function (name) {
+      var orig = Wallet.prototype[name];
+      if (typeof orig !== "function") return;
+      Wallet.prototype[name] = function () {
+        var self = this, args = arguments;
+        return this.ready.then(function () {
+          if (self.backend === "blocked") {
+            return Promise.resolve().then(function () { return DENY[name].call(self); });
+          }
+          return orig.apply(self, args);
+        });
+      };
+    });
+    var origHb = Wallet.prototype.heartbeat;
+    Wallet.prototype.heartbeat = function () {
+      if (this.backend === "blocked") return function () {};
+      return origHb.apply(this, arguments);
+    };
+  })();
 
   CasinoCore.Wallet = Wallet;
 })();

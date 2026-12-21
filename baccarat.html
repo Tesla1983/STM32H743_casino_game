@@ -1836,11 +1836,40 @@
      故不调 wallet.recover()——未结算的手由 resume 逻辑就地补结算或退注。 */
   var wallet = new CasinoCore.Wallet("baccarat", { seed: credits, cardSeed: cardBalance });
   /* 账本就绪后以账本为准同步视图（覆盖崩溃时镜像落后一拍的残留窗口） */
+  /* P2（R20）：钱包只读/待升级状态——非资金 UI 继续初始化，但资金入口禁用并明确提示 */
+  var walletReadOnly = null;
+  function markWalletReadOnly(reason){
+    if (walletReadOnly) return;
+    walletReadOnly = String(reason || "unavailable");
+    try {
+      if (!document.getElementById("walletReadOnlyBanner")) {
+        var _d = document.createElement("div");
+        _d.id = "walletReadOnlyBanner";
+        _d.setAttribute("role", "alert");
+        _d.style.cssText = "position:fixed;left:50%;top:10px;transform:translateX(-50%);z-index:99999;background:#7a1f1f;color:#fff;padding:8px 14px;border-radius:8px;font:13px/1.4 sans-serif;max-width:92vw;text-align:center;box-shadow:0 4px 16px rgba(0,0,0,.35)";
+        _d.textContent = "钱包暂不可用 / Wallet unavailable (" + walletReadOnly + ")：当前环境无法安全执行资金操作，请刷新页面或关闭旧标签页后重试 / refresh or close old tabs.";
+        (document.body || document.documentElement).appendChild(_d);
+      }
+    } catch(e){}
+    try {
+      ["spinBtn","dealBtn","rollBtn","actFold","actCheck","actCall","actRaise","actAllin","verdictStart"].forEach(function(id){
+        var _b = document.getElementById(id); if (_b) _b.disabled = true;
+      });
+    } catch(e){}
+  }
   wallet.ready.then(function () {
     credits = wallet.balance(); cardBalance = wallet.cardBalance();
     if (typeof updateHUD === "function") updateHUD();
+    if (wallet.backend === "blocked" ||
+        (wallet.backend === "legacy" && (typeof navigator === "undefined" || !navigator.locks))) {
+      markWalletReadOnly(wallet.backend === "blocked" ? "idb_blocked" : "lock_failed");
+      return;
+    }
     /* P2-5（R5）：本页在活动期间持续续期心跳，别的标签页 recover 据此识别"本游戏仍在用" */
     wallet.heartbeat();
+  }).catch(function () {
+    markWalletReadOnly("wallet_error");
+    if (typeof updateHUD === "function") updateHUD();
   });
 
   // 注位：p/b/t 是主注，pp/bp/l6 是附加注（闲对 / 庄对 / 幸运六）
@@ -3301,6 +3330,7 @@
   }
 
   async function doDeal(){
+    if (walletReadOnly) return;   /* P2（R20）：钱包只读时禁止资金操作 */
     if (dealing) return;
     if (entropyStrictDenied()){ setHintKey("msg.srcDenied"); return; }
     var total = betSum();

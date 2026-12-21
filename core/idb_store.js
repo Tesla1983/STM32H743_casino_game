@@ -74,6 +74,7 @@ window.CasinoCore = window.CasinoCore || {};
       var req;
       try { req = indexedDB.open(DB_NAME, DB_VER); }
       catch (e) { reject(e); return; }
+      var done = false;
       req.onupgradeneeded = function (ev) {
         var db = req.result;
         var oldVer = (ev && ev.oldVersion) || 0;
@@ -102,9 +103,30 @@ window.CasinoCore = window.CasinoCore || {};
           } catch (eMig) {}
         }
       };
-      req.onsuccess = function () { resolve(req.result); };
-      req.onerror = function () { reject(req.error || new Error("idb open error")); };
-      req.onblocked = function () { reject(new Error("idb open blocked")); };
+      req.onsuccess = function () {
+        var db = req.result;
+        if (done) { try { db.close(); } catch (e) {} return; }   /* 已被 blocked 拒绝：不保留泄漏连接 */
+        done = true;
+        /* P1（R20）：连接收到版本升级通知时主动关闭并提示刷新——
+           避免旧页面长期占用导致新版本升级阻塞、或旧页面继续用旧结构写入。 */
+        try {
+          db.onversionchange = function () {
+            try { db.close(); } catch (e) {}
+            try {
+              if (typeof window !== "undefined" && window.dispatchEvent && typeof CustomEvent === "function")
+                window.dispatchEvent(new CustomEvent("casino-idb-versionchange"));
+            } catch (e2) {}
+          };
+        } catch (e3) {}
+        resolve(db);
+      };
+      req.onerror = function () { if (done) return; done = true; reject(req.error || new Error("idb open error")); };
+      req.onblocked = function () {
+        if (done) return; done = true;
+        var err = new Error("idb open blocked");
+        err.code = "IDB_BLOCKED"; err.__idbBlocked = true;
+        reject(err);
+      };
     });
   }
 
@@ -1192,7 +1214,10 @@ window.CasinoCore = window.CasinoCore || {};
   CasinoCore.IdbStore = {
     open: function () {
       if (!_openPromise) {
-        _openPromise = openDb().then(function (db) { return new Store(db); });
+        _openPromise = openDb().then(function (db) { return new Store(db); }).catch(function (e) {
+          _openPromise = null;   /* P1（R20）：失败（含升级阻塞）不得永久缓存，旧页关闭后可重试 */
+          throw e;
+        });
       }
       return _openPromise;
     },
