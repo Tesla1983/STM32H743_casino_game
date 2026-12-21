@@ -1629,15 +1629,17 @@
       if (typeof updateHUD === "function") updateHUD();
       setTimeout(function(){ if (freeSpinsLeft > 0 && !spinning) doSpin(); }, 600);
     }
-    /* P2-B（R17）：付费下注统计崩溃恢复**（无 bonus 时也运行）**——扫描最近已结算注单，
-       事件账本缺记录的按权威金额补计一次（eventId=注金交易 id，幂等）。 */
+    /* P2（R18）：付费下注统计崩溃恢复——消费钱包**持久化待统计队列**（与结算同事务写入）。
+       逐条以事件账本幂等补计，成功后 ack 删除；统计写入失败即停止并保留队列待下次重试。
+       不再依赖「启动固定扫描最近 50 条」——积压超过 50 条也能全部补计。 */
     try {
-      var _rsList = await wallet.recentSettled(50);
-      for (var _ri = 0; _ri < (_rsList ? _rsList.length : 0); _ri++) {
-        var _rt = _rsList[_ri];
-        if (_rt && _rt.id && typeof _rt.amount === "number" && _rt.amount > 0) {
-          await applyWinStats(_rt.amount, _rt.id);
-        }
+      var _evQ = await wallet.listWinEvents(0);
+      for (var _wi = 0; _wi < (_evQ ? _evQ.length : 0); _wi++) {
+        var _ev = _evQ[_wi];
+        if (!_ev || !_ev.id) continue;
+        var _evOk = await applyWinStats(_ev.amount, _ev.id);
+        if (!_evOk) break;
+        await wallet.ackWinEvent(_ev.id);
       }
       if (typeof updateHUD === "function") updateHUD();
     } catch(e){}
@@ -2615,12 +2617,17 @@
       lsSave(LS_MAXWIN, statMaxWin); lsSave(LS_WON, statWon);
       return true;
     }
-    if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function") {
-      try {
-        return await navigator.locks.request("casino_winledger", { mode: "exclusive" }, function () { return op(); });
-      } catch(e){ /* 锁不可用：退化为单页内读改写（同页操作仍串行） */ }
+    /* P2（R18）：无可靠互斥时 fail-closed——返回 false 保留待统计事件，绝不退化为无锁读改写 */
+    if (typeof navigator === "undefined" || !navigator.locks || typeof navigator.locks.request !== "function") {
+      if (typeof console !== "undefined" && console.warn) console.warn("[slot] Web Locks 不可用，拒绝无锁更新统计账本");
+      return false;
     }
-    return op();
+    try {
+      return await navigator.locks.request("casino_winledger", { mode: "exclusive" }, function () { return op(); });
+    } catch(e){
+      if (typeof console !== "undefined" && console.warn) console.warn("[slot] 统计账本锁请求失败:", e && e.name);
+      return false;
+    }
   }
   window.__applyWinStats = applyWinStats;   /* 测试钩子：跨页并发统计验证用 */
   var statLost   = Math.max(0, Math.floor(lsLoad(LS_LOST, 0)));     // 累计输分（＝累计投注额，免费转不计）
@@ -3382,7 +3389,17 @@
       updateHUD(); updateGambleUI();
       return;
     }
-    credits = await wallet.settleById(_gt.id, win ? stake * 2 : 0);
+    /* P1（R18）：结果接口确认结算成功或此前已结算才推进猜大小局数与视图 */
+    var _gsr = await wallet.settleTx(_gt.id, win ? stake * 2 : 0);
+    if (!_gsr || !(_gsr.ok === true || _gsr.already === "settled")) {
+      credits = wallet.balance();
+      _gmBusy = false; settling = false;
+      if (gmRedBtn) gmRedBtn.disabled = false;
+      if (gmBlackBtn) gmBlackBtn.disabled = false;
+      updateHUD(); updateGambleUI();
+      return;
+    }
+    credits = (_gsr.balance != null) ? _gsr.balance : wallet.balance();
     if (win){
       pendingGamble = stake * 2;
       gambleRound++;
@@ -3824,7 +3841,8 @@
           credits = _rf.balance;
           if (typeof _rf.jackpot === "number"){ jackpot = _rf.jackpot; renderJackpot(true); }
         } else {
-          credits = (spinTx ? await wallet.refundById(spinTx.id) : credits + wager);  // legacy 兜底
+          try { credits = (spinTx ? await wallet.refundById(spinTx.id) : credits + wager); }  // legacy 兜底
+          catch(eRf){ credits = wallet.balance(); }   /* P1（R18）：退款持久化失败保留 PENDING 待恢复 */
           revertJackpot(jpAdded);    // 兜底路径：视图镜像回滚（真正回滚已在账本内）
         }
         statLost = Math.max(0, statLost - wager);   // 累计输分同步回滚，否则掉线会白记一次输
@@ -4032,7 +4050,11 @@
         }
       }
       if (creditedWin > 0){
-        if (!statsApplied) await applyWinStats(creditedWin, spinTx ? spinTx.id : null);
+        if (!statsApplied){
+          var _paidEvOk = await applyWinStats(creditedWin, spinTx ? spinTx.id : null);
+          /* P2（R18）：付费注单统计成功即 ack 待统计队列（失败保留，启动恢复重试） */
+          if (_paidEvOk && spinTx && spinTx.id) { try { await wallet.ackWinEvent(spinTx.id); } catch(eAck){} }
+        }
         setWin(creditedWin);
         highlightLines(res.winLines);
         winMeter.classList.add("win");

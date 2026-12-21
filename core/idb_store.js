@@ -38,7 +38,7 @@ window.CasinoCore = window.CasinoCore || {};
   "use strict";
 
   var DB_NAME = "casino_wallet";
-  var DB_VER = 3;
+  var DB_VER = 4;
   var LOG_CAP = 200;
 
   /* P1-1：交易 ID 与游戏随机性明确分离——优先 crypto 128bit；
@@ -81,6 +81,7 @@ window.CasinoCore = window.CasinoCore || {};
         if (!db.objectStoreNames.contains("log")) db.createObjectStore("log", { autoIncrement: true });
         if (!db.objectStoreNames.contains("rounds")) db.createObjectStore("rounds");
         if (!db.objectStoreNames.contains("settlements")) db.createObjectStore("settlements");
+        if (!db.objectStoreNames.contains("winEvents")) db.createObjectStore("winEvents", { keyPath: "id" });
       };
       req.onsuccess = function () { resolve(req.result); };
       req.onerror = function () { reject(req.error || new Error("idb open error")); };
@@ -158,8 +159,9 @@ window.CasinoCore = window.CasinoCore || {};
     payout = Math.max(0, Math.floor(payout || 0));
     var self = this;
     return new Promise(function (resolve, reject) {
-      var tx = self.db.transaction(["accounts", "txns", "log"], "readwrite");
+      var tx = self.db.transaction(["accounts", "txns", "log", "winEvents"], "readwrite");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
+      var winEvents = tx.objectStore("winEvents");
       nextSeq(acc, tx);
       var result = null;
       tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
@@ -176,6 +178,8 @@ window.CasinoCore = window.CasinoCore || {};
           acc.put(after, "credits");
           txns.put(t);
           log.add({ id: id, game: t.game, type: "SETTLE", amount: payout, before: bal, after: after, status: "SETTLED", t: now });
+          /* P2（R18）：正派彩同事务登记待统计事件（由对应游戏页消费并 ack） */
+          if (payout > 0) winEvents.put({ id: id, game: t.game, amount: payout, t: now });
           result = { ok: true, balance: after, txnId: id };   /* P1（R14）：携 txnId 供降级镜像清 pending */
         };
       };
@@ -424,25 +428,57 @@ window.CasinoCore = window.CasinoCore || {};
     });
   };
 
-  /* P2-B（R17）：最近已结算的注金交易（付费下注统计崩溃恢复用）——只返回有实际派彩的
-     SETTLED 交易；按 closedAt 倒序取 limit 条。 */
+  /* P2-B（R17）/P2（R18）：最近已结算的注金交易——只返回有实际派彩的 SETTLED 交易；
+     txns 主键是 id，不能按游标顺序当时间序：读取后按 closedAt（回退 t）真正倒序。 */
   Store.prototype.listRecentSettled = function (game, limit) {
     var self = this;
     limit = Math.max(1, Math.floor(limit || 50));
     return new Promise(function (resolve) {
       var tx = self.db.transaction(["txns"], "readonly");
       var out = [];
-      tx.objectStore("txns").openCursor(null, "prev").onsuccess = function (e) {
-        var cur = e.target.result;
-        if (!cur || out.length >= limit) { resolve(out); return; }
-        var t = cur.value;
-        if (t && t.status === "SETTLED" && typeof t.payout === "number" && t.payout > 0 &&
-            (!game || t.game === game)) {
-          out.push({ id: t.id, amount: t.payout, t: t.closedAt || t.t || 0 });
+      tx.objectStore("txns").getAll().onsuccess = function (e) {
+        var all = e.target.result || [];
+        for (var i = 0; i < all.length; i++) {
+          var t = all[i];
+          if (t && t.status === "SETTLED" && typeof t.payout === "number" && t.payout > 0 &&
+              (!game || t.game === game)) {
+            out.push({ id: t.id, amount: t.payout, t: t.closedAt || t.t || 0 });
+          }
         }
-        cur.continue();
+        out.sort(function (a, b) { return (b.t || 0) - (a.t || 0); });
+        resolve(out.slice(0, limit));
       };
       tx.onerror = function () { resolve(out); };
+    });
+  };
+
+  /* P2（R18）：待统计事件队列（与结算同事务写入；统计落盘后按 id ack 删除） */
+  Store.prototype.listWinEvents = function (game, limit) {
+    var self = this;
+    return new Promise(function (resolve) {
+      var tx = self.db.transaction(["winEvents"], "readonly");
+      var out = [];
+      tx.objectStore("winEvents").getAll().onsuccess = function (e) {
+        var all = e.target.result || [];
+        for (var i = 0; i < all.length; i++) {
+          var ev = all[i];
+          if (ev && ev.id && (!game || ev.game === game)) out.push(ev);
+        }
+        out.sort(function (a, b) { return (a.t || 0) - (b.t || 0); });
+        if (limit && out.length > limit) out = out.slice(0, limit);
+        resolve(out);
+      };
+      tx.onerror = function () { resolve(out); };
+    });
+  };
+
+  Store.prototype.ackWinEvent = function (id) {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["winEvents"], "readwrite");
+      tx.objectStore("winEvents").delete(id);
+      tx.oncomplete = function () { resolve(true); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("ackWinEvent failed")); };
     });
   };
 
@@ -816,9 +852,10 @@ window.CasinoCore = window.CasinoCore || {};
     opt = opt || {};
     var self = this;
     return new Promise(function (resolve, reject) {
-      var tx = self.db.transaction(["accounts", "txns", "log", "settlements"], "readwrite");
+      var tx = self.db.transaction(["accounts", "txns", "log", "settlements", "winEvents"], "readwrite");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
       var settlements = tx.objectStore("settlements");
+      var winEvents = tx.objectStore("winEvents");
       nextSeq(acc, tx);
       var result = null, claimRec = null;
       tx.oncomplete = function () {
@@ -897,6 +934,8 @@ window.CasinoCore = window.CasinoCore || {};
               if (skey) settlements.put({ total: payout, t: now, jpPay: Math.floor(opt.jpPay || 0) }, skey);
               if (skey && opt.claimTok != null) markClaimDone();
               log.add({ id: id, game: t.game, type: "SETTLE", amount: payout, before: bal, after: after, status: "SETTLED", t: now, round: roundKey || null });
+              /* P2（R18）：付费注单正派彩同事务登记待统计事件（免费转由 pending 路径处理） */
+              if (payout > 0) winEvents.put({ id: id, game: t.game, amount: payout, t: now });
               result = { ok: true, balance: after, jackpot: jp1, jpepoch: (opt.jpPay > 0) ? ep0 + 1 : ep0,   /* P1/R9：返回实际世代 */
                          skey: skey, settlement: skey ? { total: payout, t: now, jpPay: Math.floor(opt.jpPay || 0) } : undefined,
                          txnId: id };
@@ -1113,12 +1152,13 @@ window.CasinoCore = window.CasinoCore || {};
   Store.prototype.clearAll = function () {
     var self = this;
     return new Promise(function (resolve, reject) {
-      var tx = self.db.transaction(["accounts", "txns", "log", "rounds", "settlements"], "readwrite");
+      var tx = self.db.transaction(["accounts", "txns", "log", "rounds", "settlements", "winEvents"], "readwrite");
       tx.objectStore("accounts").clear();
       tx.objectStore("txns").clear();
       tx.objectStore("log").clear();
       tx.objectStore("rounds").clear();
       tx.objectStore("settlements").clear();
+      tx.objectStore("winEvents").clear();
       tx.oncomplete = function () { resolve(true); };
       tx.onerror = function () { reject(tx.error || new Error("clear error")); };
     });

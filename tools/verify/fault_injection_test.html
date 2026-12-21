@@ -1142,12 +1142,14 @@ window.runFaultTests = async function () {
       if (String(k) === "slot_wallet_state") throw new DOMException("QuotaExceededError");
       return origSet53.apply(this, arguments);
     };
-    var r53 = await w53.adjustOnce("fi53-round", 500, "LEGACY_SETTLE");
+    var r53 = null, e53 = null;
+    try { r53 = await w53.adjustOnce("fi53-round", 500, "LEGACY_SETTLE"); }
+    catch (e) { e53 = e; }
     Storage.prototype.setItem = origSet53;
     var skey53 = localStorage.getItem("slot_settle_" + encodeURIComponent("slot|fi53-round"));
-    t("FI-53a STATE_KEY 写失败 → settlement 独立键已回滚、余额不变（10000）",
-      r53 === 10000 && skey53 === null && w53.balance() === 10000,
-      JSON.stringify({ r: r53, skey: skey53 }));
+    t("FI-53a STATE_KEY 写失败 → adjustOnce reject(persist_failed)、settlement 独立键已回滚、余额不变（10000）",
+      !!e53 && /persist_failed/.test(String(e53.message)) && skey53 === null && w53.balance() === 10000,
+      JSON.stringify({ r: r53, err: e53 && e53.message, skey: skey53 }));
     var r53b = await w53.adjustOnce("fi53-round", 500, "LEGACY_SETTLE");
     t("FI-53b 恢复后重试同一结算键真正入账一次（余额 10500，非假 settled）",
       r53b === 10500 && w53.balance() === 10500, JSON.stringify({ r: r53b, bal: w53.balance() }));
@@ -1172,12 +1174,13 @@ window.runFaultTests = async function () {
       if (String(k) === "slot_wallet_state") throw new DOMException("QuotaExceededError");
       return origSet54.apply(this, arguments);
     };
-    var rc54 = await w54.closeRound([t54.id], 300, "fi54-r");
+    var rc54 = null, e54 = null;
+    try { rc54 = await w54.closeRound([t54.id], 300, "fi54-r"); } catch (e) { e54 = e; }
     Storage.prototype.setItem = origSet54;
-    t("FI-54a legacy closeRound 提交失败 → 返回持久化余额（9900，非 10200）且不建 settlement",
-      rc54 === 9900 && w54.balance() === 9900 &&
+    t("FI-54a legacy closeRound 提交失败 → reject(persist_failed)、余额仍 9900 且不建 settlement",
+      !!e54 && /persist_failed/.test(String(e54.message)) && w54.balance() === 9900 &&
       localStorage.getItem("slot_settle_" + encodeURIComponent("slot|fi54-r")) === null,
-      JSON.stringify({ rc: rc54, bal: w54.balance() }));
+      JSON.stringify({ rc: rc54, err: e54 && e54.message, bal: w54.balance() }));
   }
   await reset();
   {
@@ -1254,7 +1257,180 @@ window.runFaultTests = async function () {
       JSON.stringify(rs59));
   }
 
+
+  /* ================= FI-60/61/62/63（R18）：PENDING undo / 删除回滚 / API 结果契约 / 统计队列 ================= */
+
+  function _legacyPrepend(p, credits, txn) {
+    localStorage.clear();
+    var st = { v: 2, credits: credits, card: 0, journal: [txn], settlements: {}, jackpot: JP_BASE, jpepoch: 1, pending: [txn] };
+    localStorage.setItem("slot_wallet_state", JSON.stringify(st));
+    localStorage.setItem("slot_credits", String(credits));
+    localStorage.setItem("slot_pend_" + encodeURIComponent(txn.id), JSON.stringify(txn));
+    localStorage.setItem("slot_seed_done", "1");
+  }
+
+  /* FI-60 已有 PENDING 独立键被本次提交重写，STATE_KEY 写失败 → 必须恢复旧值，不能删键 */
+  await reset();
+  {
+    var tx60 = { id: "fi60-pend", game: "slot", type: "BET", amount: 300, before: 10000, after: 9700, status: "PENDING", t: 1700000000000 };
+    _legacyPrepend("slot", 10000, tx60);
+    var origOpen60 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w60 = new CC.Wallet("slot"); await w60.ready;
+    CC.IdbStore.open = origOpen60;
+    var pkey60 = "slot_pend_" + encodeURIComponent(tx60.id);
+    var before60 = localStorage.getItem(pkey60);
+    var origSet60 = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k) === "slot_wallet_state") throw new DOMException("QuotaExceededError");
+      return origSet60.apply(this, arguments);
+    };
+    var r60 = await w60.adjust(123, "FI60");
+    Storage.prototype.setItem = origSet60;
+    var after60 = localStorage.getItem(pkey60);
+    var st60 = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    t("FI-60 STATE_KEY 写失败 → 已有 PENDING 独立键回滚后仍存在且内容一致、余额不变",
+      r60 === 10000 && after60 !== null && after60 === before60 && w60.balance() === 10000 &&
+      st60.credits === 10000 && w60._mirrorDegraded === true,
+      JSON.stringify({ r: r60, kept: after60 !== null, same: after60 === before60, bal: w60.balance() }));
+  }
+
+  /* FI-61 本次提交删除 PENDING 独立键，STATE_KEY 写失败 → 删除必须被 undo 撤销 */
+  await reset();
+  {
+    var tx61 = { id: "fi61-pend", game: "slot", type: "BET", amount: 400, before: 10000, after: 9600, status: "PENDING", t: 1700000000001 };
+    _legacyPrepend("slot", 10000, tx61);
+    var origOpen61 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w61 = new CC.Wallet("slot"); await w61.ready;
+    CC.IdbStore.open = origOpen61;
+    var pkey61 = "slot_pend_" + encodeURIComponent(tx61.id);
+    var before61 = localStorage.getItem(pkey61);
+    var origSet61 = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k) === "slot_wallet_state") throw new DOMException("QuotaExceededError");
+      return origSet61.apply(this, arguments);
+    };
+    var r61 = await w61.settleTx(tx61, 800);
+    Storage.prototype.setItem = origSet61;
+    var after61 = localStorage.getItem(pkey61);
+    var st61 = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    var jtx61 = (st61.journal || []).filter(function (x) { return x && x.id === tx61.id; })[0];
+    t("FI-61 删除 PENDING 独立键后 STATE_KEY 写失败 → 删除被撤销，键与交易仍为 PENDING",
+      r61 && r61.ok === false && r61.already === "persist_failed" &&
+      after61 !== null && after61 === before61 && jtx61 && jtx61.status === "PENDING" && w61.balance() === 10000,
+      JSON.stringify({ r: r61, kept: after61 !== null, same: after61 === before61, status: jtx61 && jtx61.status }));
+    var origOpen61b = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w61b = new CC.Wallet("slot"); await w61b.ready;
+    CC.IdbStore.open = origOpen61b;
+    var r61b = await w61b.settleTx(tx61, 800);
+    t("FI-61b 解除故障后重试同交易成功结算（余额 10800）并删除 PENDING 键",
+      r61b && r61b.ok === true && r61b.balance === 10800 && w61b.balance() === 10800 &&
+      localStorage.getItem(pkey61) === null,
+      JSON.stringify({ r: r61b && { ok: r61b.ok, bal: r61b.balance }, key: localStorage.getItem(pkey61) }));
+  }
+
+  /* FI-62 统一结果接口 + 数值接口持久化失败 reject */
+  await reset();
+  {
+    var w62 = new CC.Wallet("slot"); await w62.ready;
+    await w62.setTo(50000, "TOPUP");
+    var a62 = await w62.bet(1000), b62 = await w62.bet(500);
+    var s62a = await w62.settleTx(a62, 1500);
+    var s62b = await w62.settleTx(a62, 1500);
+    var rf62 = await w62.refundTx(a62);
+    var cr62a = await w62.closeRoundTx([b62.id], 700, "fi62-r");
+    var cr62b = await w62.closeRoundTx([b62.id], 700, "fi62-r");
+    var ao62a = await w62.adjustOnceTx("fi62-adj", 100, "LEGACY_SETTLE");
+    var ao62b = await w62.adjustOnceTx("fi62-adj", 100, "LEGACY_SETTLE");
+    t("FI-62a IDB 结果接口字段完整（ok/already/balance/txnId/closedIds/settlement）",
+      s62a.ok === true && s62a.txnId === a62.id && s62a.balance === 50000 &&
+      s62b.ok === false && s62b.already === "settled" &&
+      rf62.ok === false && rf62.already === "settled" && rf62.txnId === a62.id &&
+      cr62a.ok === true && cr62a.closedIds.length === 1 && cr62a.closedIds[0] === b62.id && cr62a.balance === 50700 &&
+      cr62b.ok === false && cr62b.already === "settled" &&
+      ao62a.ok === true && ao62a.balance === 50800 && ao62a.settlement && ao62a.settlement.key === "fi62-adj" &&
+      ao62b.ok === false && ao62b.already === "settled",
+      JSON.stringify({ s: s62a, s2: s62b, rf: rf62, cr: cr62a, cr2: cr62b, ao: ao62a, ao2: ao62b }));
+  }
+  await reset();
+  {
+    localStorage.clear();
+    localStorage.setItem("slot_wallet_state", JSON.stringify({
+      v: 2, credits: 10000, card: 0, journal: [], settlements: {}, jackpot: JP_BASE, jpepoch: 1 }));
+    localStorage.setItem("slot_credits", "10000");
+    localStorage.setItem("slot_seed_done", "1");
+    var origOpen62 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w62l = new CC.Wallet("slot"); await w62l.ready;
+    CC.IdbStore.open = origOpen62;
+    var t62 = await w62l.bet(100);
+    var origSet62 = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k) === "slot_wallet_state") throw new DOMException("QuotaExceededError");
+      return origSet62.apply(this, arguments);
+    };
+    var eS = null, eC = null, eR = null, eA = null;
+    try { await w62l.settle(t62, 200); } catch (e) { eS = e; }
+    try { await w62l.closeRound([t62.id], 200, "fi62-l"); } catch (e) { eC = e; }
+    try { await w62l.refund(t62); } catch (e) { eR = e; }
+    try { await w62l.adjustOnce("fi62-l-adj", 100, "LEGACY_SETTLE"); } catch (e) { eA = e; }
+    Storage.prototype.setItem = origSet62;
+    t("FI-62b legacy 数值接口持久化失败全部 reject（settle/closeRound/refund/adjustOnce）",
+      !!eS && /persist_failed/.test(eS.message) && !!eC && /persist_failed/.test(eC.message) &&
+      !!eR && /persist_failed/.test(eR.message) && !!eA && /persist_failed/.test(eA.message) &&
+      localStorage.getItem("slot_pend_" + encodeURIComponent(t62.id)) !== null,
+      JSON.stringify({ eS: eS && eS.message, eC: eC && eC.message, eR: eR && eR.message, eA: eA && eA.message }));
+  }
+
+  /* FI-63 待统计事件队列：IDB 结算同事务写入、list/ack；legacy 同样落队列并随事务提交 */
+  await reset();
+  {
+    var w63 = new CC.Wallet("slot"); await w63.ready;
+    await w63.setTo(50000, "TOPUP");
+    var t63 = await w63.bet(1000);
+    await w63.settle(t63, 1500);
+    var q63 = await w63.listWinEvents(0);
+    var ev63 = q63.filter(function (x) { return x && x.id === t63.id; })[0];
+    await w63.ackWinEvent(t63.id);
+    var q63b = await w63.listWinEvents(0);
+    t("FI-63a IDB settle 同事务写 winEvents；listWinEvents 返回、ack 后移除",
+      !!ev63 && ev63.game === "slot" && ev63.amount === 1500 &&
+      !q63b.some(function (x) { return x && x.id === t63.id; }),
+      JSON.stringify({ ev: ev63, after: q63b.length }));
+  }
+  await reset();
+  {
+    localStorage.clear();
+    localStorage.setItem("slot_wallet_state", JSON.stringify({
+      v: 2, credits: 10000, card: 0, journal: [], settlements: {}, jackpot: JP_BASE, jpepoch: 1 }));
+    localStorage.setItem("slot_credits", "10000");
+    localStorage.setItem("slot_seed_done", "1");
+    var origOpen63 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w63l = new CC.Wallet("slot"); await w63l.ready;
+    CC.IdbStore.open = origOpen63;
+    var t63l = await w63l.bet(200);
+    var s63l = await w63l.settleTx(t63l, 350);
+    var q63l = await w63l.listWinEvents(0);
+    var ev63l = q63l.filter(function (x) { return x && x.id === t63l.id; })[0];
+    var ackOk63 = await w63l.ackWinEvent(t63l.id);
+    var q63l2 = await w63l.listWinEvents(0);
+    var origOpen63b = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w63l2 = new CC.Wallet("slot"); await w63l2.ready;
+    CC.IdbStore.open = origOpen63b;
+    var q63l3 = await w63l2.listWinEvents(0);
+    t("FI-63b legacy settle 落独立队列键；ack 后持久移除（新实例不可见）",
+      s63l && s63l.ok === true && !!ev63l && ev63l.amount === 350 &&
+      ackOk63 === true && !q63l2.some(function (x) { return x && x.id === t63l.id; }) &&
+      !q63l3.some(function (x) { return x && x.id === t63l.id; }),
+      JSON.stringify({ ev: ev63l, ack: ackOk63, after: q63l3.length }));
+  }
+
   unpatchAll();
+
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");
   return results;

@@ -15,8 +15,29 @@ function makeLS() {
   };
 }
 
+/* P1（R18）：Node 无 Web Locks——提供同源串行语义的最小测试桩（legacy 资金操作改为
+ * 只使用 Web Locks，不可用时 fail-closed，因此测试环境需显式提供该能力）。 */
+function makeLocks() {
+  const queues = new Map();
+  return {
+    request(name, opts, fn) {
+      if (typeof opts === "function") { fn = opts; opts = {}; }
+      const prev = queues.get(name) || Promise.resolve();
+      let release;
+      const hold = new Promise(r => { release = r; });
+      queues.set(name, prev.then(() => hold));
+      return prev.then(() => {
+        let out;
+        try { out = fn(); } catch (e) { release(); throw e; }
+        return Promise.resolve(out).then(v => { release(); return v; }, e => { release(); throw e; });
+      });
+    },
+  };
+}
+
 function loadCore() {
   makeLS();
+  Object.defineProperty(globalThis, "navigator", { value: { locks: makeLocks() }, configurable: true });
   global.window = global;               // core 模块挂在 window 上
   const fs = require("fs"), path = require("path");
   const dir = path.join(__dirname, "..", "..", "core");

@@ -1675,7 +1675,11 @@
       await Promise.all([spinTo(dice[0], d[0]), spinTo(dice[1], d[1]), spinTo(dice[2], d[2])]);
 
       var r = settleOf(d, bet);
-      credits = await wallet.settle(tx, r.payout);   // 幂等结算（含本金返还）
+      /* P1（R18）：settleTx 确认入账（ok 或此前已结算）才推进局数与统计；否则走 catch 退款 */
+      var _sr = await wallet.settleTx(tx, r.payout);   // 幂等结算（含本金返还）
+      if (!_sr || !(_sr.ok === true || _sr.already === "settled"))
+        throw new Error("settle_failed:" + (_sr && _sr.already));
+      credits = (_sr.balance != null) ? _sr.balance : wallet.balance();
       hands += 1;
       lastWin = r.payout - total;         // 净额
       profileStat.won  += Math.max(0, Math.floor(r.payout));
@@ -1690,7 +1694,8 @@
       else setHintKey("msg.lose", null, true);
     }catch(e){
       // 随机源不可用：整手退回，不扣分（wallet.refund 幂等）
-      credits = await wallet.refund(tx);
+      try { credits = await wallet.refund(tx); }
+      catch(e2){ credits = wallet.balance(); }   /* 退款持久化失败：注单保持 PENDING 待启动恢复 */
       updateHUD();
       resultline.className = "resultline";
       _lastResult = null;

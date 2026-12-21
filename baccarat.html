@@ -2130,7 +2130,7 @@
       "src.state.snapshot":"离线样本","src.state.pool":"种子池","src.state.reseeds":" 次重播种",
       "src.ent.os":"OS CSPRNG · 不可复现","src.ent.h743":"H743 熵快照","src.ent.pool":"种子池",
       "src.msg.autoSwitch":"已自动切换到 {mode}","src.msg.onlineShort":"H743 在线","src.msg.offlineShort":"H743 离线",
-      "msg.shuffle":"牌靴余量不足 · 正在用 H743 熵重新洗牌…","msg.norand":"随机源不可用，本手未扣分，请稍后再试",
+      "msg.shuffle":"牌靴余量不足 · 正在用 H743 熵重新洗牌…","msg.norand":"随机源不可用，本手未扣分，请稍后再试","msg.settleFail":"结算未确认（存储写入失败），本手已保留，请刷新后重试",
       "msg.resume":"已接回刷新前的那一手 · 牌序与注额按牌靴原样结算","msg.void":"上一手的存档不可用 · 注额已原额退回",
       "msg.nobet":"请先下注再发牌","msg.cleared":"已清空下注","msg.srcDenied":"随机源为 strict 模式且已降级（离线快照/板子离线）——已禁止下注，请切换在线健康熵源","msg.srcDenied":"随机源为 strict 模式且已降级（离线快照/板子离线）——已禁止下注，请切换在线健康熵源",
       "reset.title":"重新开始？","reset.body":"将清空当前积分并重置为初始 20000 积分。路纸与历史统计不受影响。",
@@ -2251,7 +2251,7 @@
       "src.state.snapshot":"offline sample","src.state.pool":"seed pool","src.state.reseeds":" reseeds",
       "src.ent.os":"OS CSPRNG · non-reproducible","src.ent.h743":"H743 entropy snapshot","src.ent.pool":"seed pool",
       "src.msg.autoSwitch":"switched to {mode}","src.msg.onlineShort":"H743 live","src.msg.offlineShort":"H743 offline",
-      "msg.shuffle":"Shoe low · reshuffling with H743 entropy…","msg.norand":"Random source unavailable - no bet taken",
+      "msg.shuffle":"Shoe low · reshuffling with H743 entropy…","msg.norand":"Random source unavailable - no bet taken","msg.settleFail":"Settlement not confirmed (storage write failed) - hand kept, please refresh and retry",
       "msg.resume":"Resumed the interrupted hand - same shoe, same bet, settled as dealt","msg.void":"Previous hand state was unreadable - bet refunded",
       "msg.nobet":"Place a bet first","msg.cleared":"Bets cleared","msg.srcDenied":"Entropy source is strict-degraded (offline snapshot / board down) - betting disabled; switch to a healthy online source","msg.srcDenied":"Entropy source is strict-degraded (offline snapshot / board down) - betting disabled; switch to a healthy online source",
       "reset.title":"Restart?","reset.body":"Credits reset to 20000. Road and statistics are kept.",
@@ -3189,12 +3189,24 @@
        结算编号 skey 持久化在存档里，即使「入账成功、h.settled 未落盘」后崩溃，
        再次恢复携同一 skey 重放也命中 settlements 登记成 no-op，绝不重复派彩。
        新档有 h.tx 时仍走 settleById（交易状态幂等），两条路径都原子。 */
-    if (h.tx){
-      credits = await wallet.settleById(h.tx, st.credit);
-    } else {
-      if (!h.skey){ h.skey = "bh" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); await saveHand(h); }   /* P2-6/R6：await 落盘再结算 */
-      credits = await wallet.adjustOnce(h.skey, st.credit, "LEGACY_SETTLE");
+    /* P1（R18）：结果接口确认入账（ok 或此前已结算）才落 h.settled 与清牌局快照；
+       失败/持久化异常保留本手供刷新重试 */
+    var _wsR = null;
+    try {
+      if (h.tx){
+        _wsR = await wallet.settleTx(h.tx, st.credit);
+      } else {
+        if (!h.skey){ h.skey = "bh" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); await saveHand(h); }   /* P2-6/R6：await 落盘再结算 */
+        _wsR = await wallet.adjustOnceTx(h.skey, st.credit, "LEGACY_SETTLE");
+      }
+    } catch(eWs){ _wsR = null; }
+    if (!_wsR || !(_wsR.ok === true || _wsR.already === "settled")) {
+      credits = wallet.balance(); updateHUD();
+      setHintKey("msg.settleFail", null, true);
+      dealing = false; dealBtn.disabled = false;
+      return false;
     }
+    credits = (_wsR.balance != null) ? _wsR.balance : wallet.balance();
     if (h.settled !== true){ h.settled = true; await saveHand(h); }   /* 结算事务已提交后再落标志 */
     if (st.credit > 0){
       if (st.net > 0){
@@ -3243,13 +3255,22 @@
          （h.settled 先落盘、同一个同步块里派彩再 clearHand），这里不分青红皂白再退一次，
          同一手就赔了两遍。 */
       if (h.settled !== true){
-        if (h.tx){
-          credits = await wallet.refundById(h.tx);
-        } else {
-          /* P1-1/R5：旧档无交易 id 的退注同样要幂等——用存档里的稳定退款键 */
-          if (!h.rkey){ h.rkey = "br" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); await saveHand(h); }   /* P2-6/R6：await 落盘再退款 */
-          credits = await wallet.adjustOnce(h.rkey, betSum(h.bet), "LEGACY_REFUND");
+        var _wrR = null;
+        try {
+          if (h.tx){
+            _wrR = await wallet.refundTx(h.tx);
+          } else {
+            /* P1-1/R5：旧档无交易 id 的退注同样要幂等——用存档里的稳定退款键 */
+            if (!h.rkey){ h.rkey = "br" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); await saveHand(h); }   /* P2-6/R6：await 落盘再退款 */
+            _wrR = await wallet.adjustOnceTx(h.rkey, betSum(h.bet), "LEGACY_REFUND");
+          }
+        } catch(eWr){ _wrR = null; }
+        if (!_wrR || !(_wrR.ok === true || _wrR.already === "settled")) {
+          credits = wallet.balance(); updateHUD();
+          setHintKey("msg.settleFail", null, true);
+          return;
         }
+        credits = (_wrR.balance != null) ? _wrR.balance : wallet.balance();
         persist(); updateHUD();
         setHintKey("msg.void");
       }

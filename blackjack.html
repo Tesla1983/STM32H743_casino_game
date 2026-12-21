@@ -2319,7 +2319,7 @@
       "src.state.snapshot":"离线样本","src.state.pool":"种子池","src.state.reseeds":" 次重播种",
       "src.ent.os":"OS CSPRNG · 不可复现","src.ent.h743":"H743 熵快照","src.ent.pool":"种子池",
       "src.msg.autoSwitch":"已自动切换到 {mode}","src.msg.onlineShort":"H743 在线","src.msg.offlineShort":"H743 离线",
-      "msg.shuffle":"牌靴余量不足 · 正在用 H743 熵重新洗牌…","msg.norand":"随机源不可用，本手未扣分，请稍后再试",
+      "msg.shuffle":"牌靴余量不足 · 正在用 H743 熵重新洗牌…","msg.norand":"随机源不可用，本手未扣分，请稍后再试","msg.settleFail":"结算未确认（存储写入失败），本手已保留，请刷新后重试",
       "msg.nobet":"请先下注再发牌","msg.cleared":"已清空下注","msg.srcDenied":"随机源为 strict 模式且已降级（离线快照/板子离线）——已禁止下注，请切换在线健康熵源","msg.srcDenied":"随机源为 strict 模式且已降级（离线快照/板子离线）——已禁止下注，请切换在线健康熵源",
       "msg.inplay":"本局进行中 · 请先要牌或停牌",
       "msg.needIns":"庄家明牌为 A，可押保险",
@@ -2410,7 +2410,7 @@
       "src.state.snapshot":"offline sample","src.state.pool":"seed pool","src.state.reseeds":" reseeds",
       "src.ent.os":"OS CSPRNG · non-reproducible","src.ent.h743":"H743 entropy snapshot","src.ent.pool":"seed pool",
       "src.msg.autoSwitch":"switched to {mode}","src.msg.onlineShort":"H743 live","src.msg.offlineShort":"H743 offline",
-      "msg.shuffle":"Shoe low · reshuffling with H743 entropy…","msg.norand":"Random source unavailable - no bet taken",
+      "msg.shuffle":"Shoe low · reshuffling with H743 entropy…","msg.norand":"Random source unavailable - no bet taken","msg.settleFail":"Settlement not confirmed (storage write failed) - hand kept, please refresh and retry",
       "msg.nobet":"Place a bet first","msg.cleared":"Bet cleared","msg.srcDenied":"Entropy source is strict-degraded (offline snapshot / board down) - betting disabled; switch to a healthy online source","msg.srcDenied":"Entropy source is strict-degraded (offline snapshot / board down) - betting disabled; switch to a healthy online source",
       "msg.inplay":"Hand in progress - hit or stand first",
       "msg.needIns":"Dealer shows an ace - insurance available",
@@ -2649,7 +2649,16 @@
     if (bet.main <= 0) return;
     var d = Math.min(CHIP_TIERS[chipIdx], bet.main);
     var _id = placedTxs.pop();
-    if (_id) credits = await wallet.refundById(_id);       /* 退掉最后一枚的 PENDING 流水 */
+    if (_id) {
+      /* P1（R18）：退款结果确认成功/此前已退才减注，持久化失败放回筹码不虚减 */
+      var _rfU = null;
+      try { _rfU = await wallet.refundTx(_id); } catch(eU){}
+      if (!_rfU || !(_rfU.ok === true || _rfU.already === "refunded")) {
+        placedTxs.push(_id); credits = wallet.balance(); updateHUD();
+        setHintKey("msg.settleFail", null, true); return;
+      }
+      credits = (_rfU.balance != null) ? _rfU.balance : wallet.balance();
+    }
     else credits = await wallet.adjust(d, "UNDO_BET");     /* 旧态兜底：无流水记录时走账本调整 */
     bet.main -= d;
     playSfx("chip");
@@ -2658,8 +2667,17 @@
   async function clearBet(){
     if (!bettingOpen()){ setHintKey("msg.inplay"); return; }
     if (bet.main <= 0) return;
-    var _ids = placedTxs.slice(); placedTxs = [];
-    for (var _i = 0; _i < _ids.length; _i++) credits = await wallet.refundById(_ids[_i]);
+    var _ids = placedTxs.slice();
+    for (var _i = 0; _i < _ids.length; _i++) {
+      var _rfC = null;
+      try { _rfC = await wallet.refundTx(_ids[_i]); } catch(eC){}
+      if (!_rfC || !(_rfC.ok === true || _rfC.already === "refunded")) {
+        placedTxs = _ids.slice(_i); credits = wallet.balance(); updateHUD();
+        setHintKey("msg.settleFail", null, true); return;
+      }
+      credits = (_rfC.balance != null) ? _rfC.balance : wallet.balance();
+    }
+    placedTxs = [];
     bet.main = 0;
     updateHUD();
     setHintKey("msg.cleared");
@@ -2758,7 +2776,16 @@
 
     }catch(e){
       // 随机源不可用等异常：本轮全部注金流水一次性收口退回，清掉本手快照后恢复下注态
-      credits = await wallet.closeRound(roundTxs, bet.main + insBet, roundKey);
+      /* P1（R18）：整局收口结果未确认（拒绝/持久化失败）时不清快照、不恢复下注态 */
+      var _efR = null;
+      try { _efR = await wallet.closeRoundTx(roundTxs, bet.main + insBet, roundKey); } catch(eEf){}
+      if (!_efR || !(_efR.ok === true || _efR.already === "settled")) {
+        credits = wallet.balance(); updateHUD();
+        setHintKey("msg.settleFail", null, true);
+        dealing = false; dealBtn.disabled = false;
+        return;
+      }
+      credits = (_efR.balance != null) ? _efR.balance : wallet.balance();
       bet.main = 0; insBet = 0;
       await roundClear("blackjack:hand", LS.hand);   /* P1-4/R5：等墓碑提交 */
       updateHUD();
@@ -3211,7 +3238,16 @@
     /* 统一钱包收口（IDB 原子账本版）：先做结算事务（账本内整局幂等），
        再落 roundSettled 标志。若在两者间崩溃：resume 会再跑 settleRound →
        closeRound 命中全部已 SETTLED 成 no-op → 再落标志，不漏派彩也不重派。 */
-    credits = await wallet.closeRound(roundTxs, ret, roundKey);
+    /* P1（R18）：确认结算成功（ok）或此前已整局结算（already=settled）才落 roundSettled 并清快照 */
+    var _crR = null;
+    try { _crR = await wallet.closeRoundTx(roundTxs, ret, roundKey); } catch(eCr){}
+    if (!_crR || !(_crR.ok === true || _crR.already === "settled")) {
+      credits = wallet.balance(); updateHUD();
+      setHintKey("msg.settleFail", null, true);
+      dealing = false; dealBtn.disabled = false;
+      return;
+    }
+    credits = (_crR.balance != null) ? _crR.balance : wallet.balance();
     roundSettled = true; saveHand();
     var totalNet = net + insNet;
     if (totalNet > 0){
@@ -3368,7 +3404,16 @@
         return;
       }
       var back = bet.main + insBet;
-      if (back > 0){ credits = await wallet.closeRound(roundTxs, back, roundKey); }
+      if (back > 0){
+        var _brR = null;
+        try { _brR = await wallet.closeRoundTx(roundTxs, back, roundKey); } catch(eBr){}
+        if (!_brR || !(_brR.ok === true || _brR.already === "settled")) {
+          credits = wallet.balance(); updateHUD();
+          setHintKey("msg.settleFail", null, true);
+          return;
+        }
+        credits = (_brR.balance != null) ? _brR.balance : wallet.balance();
+      }
       bet.main = 0; insBet = 0; updateHUD();
       await roundClear("blackjack:hand", LS.hand);   /* P1-4/R5：等墓碑提交 */
     } else {

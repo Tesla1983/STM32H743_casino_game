@@ -699,6 +699,112 @@ try {
   t("FI-59b 再刷新不重复计：won 仍 1500", s.won === 1500 && s.maxwin === 1500,
     JSON.stringify({ won: s.won, maxwin: s.maxwin }));
 
+  /* FI-64（R18）：统计积压 60 条（>50）→ 启动消费持久化队列全部补计并 ack；再刷新不重复 */
+  log("FI-64");
+  await navWait(HARNESS, "/tools/verify/e2e_harness.html");
+  const r64pre = await page.evaluate(`(async function(){
+    await CasinoCore.IdbStore._resetForTest();
+    Object.keys(localStorage).forEach(function(k){ localStorage.removeItem(k); });
+    localStorage.setItem("slot_credits", "50000");
+    localStorage.setItem("slot_jackpot", "1250000");
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    await w.setTo(50000, "E2E");
+    await w.setJackpot(1250000);
+    localStorage.setItem("slot_seed_done", "1");
+    localStorage.removeItem("slot_winledger");
+    localStorage.removeItem("slot_won"); localStorage.removeItem("slot_maxwin");
+    localStorage.removeItem("slot_hb_slot");
+    for (var i = 0; i < 60; i++) {
+      var tx = await w.bet(10);
+      await w.settle(tx, 20);
+    }
+    var q = await w.listWinEvents(0);
+    return { n: q.length, bal: w.balance(), ledger: localStorage.getItem("slot_winledger") };
+  })()`);
+  await navWait(SLOT, "/slot_machine.html");
+  await sleep(2600);
+  s = await readState();
+  const q64 = await page.evaluate(`(async function(){ var w = new CasinoCore.Wallet("slot"); await w.ready; var q = await w.listWinEvents(0); return q.length; })()`);
+  t("FI-64a 60 条统计积压（>50）启动后全部补计（won=1200）且队列清空",
+    r64pre && r64pre.n === 60 && r64pre.bal === 50600 && r64pre.ledger === null &&
+    s.won === 1200 && s.maxwin === 20 && q64 === 0,
+    JSON.stringify({ pre: r64pre && { n: r64pre.n, bal: r64pre.bal }, won: s.won, maxwin: s.maxwin, q: q64 }));
+  await page.send("Page.reload", { ignoreCache: true });
+  await sleep(1700);
+  s = await readState();
+  t("FI-64b 刷新后不重复计：won 仍 1200", s.won === 1200 && s.maxwin === 20,
+    JSON.stringify({ won: s.won, maxwin: s.maxwin }));
+
+  /* FI-65（R18）：无 Web Locks → 统计账本 fail-closed（返回 false，不写无锁读改写） */
+  log("FI-65");
+  const fi65 = await page.evaluate(`(async function(){
+    localStorage.setItem("slot_winledger", JSON.stringify({ won: 100, maxwin: 100, marks: {} }));
+    var _lv = navigator.locks;
+    var _ok = true;
+    try { Object.defineProperty(navigator, "locks", { value: undefined, configurable: true }); } catch (e) { _ok = false; }
+    var r = null;
+    if (_ok) r = await window.__applyWinStats(50, "fi65-nolock");
+    try { if (_ok) Object.defineProperty(navigator, "locks", { value: _lv, configurable: true }); } catch (e) {}
+    var led = JSON.parse(localStorage.getItem("slot_winledger") || "{}");
+    return { ok: _ok, r: r, won: led.won, has: !!(led.marks && led.marks["fi65-nolock"]) };
+  })()`);
+  t("FI-65 无 Web Locks 时 applyWinStats 返回 false 且账本不变",
+    fi65 && fi65.ok === true && fi65.r === false && fi65.won === 100 && fi65.has === false,
+    JSON.stringify(fi65));
+
+  /* FI-66（R18）：两个真实页面并发执行 legacy 资金操作 → Web Locks 互斥，余额/流水守恒 */
+  log("FI-66");
+  await navWait(HARNESS, "/tools/verify/e2e_harness.html");
+  await page.evaluate(`(function(){
+    Object.keys(localStorage).forEach(function(k){ localStorage.removeItem(k); });
+    localStorage.setItem("slot_wallet_state", JSON.stringify({
+      v: 2, credits: 10000, card: 0, journal: [], settlements: {}, jackpot: 1250000, jpepoch: 1 }));
+    localStorage.setItem("slot_credits", "10000");
+    localStorage.setItem("slot_seed_done", "1");
+    return true;
+  })()`);
+  const t66 = await fetch(`http://127.0.0.1:${DBG}/json/new?${encodeURIComponent(HARNESS)}`, { method: "PUT" }).then(r => r.json());
+  const tabB66 = makeConn(t66.webSocketDebuggerUrl);
+  await tabB66.ready;
+  conns.push(tabB66);
+  await tabB66.send("Runtime.enable");
+  await tabB66.send("Page.enable");
+  await sleep(1400);
+  const mkLegacy = `(async function(){
+    var o = CasinoCore.IdbStore.open;
+    CasinoCore.IdbStore.open = function(){ return Promise.reject(new Error("IDB down for FI-66")); };
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    CasinoCore.IdbStore.open = o;
+    window.__wl66 = w;
+    return w.backend;
+  })()`;
+  const bA66 = await page.evaluate(mkLegacy);
+  const bB66 = await tabB66.evaluate(mkLegacy);
+  const fire66 = `(async function(){
+    var ps = [];
+    for (var i = 0; i < 5; i++) ps.push(window.__wl66.bet(100));
+    var arr = await Promise.all(ps);
+    return arr.map(function(t){ return t && t.id; });
+  })()`;
+  const [idsA66, idsB66] = await Promise.all([page.evaluate(fire66), tabB66.evaluate(fire66)]);
+  const st66 = await page.evaluate(`(function(){
+    var st = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    var pend = (st.journal || []).filter(function(t){ return t && t.type === "BET" && t.status === "PENDING"; });
+    var uniq = {};
+    pend.forEach(function(t){ uniq[t.id] = 1; });
+    return { credits: st.credits, n: pend.length, uniq: Object.keys(uniq).length, bal: window.__wl66.balance() };
+  })()`);
+  const all66 = (idsA66 || []).concat(idsB66 || []);
+  t("FI-66 双页面 legacy 并发 10 次下注全部成功且余额/流水守恒（10000→9000，10 条唯一 PENDING）",
+    bA66 === "legacy" && bB66 === "legacy" &&
+    all66.length === 10 && all66.every(function(x){ return !!x; }) &&
+    new Set(all66).size === 10 &&
+    st66 && st66.credits === 9000 && st66.n === 10 && st66.uniq === 10 && st66.bal === 9000,
+    JSON.stringify({ bA: bA66, bB: bB66, ids: all66.length, st: st66 }));
+  await fetch(`http://127.0.0.1:${DBG}/json/close/${t66.id}`).catch(() => {});
+  try { tabB66.ws.close(); } catch {}
+  await sleep(300);
+
   /* FI-24：__jackpot.payout 认领失败（epoch_stale）时不得通过 adjust 派发整池 */
   log("FI-24");
   await page.send("Page.navigate", { url: SLOT });
