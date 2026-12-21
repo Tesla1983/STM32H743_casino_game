@@ -832,6 +832,108 @@ window.runIdbTests = async function () {
     decOk35 && decOk35.ok === true && decOk35.backup.proto === "casino-wallet-backup",
     JSON.stringify(decOk35 && decOk35.ok));
 
+  /* ===== R35.1：收尾（降级镜像重建 + passphrase 类型门禁） ===== */
+  /* R35.1-a passphrase 类型门禁：0/false/对象传入口令位 → invalid_passphrase_type 拒绝，
+     绝不静默降级为明文导出；null/undefined 保持「未传口令」语义（明文 + sensitive 标记） */
+  var expZero = await w33.exportWalletBackup({ passphrase: 0 });
+  var expFalse = await w33.exportWalletBackup({ passphrase: false });
+  var expObj = await w33.exportWalletBackup({ passphrase: { x: 1 } });
+  var expNull = await w33.exportWalletBackup({ passphrase: null });
+  t("R35.1-a passphrase 非字符串 → invalid_passphrase_type 拒绝（0/false/对象）",
+    expZero && expZero.ok === false && expZero.error === "invalid_passphrase_type" &&
+    expFalse && expFalse.ok === false && expFalse.error === "invalid_passphrase_type" &&
+    expObj && expObj.ok === false && expObj.error === "invalid_passphrase_type",
+    JSON.stringify({ zero: expZero && expZero.error, f: expFalse && expFalse.error, o: expObj && expObj.error }));
+  /* null 同样拒绝（解密侧早已如此；导出侧 R35.1 起口径统一——传了口令位就必须合法） */
+  t("R35.1-b passphrase null → invalid_passphrase_type 拒绝（两侧口径统一）",
+    expNull && expNull.ok === false && expNull.error === "invalid_passphrase_type",
+    JSON.stringify(expNull && expNull.error));
+  /* 解密侧类型门禁：非字符串口令 → invalid_passphrase_type（而非空串/错口令） */
+  var decBadType = await w33.decryptWalletBackup(bkEnc.backup, 123);
+  t("R35.1-c 解密侧非字符串口令 → invalid_passphrase_type 拒绝",
+    decBadType && decBadType.ok === false && decBadType.error === "invalid_passphrase_type",
+    JSON.stringify(decBadType && decBadType.error));
+
+  /* R35.1-d 降级一致性核心用例：恢复较早备份 → 模拟 IDB 不可用 → 新建 Wallet 进 legacy
+     → 余额/结算幂等键/统计队列必须与备份时点一致，绝不把「备份之后」的记录带回来 */
+  /* 干净起点（不影响上方测试已完成的断言；本块自建完整链路） */
+  await CC.IdbStore._resetForTest();
+  localStorage.clear();
+  localStorage.setItem("slot_credits", "50000");
+  localStorage.setItem("slot_card", "0");
+  var wA = new CC.Wallet("slot");
+  await wA.ready;
+  await wA.setTo(50000, "TOPUP");
+
+  /* 备份时点：先产生一笔已结算交易 + 一条待统计事件（slot 正派彩自动入队） */
+  var betA = await wA.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+  var stA = await wA.slotSettle(betA.txn.id, 1500, "round-351");
+  var balBk351 = await wA.balance();
+  var weBefore = await wA.listWinEvents(0);
+  /* 备份 */
+  var bk351 = await wA.exportWalletBackup();
+  t("R35.1-d0 备份时点状态就绪（余额/结算键/统计队列均存在）",
+    bk351 && bk351.ok === true && balBk351 === 50500 &&
+    localStorage.getItem("slot_settle_" + encodeURIComponent("slot|round-351")) != null &&
+    weBefore && weBefore.length >= 1,
+    JSON.stringify({ bal: balBk351, we: weBefore && weBefore.length }));
+
+  /* 恢复前的新活动：再来一笔不同 roundKey 的结算 + 新统计事件（这些必须被恢复清掉） */
+  var betB = await wA.slotBet(2000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+  await wA.slotSettle(betB.txn.id, 2500, "round-351-after");
+  var balNew = await wA.balance();
+  t("R35.1-d1 恢复前新结算已落 IDB 与独立键（余额 51000）",
+    balNew === 51000 &&
+    localStorage.getItem("slot_settle_" + encodeURIComponent("slot|round-351-after")) != null,
+    JSON.stringify({ bal: balNew }));
+
+  /* 恢复较早备份 */
+  var rs351 = await wA.importWalletBackup(bk351.backup);
+  var balRest351 = await wA.balance();
+  t("R35.1-d2 恢复成功且镜像重建完成（余额回 50500、无 warn）",
+    rs351 && rs351.ok === true && balRest351 === 50500 && !rs351.warn,
+    JSON.stringify(rs351 && { ok: rs351.ok, warn: rs351.warn, detail: rs351.detail, bal: balRest351 }));
+
+  /* 恢复后独立镜像即时校验：过期结算键已删、备份时点键保留、统计队列回到备份时点 */
+  var staleGone = localStorage.getItem("slot_settle_" + encodeURIComponent("slot|round-351-after")) === null;
+  var bkKept = localStorage.getItem("slot_settle_" + encodeURIComponent("slot|round-351")) != null;
+  var weAfter = await wA.listWinEvents(0);
+  t("R35.1-d3 恢复后独立镜像与 IDB 一致（过期 settle 键删除、备份键保留、队列回备份时点）",
+    staleGone && bkKept &&
+    weAfter.length === weBefore.length &&
+    weAfter.map(function (e) { return e.id; }).sort().join(",") === weBefore.map(function (e) { return e.id; }).sort().join(","),
+    JSON.stringify({ staleGone: staleGone, bkKept: bkKept, weBefore: weBefore.length, weAfter: weAfter.length }));
+
+  /* 模拟 IDB 不可用 → 新建 Wallet 进 legacy → 降级状态必须与备份时点一致 */
+  CC.IdbStore.open = function () { return Promise.reject(new Error("simulated idb failure")); };
+  var wLeg = new CC.Wallet("slot");
+  var backend351 = await wLeg.ready;
+  var balLeg = wLeg.balance();
+  var stLeg = wLeg._legacyEnsure();
+  var legSettleAfter = stLeg.settlements && stLeg.settlements["slot|round-351-after"];
+  var legSettleBk = stLeg.settlements && stLeg.settlements["slot|round-351"];
+  t("R35.1-d4 降级进 legacy（IDB 不可用被模拟）且余额与备份时点一致",
+    backend351 === "legacy" && balLeg === 50500,
+    JSON.stringify({ backend: backend351, bal: balLeg }));
+  t("R35.1-d5 降级后幂等记录与备份时点一致（恢复后的新结算不复活）",
+    legSettleAfter === undefined && legSettleBk != null,
+    JSON.stringify({ after: legSettleAfter === undefined ? "gone" : legSettleAfter, bk: legSettleBk != null }));
+  /* 统计队列降级读取与备份时点一致 */
+  var weLeg = await wLeg.listWinEvents(0);
+  t("R35.1-d6 降级后统计队列与备份时点一致（恢复后新事件不复活）",
+    weLeg.length === weBefore.length &&
+    weLeg.map(function (e) { return e.id; }).sort().join(",") === weBefore.map(function (e) { return e.id; }).sort().join(","),
+    JSON.stringify({ want: weBefore.length, got: weLeg.length }));
+  /* 幂等语义验证：降级后用恢复时点的结算键查权威幂等记录 → 必须能查到（总金额 1500），
+     证明降级账本没有丢备份时点的幂等证据（legacy 读独立键热表 → 归档 → 封存三级） */
+  var replay351 = await wLeg.settlementByKey("slot|round-351");
+  var replayNew = await wLeg.settlementByKey("slot|round-351-after");
+  t("R35.1-d7 降级后幂等证据完整（备份时点结算可查、恢复后新结算不可查）",
+    replay351 && replay351.total === 1500 && replayNew == null,
+    JSON.stringify({ bk: replay351 && replay351.total, after: replayNew == null ? "gone" : replayNew.total }));
+  /* 恢复现场：还原真实 open（后续测试页复用句柄；_resetForTest 由下一轮测试自行处理） */
+  delete CC.IdbStore.open;
+
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");
   return results;

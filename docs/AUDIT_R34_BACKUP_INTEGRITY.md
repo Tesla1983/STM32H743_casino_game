@@ -142,7 +142,45 @@ R35 后按外部评审结论冻结核心功能：五游戏逻辑、随机数架�
 硬件验收（H743 串口供数、TRNG 健康、严格模式拒降级、断源退款）与真机断电测试
 独立记录，不作为软件冻结阻塞项。
 
-## 八、已知限制（如实记录）
+## 八、R35.1 追加（外部复审两点收尾，Release 1.0 冻结前最后一批修复）
+
+外部复审确认 R35 通过，另指出两个边界问题，本轮全部修复：
+
+| 复审意见 | 落地 |
+| --- | --- |
+| ① 恢复较早备份后，`slot_settle_` / `slot_arcsettle_` / `slot_settleseal_` / `slot_winq_` 独立降级证据键仍是恢复前的记录——IDB 故障降级时 `_legacyEnsure` 会把「备份之后」的幂等/统计记录合并回来，与恢复出的旧账本不一致（重复派彩/幽灵统计） | R35.1-1：`_rebuildLegacyMirrorAfterRestore`——恢复成功后以恢复后的 IDB 为权威数据源重建全部独立镜像：settlements 热表重写 `slot_settle_` 并删除热表外残留；归档（`listArchivedSettlements(0)` 全量）重写 `slot_arcsettle_`；封存（`exportSettleSeals`，新增 IDB 只读导出）按 `_sealChunkState` 重建 `slot_settleseal_` 分块并清理过期指纹（台账不重建——Root Marker 外置承诺仍成立，`_sealManSync` 按本地分块自愈）；winEvents（`listWinEvents(game,0)`）重写 `slot_winq_`。区分「恢复后的有效历史」（保留）与「过期残留」（删除），绝不无脑清光。失败不掩盖恢复成功（warn `mirror_rebuild_skipped`，下次增量镜像自愈） |
+| ② `passphrase: 0` / `false` / 对象会绕过加密分支静默返回明文备份 | R35.1-2：导出侧按 `"passphrase" in opts` 判定——口令位传入即必须是非空字符串，`null/0/false/对象` 一律 `invalid_passphrase_type` 拒绝；解密侧同步（先查类型再查空串）。导出/解密两侧口径统一，不传 passphrase 键才是明文导出（带 sensitive 标记） |
+
+### R35.1 测试（+11 项）
+
+- `wallet_idb_test.html` R35.1-a~c：0/false/对象/null 口令双端拒绝（`invalid_passphrase_type`）。
+- **R35.1-d0~d7 降级一致性全链路**：备份（余额 50500 + 1 条结算键 + 1 条统计事件）→
+  恢复前再结算一笔（51000 + 新结算键 + 新事件）→ 恢复较早备份（回 50500）→
+  **模拟 IDB 不可用 → 新建 Wallet 进 legacy** → 断言：余额与备份时点一致（50500）、
+  恢复后新结算不复活（`slot_settle_` 键已清）、统计队列与备份时点一致（新事件不复活）、
+  备份时点幂等证据完整（`settlementByKey` 查到 total=1500、恢复后新键查不到）。
+  **本页 123 → 134 项通过。**
+
+### R35.1 全量回归
+
+core 14 + bj 36 + baccarat 11 + fairness 18 + seal_auth 15 + wallet_idb 134 + FI 189
++ e2e 48 + pages_load + capacity 2 + fw_sim 4000 轮 + py_compile + signer host test（ALL OK）
++ rng_audit（reseed/game 层）全绿。
+
+### 实现注记（R35.1-1 落地过程中发现并修复的次生缺陷）
+
+`delKeys` 首版用裸 skey 做 keep 映射，而 localStorage 实际键名是
+`prefix + encodeURIComponent(skey)`——刚写入的恢复后有效键会被误判为「残留」删除
+（测试 d3 `bkKept:false` 暴露）。已修正为按完整 localStorage 键名对齐 keep 集合；
+该缺陷未进入任何提交，测试先于提交发现。
+
+### Release 1.0 冻结
+
+R35.1 后正式冻结核心功能：**STM32H743 Casino Game — Core & Wallet Reliability
+Release 1.0**。此后只接受错误修复、兼容性修复与必要维护。硬件验收与真机断电测试
+独立记录，不作为软件冻结阻塞项。
+
+## 九、已知限制（如实记录）
 
 - 真机断电恢复测试未做（用户指示）；H743 真机 flash 寄存器序列未实测。
 - dice_browser_smoke 本机 3/7 既有失败（R32 起即存在，CI 环境通过；非本轮引入）。

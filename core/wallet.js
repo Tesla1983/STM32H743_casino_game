@@ -3251,7 +3251,11 @@ window.CasinoCore = window.CasinoCore || {};
     if (!isFinite(iters) || iters < PBKDF2_ITERS_MIN || iters > PBKDF2_ITERS_MAX) {
       return Promise.reject(new Error("bad_kdf_iters"));
     }
-    if (typeof passphrase !== "string" || passphrase.length === 0) {
+    /* R35.1-2：口令类型门禁——非字符串（0/false/对象）拒绝；R35-4：空串拒绝 */
+    if (typeof passphrase !== "string") {
+      return Promise.reject(new Error("invalid_passphrase_type"));
+    }
+    if (passphrase.length === 0) {
       return Promise.reject(new Error("empty_passphrase"));
     }
     var td = new TextDecoder();
@@ -3276,12 +3280,15 @@ window.CasinoCore = window.CasinoCore || {};
     var self = this;
     return this.ready.then(function () {
       function finish(fb) {
-        /* R35-4：空口令直接拒绝——不能静默退回明文导出（用户以为加密了实际没有） */
-        if (opts && opts.passphrase != null && String(opts.passphrase).length === 0) {
-          return { ok: false, error: "empty_passphrase" };
-        }
-        if (opts && opts.passphrase) {
-          return _encBackup(JSON.stringify(fb), opts.passphrase).then(function (env) {
+        /* R35.1-2：口令类型门禁——「传入口令位」的判定按 in 检查：null/0/false/对象/
+           空串等一切非「非空字符串」取值都拒绝，绝不静默降级为明文导出
+           （用户以为加密了实际没有）。不传 opts 或不带 passphrase 键才是明文导出。 */
+        if (opts && "passphrase" in opts) {
+          var pp = opts.passphrase;
+          if (typeof pp !== "string" || pp.length === 0) {
+            return { ok: false, error: (typeof pp !== "string") ? "invalid_passphrase_type" : "empty_passphrase" };
+          }
+          return _encBackup(JSON.stringify(fb), pp).then(function (env) {
             return { ok: true, backend: (self.backend === "idb" ? "idb" : "legacy"), backup: env, encrypted: true };
           });
         }
@@ -3324,6 +3331,141 @@ window.CasinoCore = window.CasinoCore || {};
       return { ok: false, error: e && e.message ? e.message : "decrypt_failed" };
     });
   };
+  /* R35.1-1：恢复后重建 Legacy 降级独立镜像（以恢复后的 IDB 为权威数据源）。
+     背景：恢复较早备份时，R35-3 的 force 镜像刷新只覆盖「单键状态 + PENDING 独立键 +
+     余额/奖池/journal」；slot_settle_/slot_arcsettle_/slot_settleseal_/slot_winq_ 这批
+     独立降级证据键**不在**单键状态里，恢复后仍是恢复前（可能更新）的记录——一旦 IDB
+     故障降级，_legacyEnsure 会把这批「备份之后」的幂等/统计记录合并回来，与恢复出的
+     旧账本不一致（重复派彩 / 幽灵统计）。
+     重建策略（分清「恢复后的有效历史」与「过期残留」，绝不无脑清光）：
+       · settlements 热表（store.listSettlements）→ 重写 slot_settle_ 独立键 + 单键热表；
+         删除热表之外的 slot_settle_ 残留键（那些是恢复前写入的）。
+       · settlementsArchive（store.listArchivedSettlements，limit 0 = 全量）→ 重写
+         slot_arcsettle_ 键；删除归档之外的残留键。
+       · settlementSeals（store.exportSettleSeals）→ 重建 slot_settleseal_ 分块
+         （_sealChunkState 尊重台账 nextSeq，分块键序号不与外置段冲突），并清掉
+         重建集合之外的本地分块；封存台账本身不重建——外置段承诺（Root Marker off>0）
+         仍然成立，_sealManSync 会按本地分块自愈段条目。
+       · winEvents（store.listWinEvents(game, 0)）→ 重写 slot_winq_ 键；删除队列外残留。
+       · journal/PENDING 不在此处动——R35-3 的 _mirrorFrom(snap,{force}) 已经按
+         snap.txns 全量重建（先写后清、失败保旧）。
+     任一步失败不掩盖恢复成功：结果带 warn 标记（mirror_rebuild_skipped），下次资金
+     操作的 _afterIdb 增量镜像会继续收敛。 */
+  Wallet.prototype._rebuildLegacyMirrorAfterRestore = function () {
+    var self = this;
+    var st = this._store;
+    var out = { ok: true, settlements: 0, arcSettlements: 0, seals: 0, winEvents: 0 };
+    return Promise.all([
+      st.listSettlements ? st.listSettlements().catch(function () { return null; }) : Promise.resolve(null),
+      st.listArchivedSettlements ? st.listArchivedSettlements(0).catch(function () { return null; }) : Promise.resolve(null),
+      st.exportSettleSeals ? st.exportSettleSeals().catch(function () { return null; }) : Promise.resolve(null),
+      st.listWinEvents ? st.listWinEvents(self.game, 0).catch(function () { return null; }) : Promise.resolve(null)
+    ]).then(function (rs) {
+      var hot = rs[0], arc = rs[1], seals = rs[2], we = rs[3];
+      var fail = null;
+      function put(k, v) {
+        try { localStorage.setItem(k, v); if (localStorage.getItem(k) !== v) throw new Error("rb"); }
+        catch (eW) { fail = fail || "mirror_write_failed"; }
+      }
+      /* keep 必须按完整 localStorage 键名（含 prefix+encodeURIComponent）对齐，
+         否则刚写入的键会被误判为残留删除（R35.1 测试 d3 曾暴露此 bug） */
+      function delKeys(prefix, keepFull) {
+        _lsKeys(prefix).forEach(function (k) {
+          if (keepFull[k]) return;
+          try { localStorage.removeItem(k); } catch (eD) { fail = fail || "mirror_write_failed"; }
+        });
+      }
+      /* ---- settlements 热表：重写独立键 + 删除热表外残留 ---- */
+      if (hot) {
+        var hotFull = {};
+        for (var hk in hot) {
+          if (!Object.prototype.hasOwnProperty.call(hot, hk)) continue;
+          var fk = SKEY_P + encodeURIComponent(hk);
+          hotFull[fk] = 1;
+          put(fk, JSON.stringify(hot[hk]));
+          out.settlements++;
+        }
+        delKeys(SKEY_P, hotFull);
+        /* 同步差分缓存，避免下次 _commitLegacy 用陈旧 _ssSynced 跳写 */
+        self._ssSynced = {};
+        for (var hk2 in hot) self._ssSynced[hk2] = JSON.stringify(hot[hk2]);
+        /* 单键状态热表同步（_settleHotSplit 语义与 _commitLegacy 一致） */
+        try {
+          var cur = null;
+          try { cur = JSON.parse(localStorage.getItem(STATE_KEY)); } catch (e) {}
+          if (cur && cur.v === 2) {
+            var merged = (cur.settlements && typeof cur.settlements === "object") ? cur.settlements : {};
+            for (var mk in hot) merged[mk] = hot[mk];
+            cur.settlements = _settleHotSplit(merged, SETTLE_HOT_MAX).hot;
+            localStorage.setItem(STATE_KEY, JSON.stringify(cur));
+          }
+        } catch (eS) { fail = fail || "mirror_write_failed"; }
+      }
+      /* ---- settlementsArchive：重写归档键 + 删除归档外残留 ---- */
+      if (arc) {
+        var arcFull = {};
+        for (var ai = 0; ai < arc.length; ai++) {
+          var it = arc[ai];
+          if (!it || it.skey == null) continue;
+          var afk = ARCKEY_P + encodeURIComponent(it.skey);
+          arcFull[afk] = 1;
+          put(afk, JSON.stringify(it.rec));
+          out.arcSettlements++;
+        }
+        delKeys(ARCKEY_P, arcFull);
+      }
+      /* ---- settlementSeals：重建封存分块 ---- */
+      if (seals) {
+        var hashKeys = {};
+        for (var sk in seals) {
+          if (!Object.prototype.hasOwnProperty.call(seals, sk)) continue;
+          hashKeys[sk] = 1;
+        }
+        var chunkMax = SEAL_CHUNK_MAX;
+        var st35 = _sealChunkState(SEALKEY_P, _lsKeys(SEALKEY_P), chunkMax);
+        var writes = {};
+        for (var h in hashKeys) {
+          if (st35.curMap[h]) continue;                 /* 已在当前分块：保留 */
+          if (Object.keys(st35.curMap).length >= chunkMax) _sealChunkRoll(st35);
+          st35.curMap[h] = seals[h];
+          writes[st35.curKey] = JSON.stringify(st35.curMap);
+        }
+        for (var wk in writes) put(wk, writes[wk]);
+        /* 删除重建集合之外的本地分块（含旧分块内容里的过期指纹） */
+        _lsKeys(SEALKEY_P).forEach(function (k) {
+          if (!writes[k]) {
+            var stale = false;
+            try {
+              var m = JSON.parse(localStorage.getItem(k));
+              if (m && typeof m === "object") {
+                for (var mh in m) if (!hashKeys[mh]) { stale = true; break; }
+              }
+            } catch (eP) { stale = true; }
+            if (stale) { try { localStorage.removeItem(k); } catch (eD2) {} }
+          }
+        });
+        out.seals = Object.keys(hashKeys).length;
+      }
+      /* ---- winEvents：重写队列键 + 删除队列外残留 ---- */
+      if (we) {
+        var qFull = {};
+        for (var wi = 0; wi < we.length; wi++) {
+          var ev = we[wi];
+          if (!ev || !ev.id) continue;
+          var qfk = QKEY_P + encodeURIComponent(ev.id);
+          qFull[qfk] = 1;
+          put(qfk, JSON.stringify(ev));
+          out.winEvents++;
+        }
+        delKeys(QKEY_P, qFull);
+        self._qSynced = null;   /* 差分缓存作废，下次 _commitLegacy 全量重写 */
+      }
+      out.ok = !fail;
+      if (fail) out.reason = fail;
+      return out;
+    });
+  };
+
   /* R34-1：恢复预校验错误统一映射（store_set_mismatch/sha_mismatch/count_mismatch/
      bad_rows/sha_unavailable 等来自 idb_store 预校验，透传给调用方区分原因） */
   function _mapRestoreError(msg) {
@@ -3365,7 +3507,23 @@ window.CasinoCore = window.CasinoCore || {};
             if (snap.credits == null || snap.credits < 0 || (snap.card != null && snap.card < 0)) {
               return { ok: false, error: "balance_invalid", balances: { credits: snap.credits, card: snap.card } };
             }
-            return { ok: true, restored: true, backend: "idb", counts: counts };
+            /* R35.1-1：以恢复后的 IDB 为权威重建 Legacy 降级独立镜像
+               （settle_/arcsettle_/settleseal_/winq_ 独立键不在单键状态里，恢复后仍是
+               恢复前的记录——降级时 _legacyEnsure 会把「备份之后」的幂等/统计记录合并回来）。
+               失败不掩盖恢复成功：warn 标记，下次增量镜像自愈。 */
+            return self._rebuildLegacyMirrorAfterRestore().then(function (rb) {
+              var res351 = { ok: true, restored: true, backend: "idb", counts: counts };
+              if (rb && rb.ok) res351.mirrorRebuild = rb;
+              else {
+                res351.warn = "mirror_rebuild_skipped";
+                res351.detail = rb && rb.reason ? rb.reason : "rebuild_failed";
+              }
+              return res351;
+            }).catch(function (eRb) {
+              return { ok: true, restored: true, backend: "idb", counts: counts,
+                       warn: "mirror_rebuild_skipped",
+                       detail: eRb && eRb.message ? eRb.message : "rebuild_failed" };
+            });
           }).catch(function (eSnap) {
             /* 快照刷新失败不掩盖恢复成功——钱包数据已一致，镜像下次操作时自愈 */
             return { ok: true, restored: true, backend: "idb", counts: counts, warn: "mirror_refresh_skipped",

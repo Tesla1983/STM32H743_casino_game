@@ -1804,6 +1804,26 @@ window.CasinoCore = window.CasinoCore || {};
     });
   };
 
+  /* R35.1-1：导出 settlementSeals 全表（哈希 → 封存指纹），供恢复后重建 legacy
+     slot_settleseal_ 分块；只读、失败 resolve null（调用方按跳过处理）。 */
+  Store.prototype.exportSettleSeals = function () {
+    var self = this;
+    return new Promise(function (resolve) {
+      var tx = self.db.transaction(["settlementSeals"], "readonly");
+      var out = {};
+      tx.objectStore("settlementSeals").getAllKeys().onsuccess = function (ke) {
+        var keys = ke.target.result || [];
+        if (!keys.length) { resolve(out); return; }
+        tx.objectStore("settlementSeals").getAll().onsuccess = function (ve) {
+          var vals = ve.target.result || [];
+          for (var i = 0; i < keys.length; i++) out[keys[i]] = vals[i];
+          resolve(out);
+        };
+      };
+      tx.onerror = function () { resolve(null); };
+    });
+  };
+
   /* 轻量余额读取（视图刷新用）：只读 accounts，不搬全量流水 */
   Store.prototype.balances = function () {
     var self = this;
