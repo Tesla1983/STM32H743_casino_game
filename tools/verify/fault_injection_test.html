@@ -3974,6 +3974,71 @@ window.runFaultTests = async function () {
     }
   }
 
+  /* FI-91（R35）：legacy 预校验前置 + 回滚新建键 + 加密门禁。
+   * 91a 篡改行（数量不变）→ sha_mismatch 拒绝且原库不变；91b 截断 rows → count_mismatch；
+   * 91c 回滚后备份外新建键无残留（undo 链 v:null 项）；91d 注入写失败验证 91c 真实生效。 */
+  await reset();
+  {
+    _setupLegacy78(50000);
+    var w91 = await _openLegacy78();
+    var tx91 = await w91.bet(100);
+    await w91.settleTx(tx91, 150);
+    var bk91 = await w91.exportWalletBackup();
+    var bal91 = await w91.balance();
+    /* FI-91a 篡改一行内容（数量不变）→ sha_mismatch 预校验拒绝（破坏性写之前，原库不变） */
+    var bk91a = JSON.parse(JSON.stringify(bk91.backup));
+    bk91a.stores.__local__.rows[0].v = String(bk91a.stores.__local__.rows[0].v) + "tampered";
+    var rs91a = await w91.importWalletBackup(bk91a);
+    var bal91a = await w91.balance();
+    t("FI-91a legacy 篡改行内容（数量不变）→ sha_mismatch 拒绝、原余额不变",
+      rs91a && rs91a.ok === false && rs91a.error === "sha_mismatch" && bal91a === bal91,
+      JSON.stringify({ e: rs91a && rs91a.error, bal: bal91a }));
+    /* FI-91b 截断 rows（n 不符）→ count_mismatch 拒绝 */
+    var bk91b = JSON.parse(JSON.stringify(bk91.backup));
+    bk91b.stores.__local__.rows.pop();
+    var rs91b = await w91.importWalletBackup(bk91b);
+    t("FI-91b legacy 截断 rows → count_mismatch 拒绝（预校验不触碰原库）",
+      rs91b && rs91b.ok === false && rs91b.error === "count_mismatch" && (await w91.balance()) === bal91,
+      JSON.stringify({ e: rs91b && rs91b.error }));
+    /* FI-91c/91d 回滚后新建键无残留：备份外先写一个新 slot_ 键（模拟备份中有、目标端没有
+       的键被写入后发生写失败——undo 链必须含 v:null 项将其删除）。
+       注入第 3 个 slot_ 键写入失败：前 2 个键（含新建键）已写入成功，验证回滚删净。 */
+    var rows91 = bk91.backup.stores.__local__.rows.slice();
+    rows91.push({ k: "slot_new_record_91", v: "new-value" });
+    rows91.push({ k: "slot_new_record_91b", v: "new-value-b" });
+    var SS91 = window.CasinoCore.SealSegments;
+    var parts91 = [];
+    rows91.forEach(function (r) { parts91.push(r.k + "|" + String(r.v)); });
+    var bk91c = { v: 1, proto: "casino-wallet-backup", at: Date.now(),
+                  stores: { __local__: { n: rows91.length, rows: rows91 } },
+                  sha: SS91.hash128(parts91.join("|")) };
+    var origSet91 = Storage.prototype.setItem, hit91 = 0, threw91 = false;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k) === "slot_new_record_91b") { hit91++; throw new DOMException("QuotaExceededError", "QuotaExceededError"); }
+      return origSet91.call(this, k, v);
+    };
+    var rs91c = null;
+    try { rs91c = await w91.importWalletBackup(bk91c); }
+    catch (e91) { threw91 = true; }
+    finally { Storage.prototype.setItem = origSet91; }
+    var newA91 = null, newB91 = null;
+    try { newA91 = localStorage.getItem("slot_new_record_91"); newB91 = localStorage.getItem("slot_new_record_91b"); } catch (eG91) {}
+    t("FI-91c legacy 写失败回滚后新建键无残留（undo 链 v:null 项生效）",
+      (rs91c ? rs91c.ok === false : true) && !threw91 && newA91 === null && newB91 === null &&
+      (await w91.balance()) === bal91,
+      JSON.stringify({ rs: rs91c && rs91c.ok, threw: threw91, newA: newA91, newB: newB91 }));
+    /* FI-91e 加密门禁：篡改 enc 字段与 iters 越界 → 拒绝 */
+    var bk91e = await w91.exportWalletBackup({ passphrase: "fi91-pass" });
+    var bad1 = JSON.parse(JSON.stringify(bk91e.backup)); bad1.enc = "DES-CBC";
+    var d1 = await w91.decryptWalletBackup(bad1, "fi91-pass");
+    var bad2 = JSON.parse(JSON.stringify(bk91e.backup)); bad2.kdf.iters = 5000000;
+    var d2 = await w91.decryptWalletBackup(bad2, "fi91-pass");
+    t("FI-91e 加密封装门禁（enc 非法 / iters 越界）→ 拒绝",
+      d1 && d1.ok === false && d1.error === "bad_enc_backup" &&
+      d2 && d2.ok === false && d2.error === "bad_kdf_iters",
+      JSON.stringify({ e1: d1 && d1.error, e2: d2 && d2.error }));
+  }
+
   unpatchAll();
 
   var dom = document.getElementById("out");

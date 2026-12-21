@@ -1185,20 +1185,24 @@ window.CasinoCore = window.CasinoCore || {};
     return Math.max(0, Math.floor(loadNum(this.creditsKey, 0)));
   };
 
-  Wallet.prototype._mirrorFrom = function (snap) {
+  Wallet.prototype._mirrorFrom = function (snap, opts) {
     var selfM = this;
+    /* R35-3：force 模式用于备份恢复——恢复的快照 seq 天然低于当前镜像 seq，
+       普通守卫会拒收旧快照导致 balance() 仍显示恢复前余额；恢复必须强制覆盖 */
+    var force = !!(opts && opts.force);
     if (snap.seq != null) {
       var curSeq = loadNum(SEQ_KEY, 0);
-      if (snap.seq < curSeq) return;          /* 旧快照：不得回退镜像 */
+      if (!force && snap.seq < curSeq) return;   /* 旧快照：不得回退镜像 */
       save(SEQ_KEY, snap.seq);
     }
     save(this.creditsKey, Math.max(0, Math.floor(snap.credits || 0)));
     if (snap.card !== undefined) save(this.cardKey, Math.max(0, Math.floor(snap.card || 0)));
     /* P1（R11）：IDB 奖池/世代镜像到 legacy 键——降级时据此恢复。
-       用镜像 seq 判断是否更新：旧快照不得覆盖新奖池/世代（防旧标签页回退）。 */
+       用镜像 seq 判断是否更新：旧快照不得覆盖新奖池/世代（防旧标签页回退）。
+       force（恢复）时无条件覆盖。 */
     if (snap.jackpot != null || snap.jpepoch != null){
       var jpSeq = loadNum("slot_jp_seq", 0);
-      if (snap.seq == null || snap.seq >= jpSeq){
+      if (force || snap.seq == null || snap.seq >= jpSeq){
         if (snap.jackpot != null) save("slot_jackpot", Math.max(0, Math.floor(snap.jackpot)));
         if (snap.jpepoch != null) save("slot_jp_epoch", Math.max(0, Math.floor(snap.jpepoch)));
         if (snap.seq != null) save("slot_jp_seq", snap.seq);
@@ -1214,14 +1218,15 @@ window.CasinoCore = window.CasinoCore || {};
       var curState = null;
       try { curState = JSON.parse(localStorage.getItem(STATE_KEY)); } catch (e2) {}
       var stSeq = (curState && curState.seq != null) ? curState.seq : 0;
-      if (snap.seq == null || snap.seq >= stSeq) {
+      if (force || snap.seq == null || snap.seq >= stSeq) {
         var stOut = {
           v: 2,
           credits: Math.max(0, Math.floor(snap.credits || 0)),
           /* P1（R13）：card 零值必须被当作真实余额——不能用 `||` 回退旧值 */
           card: Math.max(0, Math.floor(
                   (snap.card !== undefined && snap.card !== null) ? snap.card
-                  : (((curState && curState.card !== undefined && curState.card !== null)) ? curState.card : 0))),
+                  : (force ? 0
+                  : (((curState && curState.card !== undefined && curState.card !== null)) ? curState.card : 0)))),
           journal: (curState && Array.isArray(curState.journal)) ? curState.journal : [],
           /* P1（R13）：在途 PENDING 交易镜像——降级到 legacy 后仍能 recover 退款并回滚奖池份额 */
           pending: (function () {
@@ -1290,11 +1295,11 @@ window.CasinoCore = window.CasinoCore || {};
             return arr;
           })(),
           settlements: (snap.settlements && typeof snap.settlements === "object")
-                         ? snap.settlements : ((curState && curState.settlements) || {}),
+                         ? snap.settlements : (force ? {} : ((curState && curState.settlements) || {})),
           jackpot: (snap.jackpot != null) ? Math.max(0, Math.floor(snap.jackpot))
-                    : ((curState && curState.jackpot != null) ? curState.jackpot : null),
+                    : (force ? null : ((curState && curState.jackpot != null) ? curState.jackpot : null)),
           jpepoch: (snap.jpepoch != null) ? Math.max(0, Math.floor(snap.jpepoch))
-                    : ((curState && curState.jpepoch != null) ? curState.jpepoch : 0),
+                    : (force ? 0 : ((curState && curState.jpepoch != null) ? curState.jpepoch : 0)),
           seq: (snap.seq != null) ? snap.seq : stSeq
         };
         try { localStorage.setItem(STATE_KEY, JSON.stringify(stOut)); } catch (e3) {}
@@ -3197,6 +3202,10 @@ window.CasinoCore = window.CasinoCore || {};
      注意：v1 明文备份含设备身份私钥种子（sealAuth store），导出结果带 sensitive 标记，
      调用方必须提示用户不要当普通文件分享；提供口令则整包加密。 */
   var PBKDF2_ITERS = 210000;
+  /* R35-4：迭代次数门禁——下限防一击即破，上限防恶意备份用超大 iters 让浏览器长时间
+     卡死在密钥派生（DoS）。合法范围约 1 秒 ~ 15 秒（现代浏览器 PBKDF2-SHA256 速度）。 */
+  var PBKDF2_ITERS_MIN = 60000;
+  var PBKDF2_ITERS_MAX = 600000;
   function _b64(buf) {
     var u = new Uint8Array(buf), s = "";
     for (var i = 0; i < u.length; i++) s += String.fromCharCode(u[i]);
@@ -3232,15 +3241,25 @@ window.CasinoCore = window.CasinoCore || {};
       });
   }
   function _decBackup(env, passphrase) {
-    if (!env || env.proto !== "casino-wallet-backup-enc" || !env.kdf || !env.iv || !env.data) {
+    /* R35-4：封装字段严格校验 + 口令合法性（在进入 WebCrypto 之前，fail-closed） */
+    if (!env || env.proto !== "casino-wallet-backup-enc" || env.v !== 2 ||
+        !env.kdf || env.kdf.algo !== "PBKDF2-SHA256" || env.enc !== "AES-GCM" ||
+        !env.iv || !env.data) {
       return Promise.reject(new Error("bad_enc_backup"));
+    }
+    var iters = +env.kdf.iters;
+    if (!isFinite(iters) || iters < PBKDF2_ITERS_MIN || iters > PBKDF2_ITERS_MAX) {
+      return Promise.reject(new Error("bad_kdf_iters"));
+    }
+    if (typeof passphrase !== "string" || passphrase.length === 0) {
+      return Promise.reject(new Error("empty_passphrase"));
     }
     var td = new TextDecoder();
     var te = new TextEncoder();
     return window.crypto.subtle.importKey("raw", te.encode(String(passphrase)), "PBKDF2", false, ["deriveKey"])
       .then(function (pk) {
         return window.crypto.subtle.deriveKey(
-          { name: "PBKDF2", salt: _unb64(env.kdf.salt), iterations: env.kdf.iters || PBKDF2_ITERS, hash: "SHA-256" },
+          { name: "PBKDF2", salt: _unb64(env.kdf.salt), iterations: iters, hash: "SHA-256" },
           pk, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
       })
       .then(function (key) {
@@ -3257,6 +3276,10 @@ window.CasinoCore = window.CasinoCore || {};
     var self = this;
     return this.ready.then(function () {
       function finish(fb) {
+        /* R35-4：空口令直接拒绝——不能静默退回明文导出（用户以为加密了实际没有） */
+        if (opts && opts.passphrase != null && String(opts.passphrase).length === 0) {
+          return { ok: false, error: "empty_passphrase" };
+        }
         if (opts && opts.passphrase) {
           return _encBackup(JSON.stringify(fb), opts.passphrase).then(function (env) {
             return { ok: true, backend: (self.backend === "idb" ? "idb" : "legacy"), backup: env, encrypted: true };
@@ -3332,26 +3355,54 @@ window.CasinoCore = window.CasinoCore || {};
             if (got !== want) mismatch.push(name + ":" + got + "/" + want);
           });
           if (mismatch.length) return { ok: false, error: "count_mismatch", detail: mismatch, counts: counts };
-          /* 业务校验：余额非负 */
-          return self._store.balances().then(function (bal) {
-            if (!bal || bal.credits == null || bal.credits < 0 || bal.card == null || bal.card < 0) {
-              return { ok: false, error: "balance_invalid", balances: bal };
+          /* R35-3：恢复成功必须强制刷新镜像并广播——恢复的快照 seq 低于当前镜像 seq，
+             普通快照刷新会被 seq 守卫拒收，balance() 将继续显示恢复前的旧余额。
+             snapshot+force 覆盖全部镜像键，notifyOthers 通知其他标签页重读。 */
+          return self._store.snapshot().then(function (snap) {
+            self._mirrorFrom(snap, { force: true });
+            notifyOthers(self.game, snap);
+            /* 业务校验：余额非负（镜像已同步，页面读到的就是恢复后余额） */
+            if (snap.credits == null || snap.credits < 0 || (snap.card != null && snap.card < 0)) {
+              return { ok: false, error: "balance_invalid", balances: { credits: snap.credits, card: snap.card } };
             }
             return { ok: true, restored: true, backend: "idb", counts: counts };
-          }).catch(function () { return { ok: true, restored: true, backend: "idb", counts: counts, warn: "balance_check_skipped" }; });
+          }).catch(function (eSnap) {
+            /* 快照刷新失败不掩盖恢复成功——钱包数据已一致，镜像下次操作时自愈 */
+            return { ok: true, restored: true, backend: "idb", counts: counts, warn: "mirror_refresh_skipped",
+                     detail: eSnap && eSnap.message ? eSnap.message : "" };
+          });
         }).catch(function (e) {
           return _mapRestoreError(e && e.message ? e.message : "");
         });
       }
       if (self.backend === "blocked") return { ok: false, error: "idb_blocked" };
-      /* R34-1：legacy 恢复改为严格快照语义——删除目标端全部备份外 slot_* 键，
-         使恢复后状态与备份时刻完全一致（不再是合并覆盖）。带完整 undo 链：
-         任一步失败整体回滚，原状态不变。 */
+      /* R34-1/R35：legacy 严格快照恢复——与 IDB 同口径的预校验全部前置到破坏性写之前
+         （R35-1：行数自洽 + sha 指纹重算 + 键合法性；失败不触碰原库）。
+         恢复 = 删除目标端全部备份外 slot_* 键 + 写备份内容，任一步失败整体回滚
+         （R35-2：undo 链对备份中目标端没有的新建键记录 v:null，失败时一并删除）。 */
       var src = backup.stores.__local__;
       if (!src || !Array.isArray(src.rows)) return { ok: false, error: "bad_backup_local" };
+      /* ---- 预校验（无副作用） ---- */
+      var SS35 = _SS();
+      var parts35 = [], bkKeys35 = {};
+      for (var i0 = 0; i0 < src.rows.length; i0++) {
+        var row0 = src.rows[i0];
+        if (!row0 || typeof row0.k !== "string" || row0.k.indexOf(LS_PREFIX) !== 0) {
+          return { ok: false, error: "bad_key" };
+        }
+        if (bkKeys35[row0.k]) return { ok: false, error: "duplicate_key:" + row0.k };
+        bkKeys35[row0.k] = 1;
+        parts35.push(row0.k + "|" + String(row0.v));
+      }
+      if (typeof src.n !== "number" || src.n < 0 || src.n !== src.rows.length) {
+        return { ok: false, error: "count_mismatch" };
+      }
+      if (!SS35 || !backup.sha) return { ok: false, error: "sha_unavailable" };
+      if (SS35.hash128(parts35.join("|")) !== backup.sha) return { ok: false, error: "sha_mismatch" };
+      /* ---- 破坏性写（带完整 undo 链） ---- */
       var undo = [], failed = null;
       try {
-        /* 先对目标端全部 slot_* 键做快照（无论是否在备份中——严格快照需要能删掉多出来的键） */
+        /* 目标端现有 slot_* 键全部入 undo（含删除权）；备份键集合先扫出 */
         var lsKeys = [];
         for (var i = 0; i < localStorage.length; i++) {
           var ck = localStorage.key(i);
@@ -3360,16 +3411,17 @@ window.CasinoCore = window.CasinoCore || {};
         lsKeys.forEach(function (ck) {
           try { undo.push({ k: ck, v: localStorage.getItem(ck) }); } catch (eG) { undo.push({ k: ck, v: null }); }
         });
+        /* R35-2：备份中目标端没有的键是「新建键」——undo 预记 v:null，
+           回滚时 removeItem，杜绝恢复失败后新建键残留 */
+        lsKeys.forEach(function (ck) { delete bkKeys35[ck]; });
+        Object.keys(bkKeys35).forEach(function (nk) { undo.push({ k: nk, v: null }); });
         /* 删除备份中没有的键 */
-        var bkKeys = {};
-        src.rows.forEach(function (r) { if (r && typeof r.k === "string") bkKeys[r.k] = 1; });
-        lsKeys.forEach(function (ck) { if (!bkKeys[ck]) { localStorage.removeItem(ck); } });
+        lsKeys.forEach(function (ck) { if (backup.stores.__local__.rows.every(function (r) { return r.k !== ck; })) {
+          localStorage.removeItem(ck);
+        } });
         /* 写备份内容并逐键读回 */
         for (var i2 = 0; i2 < src.rows.length; i2++) {
           var row = src.rows[i2];
-          if (!row || typeof row.k !== "string" || row.k.indexOf(LS_PREFIX) !== 0) {
-            failed = "bad_key"; break;
-          }
           localStorage.setItem(row.k, String(row.v));
           if (localStorage.getItem(row.k) !== String(row.v)) { failed = "readback_mismatch"; break; }
         }

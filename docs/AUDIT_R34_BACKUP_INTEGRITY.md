@@ -108,7 +108,41 @@ v2 先解密 → 恢复结果展示（`restored:true` / 具体错误码）。
   FI 185 + e2e 48 + pages_load + capacity 2 + fw_sim 4000 轮 + py_compile + rng_audit
   （偏置拦截 rc=1 / reseed / game 层）全绿。
 
-## 七、已知限制（如实记录）
+## 七、R35 追加（外部复审四项收尾，冻结前最后一批修复）
+
+外部复审确认 R34 主路径修复通过，另指出四个边界问题，本轮全部修复：
+
+| 复审意见 | 落地 |
+| --- | --- |
+| ① legacy 导入未做指纹/行数校验 | R35-1：与 IDB 同口径预校验前置——键合法性（slot_ 前缀、重复键 duplicate_key）、行数自洽（count_mismatch）、sha 重算比对（sha_mismatch/sha_unavailable），全部在破坏性写之前，失败不触碰原库 |
+| ② legacy 回滚新建键残留 | R35-2：undo 链对「备份中存在、目标端没有」的键预记 v:null 项，回滚时 removeItem，恢复失败后无残留 |
+| ③ IDB 恢复后镜像未刷新（balance() 显示旧余额、跨标签页不同步） | R35-3：恢复成功走 snapshot() + _mirrorFrom(snap, {force:true}) + notifyOthers——_mirrorFrom 增加 force 参数绕过 seq 守卫（恢复快照 seq 天然低于当前镜像，普通路径会被拒收）；快照刷新失败不掩盖恢复成功（warn 标记，下次操作自愈） |
+| ④ 加密封装参数未严格校验（超大 iters DoS、空口令静默退回明文） | R35-4：解密前严格校验 proto/v/kdf.algo/enc 字段（bad_enc_backup）；iters 门禁 [60000, 600000]（bad_kdf_iters，下限防弱派生、上限防 DoS）；空口令导出/解密两侧均 empty_passphrase 拒绝 |
+
+### R35 测试（+10 项）
+
+- wallet_idb_test.html R35-a~f：**恢复前后余额不同**场景镜像立即刷新（备份 8970 → 花费
+  500 → 恢复后 balance() 直接 8970）、镜像刷新未降级、enc 字段篡改拒绝、iters 上下界拒绝、
+  空口令双端拒绝、合法路径不误伤。**117 → 123 项通过。**
+- fault_injection_test.html FI-91a~e：legacy 篡改行 sha_mismatch 拒绝（原库不变）、
+  截断 rows count_mismatch 拒绝、写失败回滚后新建键无残留（注入第 2 个新建键写失败，
+  验证 undo 链 v:null 项真实删除已写入的第 1 个新建键）、加密封装门禁。**185 → 189 项通过。**
+
+### R35 全量回归
+
+core 14 + bj 36 + baccarat 11 + fairness 18 + seal_auth 15 + wallet_idb 123 + FI 189
++ e2e 48 + pages_load + capacity 2 + fw_sim 4000 轮 + py_compile + signer host test（ALL OK）
++ rng_audit（reseed/game 层）全绿。
+
+### 里程碑冻结
+
+R35 后按外部评审结论冻结核心功能：五游戏逻辑、随机数架构、原子钱包、并发控制、
+归档封存、完整备份恢复不再扩张；此后只接受错误修复、兼容性修复与必要维护。
+里程碑名：**STM32H743 Casino Game — Core & Wallet Reliability Release 1.0**。
+硬件验收（H743 串口供数、TRNG 健康、严格模式拒降级、断源退款）与真机断电测试
+独立记录，不作为软件冻结阻塞项。
+
+## 八、已知限制（如实记录）
 
 - 真机断电恢复测试未做（用户指示）；H743 真机 flash 寄存器序列未实测。
 - dice_browser_smoke 本机 3/7 既有失败（R32 起即存在，CI 环境通过；非本轮引入）。

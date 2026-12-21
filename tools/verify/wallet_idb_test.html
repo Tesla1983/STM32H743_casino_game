@@ -786,6 +786,52 @@ window.runIdbTests = async function () {
     rsEnc && rsEnc.ok === true && balEnc === balB33,
     JSON.stringify(rsEnc && { ok: rsEnc.ok, err: rsEnc.error, bal: balEnc }));
 
+  /* ===== R35：收尾（legacy 预校验 / 镜像强制刷新 / 加密参数门禁） ===== */
+  /* R35-a 恢复前后余额不同的镜像刷新：备份后再花掉一笔，恢复后 balance() 必须立即回到备份时点
+     （R35-3：恢复成功走 snapshot+force 镜像刷新——旧 seq 快照不被守卫拒收） */
+  var bk35 = await w33.exportWalletBackup();
+  await (async function () { var b35 = await w33.bet(500); await w33.settleTx(b35, 0); })();
+  var balAfterSpend35 = await w33.balance();
+  var rs35 = await w33.importWalletBackup(bk35.backup);
+  var balRestored35 = await w33.balance();
+  t("R35-a IDB 恢复后镜像立即刷新（余额不同场景：balance() 无需刷新即回备份时点）",
+    rs35 && rs35.ok === true && balAfterSpend35 < balB33 && balRestored35 === balB33,
+    JSON.stringify({ spent: balAfterSpend35, want: balB33, got: balRestored35, ok: rs35 && rs35.ok }));
+  /* R35-b 恢复返回结果带 restored 标记且 warn 不含 mirror_refresh_skipped（镜像刷新成功路径） */
+  t("R35-b 恢复成功且镜像刷新未降级（无 mirror_refresh_skipped）",
+    rs35 && rs35.restored === true && !rs35.warn,
+    JSON.stringify(rs35 && { ok: rs35.ok, warn: rs35.warn }));
+  /* R35-c 加密封装字段篡改 → bad_enc_backup */
+  var encBad35 = JSON.parse(JSON.stringify(bkEnc.backup));
+  encBad35.enc = "AES-CBC";
+  var decBad35 = await w33.decryptWalletBackup(encBad35, "test-pass-340");
+  t("R35-c 封装 enc 字段非法 → bad_enc_backup 拒绝",
+    decBad35 && decBad35.ok === false && decBad35.error === "bad_enc_backup",
+    JSON.stringify(decBad35 && decBad35.error));
+  /* R35-d iters 越界（超大 → DoS 防护；过小 → 弱口令防护）→ bad_kdf_iters */
+  var encBig35 = JSON.parse(JSON.stringify(bkEnc.backup));
+  encBig35.kdf.iters = 99999999;
+  var decBig35 = await w33.decryptWalletBackup(encBig35, "test-pass-340");
+  var encSmall35 = JSON.parse(JSON.stringify(bkEnc.backup));
+  encSmall35.kdf.iters = 100;
+  var decSmall35 = await w33.decryptWalletBackup(encSmall35, "test-pass-340");
+  t("R35-d kdf.iters 越界（>600000 或 <60000）→ bad_kdf_iters 拒绝",
+    decBig35 && decBig35.ok === false && decBig35.error === "bad_kdf_iters" &&
+    decSmall35 && decSmall35.ok === false && decSmall35.error === "bad_kdf_iters",
+    JSON.stringify({ big: decBig35 && decBig35.error, small: decSmall35 && decSmall35.error }));
+  /* R35-e 空口令：导出与解密两侧都拒绝，绝不静默退回明文 */
+  var encEmpty35 = await w33.exportWalletBackup({ passphrase: "" });
+  var decEmpty35 = await w33.decryptWalletBackup(bkEnc.backup, "");
+  t("R35-e 空口令导出/解密均拒绝（empty_passphrase）",
+    encEmpty35 && encEmpty35.ok === false && encEmpty35.error === "empty_passphrase" &&
+    decEmpty35 && decEmpty35.ok === false && decEmpty35.error === "empty_passphrase",
+    JSON.stringify({ exp: encEmpty35 && encEmpty35.error, dec: decEmpty35 && decEmpty35.error }));
+  /* R35-f 正常口令仍通过（R35-4 门禁不误伤） */
+  var decOk35 = await w33.decryptWalletBackup(bkEnc.backup, "test-pass-340");
+  t("R35-f 合法封装+口令解密仍成功（门禁不误伤）",
+    decOk35 && decOk35.ok === true && decOk35.backup.proto === "casino-wallet-backup",
+    JSON.stringify(decOk35 && decOk35.ok));
+
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");
   return results;
