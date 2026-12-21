@@ -39,6 +39,38 @@ window.runFaultTests = async function () {
     results.push({ name: name, ok: !!cond, detail: detail == null ? "" : String(detail) });
   }
   var CC = window.CasinoCore;
+
+  /* P1（R13）：免费转结算键（无注金 id + roundKey）必须持有效认领令牌（fail-closed）。
+     本测试页对「未显式给 claimTok」的免费转结算调用先自动走一次 claimBonusSpin（模拟真实
+     页面流程）；显式给 claimTok 或 __noClaim 的用例保持原样，用于专门的令牌语义断言。 */
+  (function () {
+    var _origSettle = CC.Wallet.prototype.slotSettle;
+    CC.Wallet.prototype.slotSettle = function (id, payout, roundKey, opt) {
+      opt = opt || {};
+      if (id == null && roundKey && opt.claimTok == null && !opt.__noClaim) {
+        var self = this;
+        var rk = String(roundKey), h = rk.lastIndexOf("#");
+        var bid = (h >= 0) ? rk.slice(0, h) : rk;
+        var idx = (h >= 0) ? rk.slice(h + 1) : "";
+        return this.ready.then(function () {
+          return self.claimBonusSpin(bid, idx);
+        }).then(function (c) {
+          if (c && c.ok === true) {
+            return _origSettle.call(self, id, payout, roundKey,
+              Object.assign({}, opt, { claimTok: c.tok, claimTab: self._tabId }));
+          }
+          if (c && c.already === "settled") {
+            return self.refresh().catch(function () {}).then(function () {
+              return { ok: false, already: "settled", balance: self.balance() };
+            });
+          }
+          return { ok: false, already: (c && c.already) || "claim_required", balance: self.balance() };
+        });
+      }
+      return _origSettle.call(this, id, payout, roundKey, opt);
+    };
+  })();
+
   /* Store 类不直接导出：从单例实例取原型做 monkey-patch（对后续所有实例生效） */
   var SP = Object.getPrototypeOf(await CC.IdbStore.open());
 
@@ -537,15 +569,22 @@ window.runFaultTests = async function () {
     wl._st.credits = 100000; wl._st.jackpot = JP_BASE; wl._st.jpepoch = 3;
     wl._commitLegacy();
     var epL = wl._legacyEnsure().jpepoch;
-    /* 21a 缺 expectedEpoch → 拒绝 */
-    var r1 = wl._legacySlotSettle(null, 100, "fi21-a", { jpPay: JP_BASE, jpBase: JP_BASE });
+    /* P1（R13）：legacy 免费转结算同样 fail-closed 要求认领令牌——21d 验证无令牌拒绝 */
+    var r0 = wl._legacySlotSettle(null, 100, "fi21-x", { jpPay: JP_BASE, jpBase: JP_BASE, expectedEpoch: epL });
+    t("FI-21d legacy 无认领令牌 → claim_required（fail-closed）",
+      r0 && r0.ok === false && r0.already === "claim_required", JSON.stringify(r0 && r0.already));
+    /* 21a 缺 expectedEpoch → 拒绝（先持有效令牌） */
+    var cA = await wl.claimBonusSpin("fi21-a", "");
+    var r1 = wl._legacySlotSettle(null, 100, "fi21-a", { jpPay: JP_BASE, jpBase: JP_BASE, claimTok: cA.tok, claimTab: wl._tabId });
     t("FI-21a legacy 缺 expectedEpoch → epoch_stale（fail-closed）",
       r1 && r1.ok === false && r1.already === "epoch_stale", JSON.stringify(r1 && r1.already));
     /* 21b 旧世代 → 拒绝 */
-    var r2 = wl._legacySlotSettle(null, 100, "fi21-b", { jpPay: JP_BASE, jpBase: JP_BASE, expectedEpoch: epL - 1 });
+    var cB = await wl.claimBonusSpin("fi21-b", "");
+    var r2 = wl._legacySlotSettle(null, 100, "fi21-b", { jpPay: JP_BASE, jpBase: JP_BASE, expectedEpoch: epL - 1, claimTok: cB.tok, claimTab: wl._tabId });
     t("FI-21b legacy 旧世代 → epoch_stale", r2 && r2.ok === false && r2.already === "epoch_stale", "");
     /* 21c 当前世代 + 当前池值 → 成功且世代持久化（重读 localStorage 验证） */
-    var r3 = wl._legacySlotSettle(null, 100, "fi21-c", { jpPay: JP_BASE, jpBase: JP_BASE, expectedEpoch: epL });
+    var cC = await wl.claimBonusSpin("fi21-c", "");
+    var r3 = wl._legacySlotSettle(null, 100, "fi21-c", { jpPay: JP_BASE, jpBase: JP_BASE, expectedEpoch: epL, claimTok: cC.tok, claimTab: wl._tabId });
     var persisted = JSON.parse(localStorage.getItem(STATE_KEY) || "{}");
     t("FI-21c legacy 当前世代认领成功 + jpepoch 持久化",
       r3 && r3.ok === true && r3.jpepoch === epL + 1 && persisted.jpepoch === epL + 1,
@@ -721,6 +760,117 @@ window.runFaultTests = async function () {
     t("FI-32 另一页持有有效租约 → 本页认领被拒（claimed）",
       cTry && cTry.ok === false && cTry.already === "claimed" && cTry.by === "OTHER_TAB",
       JSON.stringify(cTry));
+  }
+
+  /* ================= FI-33~37（R13）：令牌 fail-closed / 接管不兜底 / 镜像零值与 PENDING ================= */
+
+  /* FI-33 账本层：免费转结算键无令牌 fail-closed；已被认领时无令牌 → claim_lost；余额零变化 */
+  await reset();
+  {
+    var w33 = new CC.Wallet("slot"); await w33.ready;
+    await w33.setTo(50000, "TOPUP");
+    await w33.setJackpot(JP_BASE);
+    var st33 = await CC.IdbStore.open();
+    var r33a = await st33.slotSettle(null, 100, "slot", "fi33-a", { jpPay: 0, jpBase: JP_BASE });
+    t("FI-33a 无认领无令牌免费转结算 → claim_required（fail-closed）",
+      r33a && r33a.ok === false && r33a.already === "claim_required", JSON.stringify(r33a && r33a.already));
+    var c33 = await st33.claimBonusSpin("fi33-b", "", w33._tabId);
+    var r33b = await st33.slotSettle(null, 100, "slot", "fi33-b", { jpPay: 0, jpBase: JP_BASE });
+    t("FI-33b 已被认领但无令牌 → claim_lost", r33b && r33b.ok === false && r33b.already === "claim_lost",
+      JSON.stringify(r33b && r33b.already));
+    t("FI-33c 拒绝路径余额与奖池零变化",
+      (await st33.balances()).credits === 50000 && (await w33.jackpot()) === JP_BASE,
+      "bal=" + (await st33.balances()).credits);
+  }
+
+  /* FI-34 令牌失效后旧页不得兜底：A 租约过期 → B 接管（令牌递增）→ A 带旧令牌/无令牌均 claim_lost；
+     B 持令牌结算成功并标记 done；A 再来仍 claim_lost */
+  await reset();
+  {
+    var w34 = new CC.Wallet("slot"); await w34.ready;
+    await w34.setTo(50000, "TOPUP");
+    var st34 = await CC.IdbStore.open();
+    var cA = await st34.claimBonusSpin("fi34", "0", "TAB-A", 1000);
+    await new Promise(function (r) { setTimeout(r, 1150); });     /* 等租约过期 */
+    var cB = await st34.claimBonusSpin("fi34", "0", "TAB-B", 15000);
+    t("FI-34a A 租约过期 → B 接管成功且令牌递增", cA.ok === true && cB.ok === true && cB.tok > cA.tok,
+      JSON.stringify({ a: cA.tok, b: cB.tok }));
+    var rA1 = await st34.slotSettle(null, 500, "slot", "fi34#0", { jpPay: 0, jpBase: JP_BASE, claimTok: cA.tok, claimTab: "TAB-A" });
+    t("FI-34b A 旧令牌结算 → claim_lost", rA1 && rA1.ok === false && rA1.already === "claim_lost",
+      JSON.stringify(rA1 && rA1.already));
+    var rA2 = await st34.slotSettle(null, 500, "slot", "fi34#0", { jpPay: 0, jpBase: JP_BASE });
+    t("FI-34c A 无令牌兜底同样 claim_lost（既有认领记录）", rA2 && rA2.ok === false && rA2.already === "claim_lost",
+      JSON.stringify(rA2 && rA2.already));
+    t("FI-34d 被拒后余额不变", (await st34.balances()).credits === 50000);
+    var rB = await st34.slotSettle(null, 500, "slot", "fi34#0", { jpPay: 0, jpBase: JP_BASE, claimTok: cB.tok, claimTab: "TAB-B" });
+    t("FI-34e B 持有效令牌结算成功", rB && rB.ok === true && rB.balance === 50500, JSON.stringify(rB && rB.ok));
+    var rA3 = await st34.slotSettle(null, 500, "slot", "fi34#0", { jpPay: 0, jpBase: JP_BASE, claimTok: cA.tok, claimTab: "TAB-A" });
+    t("FI-34f 结算后 A 旧令牌仍 claim_lost（done 永久）", rA3 && rA3.ok === false && rA3.already === "claim_lost",
+      JSON.stringify(rA3 && rA3.already));
+    t("FI-34g 最终余额只入账一次", (await st34.balances()).credits === 50500);
+  }
+
+  /* FI-36 降级镜像卡余额零值：旧单键 card=111，IDB 权威 card=0 → 镜像与 legacy 均应为 0（不得回退旧值） */
+  await reset();
+  {
+    localStorage.setItem("slot_wallet_state", JSON.stringify({
+      v: 2, credits: 1, card: 111, journal: [], settlements: {}, jackpot: 1000000, jpepoch: 1 }));
+    var w36 = new CC.Wallet("slot"); await w36.ready;      /* IDB 权威：card=0 */
+    await w36.setTo(50000, "TOPUP");
+    await w36.setJackpot(JP_BASE);                         /* snapshot 路径重写镜像 */
+    var st36 = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    t("FI-36a IDB card=0 覆盖旧单键 111", st36.card === 0 && w36.cardBalance() === 0,
+      "state.card=" + st36.card + " cardBal=" + w36.cardBalance());
+    var origOpen36 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("simulated IDB unavailable")); };
+    var wl36 = new CC.Wallet("slot"); await wl36.ready;
+    CC.IdbStore.open = origOpen36;
+    var lg36 = wl36._legacyEnsure();
+    t("FI-36b 降级 legacy 内存 card 亦为 0（无旧值回退）", wl36.backend === "legacy" && lg36.card === 0,
+      JSON.stringify({ backend: wl36.backend, card: lg36.card }));
+  }
+
+  /* FI-37 在途 PENDING 交易镜像：IDB 下注后崩溃 → 降级 legacy 能 recover 退款并回滚奖池份额 */
+  await reset();
+  {
+    var w37 = new CC.Wallet("slot"); await w37.ready;
+    await w37.setTo(100000, "TOPUP");
+    await w37.setJackpot(JP_BASE);
+    var b37 = await w37.slotBet(1000, BETOPT);
+    var st37 = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    t("FI-37a 下注 PENDING 交易进单键 pending 镜像",
+      Array.isArray(st37.pending) && st37.pending.length === 1 && st37.pending[0].id === b37.txn.id &&
+      st37.pending[0].jpAdded === b37.jpAdded && st37.pending[0].jpepoch === b37.txn.jpepoch,
+      JSON.stringify(st37.pending));
+    var origOpen37 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("simulated IDB unavailable")); };
+    var wl37 = new CC.Wallet("slot"); await wl37.ready;
+    CC.IdbStore.open = origOpen37;
+    var n37 = await wl37.recover({ game: "slot", minAgeMs: 0 });
+    var jp37 = await wl37.jackpot();
+    t("FI-37b 降级 legacy recover 退还未完成注单并回滚奖池份额",
+      wl37.backend === "legacy" && n37 >= 1 && wl37.balance() === 100000 && jp37 === JP_BASE,
+      JSON.stringify({ backend: wl37.backend, rec: n37, bal: wl37.balance(), jp: jp37 }));
+    var st37b = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    t("FI-37c 退款后 pending 镜像清空（不重复退款）",
+      !st37b.pending || st37b.pending.length === 0, JSON.stringify(st37b.pending));
+  }
+
+  /* FI-38 settlements 增量镜像：每次结算结果携带单条 settlement（不再全量扫描） */
+  await reset();
+  {
+    var w38 = new CC.Wallet("slot"); await w38.ready;
+    await w38.setTo(50000, "TOPUP");
+    var st38 = await CC.IdbStore.open();
+    var r38s = await st38.adjustOnce("fi38-lone", 300, "LEGACY_SETTLE", "slot");
+    t("FI-38a adjustOnce 结果携 skey/settlement（增量镜像依据）",
+      r38s && r38s.ok === true && r38s.skey === "slot|fi38-lone" && r38s.settlement && r38s.settlement.total === 300,
+      JSON.stringify(r38s && { skey: r38s.skey }));
+    await w38.adjustOnce("fi38-key", 300, "LEGACY_SETTLE");
+    var st38m = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    t("FI-38b 单键 settlements 已含该键（增量镜像写回，无需全量扫描）",
+      st38m.settlements && st38m.settlements["slot|fi38-key"] && st38m.settlements["slot|fi38-key"].total === 300,
+      JSON.stringify(st38m.settlements && Object.keys(st38m.settlements)));
   }
 
   unpatchAll();

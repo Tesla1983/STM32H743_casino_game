@@ -392,6 +392,41 @@ try {
   t("FI-24c 调试认领失败不派奖（余额不变）",
     fi24 && fi24.after === fi24.before && fi24.paid > 0, JSON.stringify(fi24));
 
+  /* FI-35（R13）：同页双击——普通下注异步等待期间只允许一次下注成功；完成后锁释放可再转 */
+  log("FI-35");
+  const fi35 = await page.evaluate(`(async function(){
+    await new Promise(function(r){ setTimeout(r, 300); });
+    var OrigFetch = window.fetch;
+    window.fetch = function (u, o) {
+      var s = String(u);
+      if (s.indexOf("/status") >= 0 && s.indexOf("8790") < 0) {
+        return Promise.resolve(new Response(JSON.stringify({ buffered: 2, reconnects: 0, mode: "offline", ok: true }),
+          { status: 200, headers: { "Content-Type": "application/json" } }));
+      }
+      return OrigFetch(u, o);
+    };
+    var WP = CasinoCore.Wallet.prototype;
+    var origBet = WP.slotBet;
+    var calls = 0, resolvers = [];
+    WP.slotBet = function () { calls++; return new Promise(function (res) { resolvers.push(res); }); };
+    try {
+      var btn = document.getElementById("spinBtn");
+      btn.click(); btn.click();                       /* 同步连点两次 */
+      await new Promise(function (r) { setTimeout(r, 250); });
+      var afterTwo = calls;
+      if (resolvers.length) resolvers[0](null);       /* 结束第一注（余额不足路径）→ 释放锁 */
+      await new Promise(function (r) { setTimeout(r, 300); });
+      btn.click();
+      await new Promise(function (r) { setTimeout(r, 250); });
+      var afterThird = calls;
+      if (resolvers.length > 1) resolvers[1](null);
+      await new Promise(function (r) { setTimeout(r, 150); });
+      return { afterTwo: afterTwo, afterThird: afterThird };
+    } finally { WP.slotBet = origBet; window.fetch = OrigFetch; }
+  })()`);
+  t("FI-35 同页双击普通下注仅成功一次；完成后锁释放可再转",
+    fi35 && fi35.afterTwo === 1 && fi35.afterThird === 2, JSON.stringify(fi35));
+
 } catch (e) {
   t("RUNNER ERROR", false, e.message);
 } finally {

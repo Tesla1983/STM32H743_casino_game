@@ -243,7 +243,8 @@ window.CasinoCore = window.CasinoCore || {};
             if (after0 !== bal) acc.put(after0, "credits");
             if (skey) settlements.put({ total: totalReturn, t: now0 }, skey);
             log.add({ id: uid(), game: game, type: "SETTLE", amount: totalReturn, before: bal, after: after0, status: "SETTLED", t: now0 });
-            result = { ok: true, balance: after0 };
+            result = { ok: true, balance: after0,
+                       skey: skey, settlement: skey ? { total: totalReturn, t: now0 } : undefined };
             return;
           }
           txns.getAll().onsuccess = function (e2) {
@@ -263,7 +264,8 @@ window.CasinoCore = window.CasinoCore || {};
             if (after !== bal) acc.put(after, "credits");
             if (skey) settlements.put({ total: totalReturn, t: now }, skey);
             log.add({ id: uid(), game: game, type: "SETTLE", amount: totalReturn, before: bal, after: after, status: "SETTLED", t: now });
-            result = { ok: true, balance: after };
+            result = { ok: true, balance: after,
+                       skey: skey, settlement: skey ? { total: totalReturn, t: now } : undefined };
           };
         }
         if (!ids.length && !skey && totalReturn > 0) {
@@ -316,7 +318,7 @@ window.CasinoCore = window.CasinoCore || {};
           var ep = Math.max(0, Math.floor(pe.target.result || 0));
           txns.getAll().onsuccess = function (e2) {
             var all = e2.target.result || [];
-            var n = 0, jpBack = 0, touchedJp = false;
+            var n = 0, jpBack = 0, touchedJp = false, refundIds = [];
             all.forEach(function (t) {
               if (t.status !== "PENDING") return;
               if (game && t.game !== game) return;                 /* 别的游戏：不碰 */
@@ -326,6 +328,7 @@ window.CasinoCore = window.CasinoCore || {};
               bal += t.amount;
               t.status = "REFUNDED"; t.note = "crash recovery"; t.closedAt = now;
               txns.put(t);
+              refundIds.push(t.id);
               /* P1-C（R7）：仅同世代注金才回滚池份额——旧世代池已随重新开始终结 */
               /* P1-C（R8）：缺失世代字段的旧交易**不等同**当前世代——无法验证归属
                  就不扣当前池（正常退余额，池份额记待核对），防旧注误扣新世代贡献。 */
@@ -340,7 +343,7 @@ window.CasinoCore = window.CasinoCore || {};
               acc.put(jpAfter, "jackpot");
               log.add({ game: game, type: "JACKPOT_ROLLBACK", amount: -jpBack, before: jp, after: jpAfter, status: "REFUNDED", t: now });
             }
-            result = { count: n, balance: bal, jackpot: jpAfter, jpRollback: jpBack };
+            result = { count: n, balance: bal, jackpot: jpAfter, jpRollback: jpBack, refundedIds: refundIds };
           };
           };
         };
@@ -598,7 +601,8 @@ window.CasinoCore = window.CasinoCore || {};
           acc.put(after, "credits");
           settlements.put({ total: amount, t: now, key: settlementId }, skey);
           log.add({ id: uid(), game: game, type: type || "ADJUST", amount: amount, before: bal, after: after, status: "SETTLED", t: now, round: settlementId });
-          result = { ok: true, balance: after };
+          result = { ok: true, balance: after, skey: skey,
+                     settlement: { total: amount, t: now, key: settlementId } };
         };
       };
     });
@@ -686,21 +690,31 @@ window.CasinoCore = window.CasinoCore || {};
      每次认领发递增 tok（fencing token）：旧持有者的 tok 随之失效，过期后不能结算。 */
   Store.prototype.claimBonusSpin = function (bonusId, idx, tabId, ttlMs) {
     var self = this;
-    var key = "bonus|" + bonusId + "#" + idx;
+    /* P1（R13）：idx 为空串时键不含 "#"（"bonus|" + bonusId）——与结算键 "bonus|"+roundKey 对齐 */
+    var key = "bonus|" + bonusId + ((idx === "" || idx == null) ? "" : "#" + idx);
     ttlMs = Math.max(1000, +ttlMs || 15000);
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["settlements", "accounts"], "readwrite");
       var st = tx.objectStore("settlements"), acc = tx.objectStore("accounts");
       nextSeq(acc, tx);
       var result = null, now = Date.now();
-      tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
+      tx.oncomplete = function () {
+        if (result) {
+          if (tx._seq != null) result.seq = tx._seq;
+          if (result.ok === true) {
+            result.skey = key;
+            result.settlement = { type: "bonus_claim", bonusId: bonusId, idx: idx, tab: tabId, t: result.t, ttl: ttlMs, tok: result.tok };
+          }
+        }
+        resolve(result);
+      };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("claimBonusSpin failed")); };
       st.get(key).onsuccess = function (e) {
         var cur = e.target.result;
         if (cur && cur.type === "bonus_claim" && cur.done === true) {
           result = { ok: false, already: "settled", by: cur.tab }; return;   /* 该序号已结算 */
         }
-        if (cur && cur.type === "bonus_claim" && cur.tab !== tabId && now - (cur.t || 0) < ttlMs) {
+        if (cur && cur.type === "bonus_claim" && cur.tab !== tabId && now - (cur.t || 0) < ((cur.ttl != null) ? cur.ttl : ttlMs)) {   /* P1（R13）：按认领记录自身租约判过期 */
           result = { ok: false, already: "claimed", by: cur.tab };   /* 已被别的标签页认领 */
           return;
         }
@@ -746,7 +760,7 @@ window.CasinoCore = window.CasinoCore || {};
               acc.put(jp1, "jackpot");
               txns.put(t);
               log.add({ id: id, game: t.game, type: "REFUND", amount: t.amount, before: bal, after: after, status: "REFUNDED", t: now });
-              result = { ok: true, balance: after, jackpot: jp1 };
+              result = { ok: true, balance: after, jackpot: jp1, txnId: id };
             };
           };
         };
@@ -768,8 +782,14 @@ window.CasinoCore = window.CasinoCore || {};
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
       var settlements = tx.objectStore("settlements");
       nextSeq(acc, tx);
-      var result = null;
-      tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
+      var result = null, claimRec = null;
+      tx.oncomplete = function () {
+        if (result) {
+          if (tx._seq != null) result.seq = tx._seq;
+          if (claimRec) result.claimRec = claimRec;   /* P2（R13）：增量镜像用 */
+        }
+        resolve(result);
+      };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("slotSettle failed")); };
       var skey = roundKey ? (game + "|" + roundKey) : null;
       acc.get("credits").onsuccess = function (e) {
@@ -809,7 +829,8 @@ window.CasinoCore = window.CasinoCore || {};
             log.add({ id: id || uid(), game: game, type: "SETTLE", amount: payout, before: bal, after: after, status: "SETTLED", t: now, round: roundKey || null });
             /* P1（R9）：返回**实际**世代——未认领奖池（jpPay=0）不推进，页面据此同步
                bonus.epoch，杜绝普通免费转结算把世代虚增导致后续认领被误拒。 */
-            result = { ok: true, balance: after, jackpot: jp1, jpepoch: (opt.jpPay > 0) ? ep0 + 1 : ep0 };
+            result = { ok: true, balance: after, jackpot: jp1, jpepoch: (opt.jpPay > 0) ? ep0 + 1 : ep0,
+                       skey: skey, settlement: skey ? { total: payout, t: now, jpPay: Math.floor(opt.jpPay || 0) } : undefined };
           };
         }
         function afterNoKey() {
@@ -838,14 +859,31 @@ window.CasinoCore = window.CasinoCore || {};
               if (skey) settlements.put({ total: payout, t: now, jpPay: Math.floor(opt.jpPay || 0) }, skey);
               if (skey && opt.claimTok != null) markClaimDone();
               log.add({ id: id, game: t.game, type: "SETTLE", amount: payout, before: bal, after: after, status: "SETTLED", t: now, round: roundKey || null });
-              result = { ok: true, balance: after, jackpot: jp1, jpepoch: (opt.jpPay > 0) ? ep0 + 1 : ep0 };   /* P1/R9：返回实际世代 */
+              result = { ok: true, balance: after, jackpot: jp1, jpepoch: (opt.jpPay > 0) ? ep0 + 1 : ep0,   /* P1/R9：返回实际世代 */
+                         skey: skey, settlement: skey ? { total: payout, t: now, jpPay: Math.floor(opt.jpPay || 0) } : undefined,
+                         txnId: id };
             };
           };
         }
         /* P1（R12）：免费转结算必须持有有效认领令牌（opt.claimTok）——同事务校验
            并标记 done：过期持有者（被别的页接管）tok 已失效 → claim_lost 拒绝。 */
         function claimGate() {
-          if (opt.claimTok == null) { afterNoKey(); return; }   /* 未带令牌（普通注/旧调用）：原路径 */
+          /* P1（R13）：免费转结算键（无注金 id + 有 roundKey）必须持有效令牌——fail-closed。
+             无令牌时：该序号已被某页认领 → claim_lost；无人认领 → claim_required。
+             普通注金交易（id 非空）/ 调试调用（无 roundKey）走原路径。 */
+          if (opt.claimTok == null) {
+            if (!id && roundKey) {
+              var ck0 = "bonus|" + roundKey;
+              settlements.get(ck0).onsuccess = function (ce0) {
+                var c0 = ce0.target.result;
+                result = { ok: false,
+                           already: (c0 && c0.type === "bonus_claim" && !c0.done) ? "claim_lost" : "claim_required",
+                           balance: bal };
+              };
+              return;
+            }
+            afterNoKey(); return;
+          }
           var ckey = "bonus|" + roundKey;
           settlements.get(ckey).onsuccess = function (ce) {
             var cur = ce.target.result;
@@ -865,6 +903,7 @@ window.CasinoCore = window.CasinoCore || {};
             if (cur && cur.type === "bonus_claim" && cur.tok === opt.claimTok) {
               cur.done = true;
               settlements.put(cur, ckey);
+              claimRec = { key: ckey, val: cur };   /* P2（R13）：供增量镜像写回 legacy 单键 */
             }
           };
         }

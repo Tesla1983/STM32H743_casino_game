@@ -1503,9 +1503,13 @@
         if (_rc && _rc.already === "claimed"){
           _restoreAbort = true;                       /* 另一页正在处理本转 */
         } else if (_rc && _rc.already === "settled"){
-          bonus.pending = null;
-          bonus.settledIdx = bonus.idx; bonus.idx = bonus.idx + 1;
+          /* P2（R13）：账本已结算（派彩成功但本地 paid/idx 未落盘）——用 pending.win/idx 补齐统计，
+             按 pending.idx 推进序号，绝不少计已入账的免费转派彩。 */
+          if (typeof bonus.pending.win === "number") bonus.paid = (bonus.paid || 0) + bonus.pending.win;
+          bonus.settledIdx = bonus.pending.idx;
+          bonus.idx = bonus.pending.idx + 1;
           bonus.left = Math.max(0, bonus.left);
+          bonus.pending = null;
           saveBonus();
           _restoreAbort = true;
         } else if (_rc && _rc.ok === true){
@@ -1564,11 +1568,17 @@
           /* epoch_stale：先同步权威池，再用原键只结算普通中奖部分（奖池金额不计入） */
           if ((_pw.jp || 0) > 0){ jackpot = (await wallet.jackpot()) || jackpot; }
           var _nw = _pw.win - (_pw.jp || 0);
-          if (_nw > 0){
-            var _r2 = await wallet.slotSettle(null, _nw, _pk + "#n", { jpPay: 0, jpBase: JACKPOT_BASE });
-            if (_r2 && _r2.ok === true){ credits = _r2.balance; if (typeof _r2.jpepoch === "number") bonus.epoch = _r2.jpepoch; }
-            else if (_r2 && _r2.already === "settled"){ credits = wallet.balance(); }
-            else { credits = await wallet.adjust(_nw, "FREESPIN_RECOVER"); }
+          /* P1（R13）：恢复重试同样必须携原令牌 + 原结算键，且不得用 adjust 绕过令牌 */
+          var _r2 = await wallet.slotSettle(null, _nw, _pk,
+                        { jpPay: 0, jpBase: JACKPOT_BASE,
+                          claimTok: (_pw.tok != null) ? _pw.tok : undefined,
+                          claimTab: wallet._tabId });
+          if (_r2 && _r2.ok === true){ credits = _r2.balance; if (typeof _r2.jpepoch === "number") bonus.epoch = _r2.jpepoch; }
+          else if (_r2 && _r2.already === "settled"){ credits = wallet.balance(); }
+          else {
+            /* 令牌失效/账本拒绝：保留 pending 交由持令牌方处理（不伪造成完成） */
+            if (typeof updateHUD === "function") updateHUD();
+            return;
           }
           bonus.pending = null;
           bonus.settledIdx = _pw.idx; bonus.idx = _pw.idx + 1;
@@ -3594,7 +3604,14 @@
 
   /* ---------------- 旋转动画 ---------------- */
   var _opSeq = 0;   /* P1（R12）：同页双击重入闸门——同步自增，await 后校验仍是最新 ops */
+  var _spinBusy = false;   /* P1（R13）：同步占用锁——首个 await（随机源/下注/认领）之前即生效 */
   async function doSpin(){
+    if (_spinBusy) return;
+    _spinBusy = true;
+    try { await doSpinInner(); }
+    finally { _spinBusy = false; }
+  }
+  async function doSpinInner(){
     if (spinning) return;
     var myOp = ++_opSeq;
     var isFree = freeSpinsLeft > 0;
@@ -3646,6 +3663,12 @@
       if (!_bt){
         shakeSpin();
         showNotEnoughDialog(betVal(), credits);
+        return;
+      }
+      if (myOp !== _opSeq){
+        /* P1（R13）：本注提交后已被更晚操作取代——已扣款必须原路退回（含奖池回滚），不启动旋转 */
+        var _rbc = await wallet.slotRefund(_bt.txn.id).catch(function(){ return null; });
+        if (_rbc){ credits = _rbc.balance; if (typeof _rbc.jackpot === "number"){ jackpot = _rbc.jackpot; renderJackpot(true); } }
         return;
       }
       spinTx = _bt.txn;
@@ -3828,15 +3851,31 @@
           /* 幂等命中：此前已入账过——只同步权威视图，不再累计派彩 */
           credits = wallet.balance();
           jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true);
+        } else if (_sf && _sf.already === "claim_lost"){
+          /* P1（R13）：认领令牌已失效（另一页接管本转）——不得结算普通奖金、不得清 pending、
+             不得推进序号；保留在途记录由持令牌页完成，本页只同步权威视图。 */
+          credits = wallet.balance();
+          jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true);
+          spinning = false; spinBtn.disabled = false;
+          if (typeof updateHUD === "function") updateHUD();
+          return;
         } else {
-          /* epoch_stale（另一标签页已认领同一世代）：同步权威池后，用**原结算键**只结算
-             普通中奖部分——未成功认领的奖池金额不计入普通派彩。 */
+          /* epoch_stale / claim_required（另一页认领同一世代）：同步权威池后，用**原令牌 + 原
+             结算键**只提交普通中奖部分——未成功认领的奖池金额不计入，绝不经 adjust 绕过令牌。 */
           if (jpPaid > 0){ jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true); }
-          if (normalWin > 0){
-            var _r2 = await wallet.slotSettle(null, normalWin, _bkey, { jpPay: 0, jpBase: JACKPOT_BASE });
-            if (_r2 && _r2.ok === true){ credits = _r2.balance; if (typeof _r2.jpepoch === "number" && bonus) bonus.epoch = _r2.jpepoch; }
-            else if (_r2 && _r2.already === "settled"){ credits = wallet.balance(); }
-            else { credits = await wallet.adjust(normalWin, "FREESPIN"); }
+          var _r2 = await wallet.slotSettle(null, normalWin, _bkey,
+                        { jpPay: 0, jpBase: JACKPOT_BASE,
+                          claimTok: (bonus && bonus.pending && bonus.pending.tok != null) ? bonus.pending.tok : undefined,
+                          claimTab: wallet._tabId });
+          if (_r2 && _r2.ok === true){ credits = _r2.balance; if (typeof _r2.jpepoch === "number" && bonus) bonus.epoch = _r2.jpepoch; }
+          else if (_r2 && _r2.already === "settled"){ credits = wallet.balance(); }
+          else {
+            /* 令牌亦失效或账本拒绝：保留 pending 待恢复（不伪造成已结算、不绕过令牌入账） */
+            credits = wallet.balance();
+            jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true);
+            spinning = false; spinBtn.disabled = false;
+            if (typeof updateHUD === "function") updateHUD();
+            return;
           }
         }
         /* 本转已完成（或已幂等入账/已降级结算）——推进序号、清在途、落盘 */

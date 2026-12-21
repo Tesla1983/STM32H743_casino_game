@@ -16,6 +16,38 @@ window.runIdbTests = async function () {
   }
   var CC = window.CasinoCore;
 
+  /* P1（R13）：免费转结算键（无注金 id + roundKey）必须持有效认领令牌（fail-closed）。
+     本测试页对「未显式给 claimTok」的免费转结算调用先自动走一次 claimBonusSpin（模拟真实
+     页面流程）；显式给 claimTok 或 __noClaim 的用例保持原样，用于专门的令牌语义断言。 */
+  (function () {
+    var _origSettle = CC.Wallet.prototype.slotSettle;
+    CC.Wallet.prototype.slotSettle = function (id, payout, roundKey, opt) {
+      opt = opt || {};
+      if (id == null && roundKey && opt.claimTok == null && !opt.__noClaim) {
+        var self = this;
+        var rk = String(roundKey), h = rk.lastIndexOf("#");
+        var bid = (h >= 0) ? rk.slice(0, h) : rk;
+        var idx = (h >= 0) ? rk.slice(h + 1) : "";
+        return this.ready.then(function () {
+          return self.claimBonusSpin(bid, idx);
+        }).then(function (c) {
+          if (c && c.ok === true) {
+            return _origSettle.call(self, id, payout, roundKey,
+              Object.assign({}, opt, { claimTok: c.tok, claimTab: self._tabId }));
+          }
+          if (c && c.already === "settled") {
+            return self.refresh().catch(function () {}).then(function () {
+              return { ok: false, already: "settled", balance: self.balance() };
+            });
+          }
+          return { ok: false, already: (c && c.already) || "claim_required", balance: self.balance() };
+        });
+      }
+      return _origSettle.call(this, id, payout, roundKey, opt);
+    };
+  })();
+
+
   /* 干净起点：删库 + 清 localStorage；从镜像播种 10000 / 卡 500 */
   await CC.IdbStore._resetForTest();
   localStorage.clear();

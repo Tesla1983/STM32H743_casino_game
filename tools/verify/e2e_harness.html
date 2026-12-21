@@ -29,8 +29,11 @@ window.E2E = {
     await w.ready;
     var st = await w.jackpotState();
     var paid = st.jackpot;
+    /* P1（R13）：免费转结算键必须持认领令牌——先认领再结算 */
+    var c = await w.claimBonusSpin("e2e-" + tag, "");
     var r = await w.slotSettle(null, paid, "e2e-" + tag,
-      { jpPay: paid, jpBase: 1250000, expectedEpoch: st.jpepoch });
+      { jpPay: paid, jpBase: 1250000, expectedEpoch: st.jpepoch,
+        claimTok: (c && c.ok === true) ? c.tok : undefined, claimTab: w._tabId });
     return { ok: r.ok, already: r.already || null, jp: st.jackpot, ep: st.jpepoch,
              resultEpoch: r.jpepoch, balance: w.balance() };
   },

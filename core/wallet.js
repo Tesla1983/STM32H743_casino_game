@@ -186,8 +186,36 @@ window.CasinoCore = window.CasinoCore || {};
         var stOut = {
           v: 2,
           credits: Math.max(0, Math.floor(snap.credits || 0)),
-          card: Math.max(0, Math.floor(snap.card || (curState && curState.card) || 0)),
+          /* P1（R13）：card 零值必须被当作真实余额——不能用 `||` 回退旧值 */
+          card: Math.max(0, Math.floor(
+                  (snap.card !== undefined && snap.card !== null) ? snap.card
+                  : (((curState && curState.card !== undefined && curState.card !== null)) ? curState.card : 0))),
           journal: (curState && Array.isArray(curState.journal)) ? curState.journal : [],
+          /* P1（R13）：在途 PENDING 交易镜像——降级到 legacy 后仍能 recover 退款并回滚奖池份额 */
+          pending: (function () {
+            var arr = (curState && Array.isArray(curState.pending)) ? curState.pending.slice() : [];
+            if (Array.isArray(snap.txns)) {
+              arr = snap.txns.filter(function (t) { return t && t.status === "PENDING"; });
+            } else if (snap.pendingOps) {
+              var ops = snap.pendingOps;
+              if (ops.remove && ops.remove.length) {
+                arr = arr.filter(function (t) { return ops.remove.indexOf(t.id) < 0; });
+              }
+              if (ops.upsert && ops.upsert.length) {
+                ops.upsert.forEach(function (t) {
+                  if (!t || !t.id) return;
+                  arr = arr.filter(function (x) { return x.id !== t.id; });
+                  if (t.status === "PENDING") {
+                    arr.push({ id: t.id, game: t.game, type: t.type, amount: t.amount,
+                               before: t.before, after: t.after, status: "PENDING", t: t.t,
+                               jpAdded: t.jpAdded, jpepoch: t.jpepoch });
+                  }
+                });
+              }
+              if (arr.length > 200) arr = arr.slice(-200);
+            }
+            return arr;
+          })(),
           settlements: (snap.settlements && typeof snap.settlements === "object")
                          ? snap.settlements : ((curState && curState.settlements) || {}),
           jackpot: (snap.jackpot != null) ? Math.max(0, Math.floor(snap.jackpot))
@@ -217,16 +245,22 @@ window.CasinoCore = window.CasinoCore || {};
       /* P1（R11）：资金操作结果带奖池/世代时同步镜像——降级时恢复到最近一次有效状态 */
       if (res.jackpot != null) m.jackpot = res.jackpot;
       if (res.jpepoch != null) m.jpepoch = res.jpepoch;
+      /* P1（R13）：在途交易镜像——下注 upsert / 结算·退款·恢复 remove */
+      if (res.txn && res.txn.id) m.pendingOps = { upsert: [res.txn] };
+      else if (res.txnId) m.pendingOps = { remove: [res.txnId] };
+      else if (Array.isArray(res.refundedIds) && res.refundedIds.length) m.pendingOps = { remove: res.refundedIds };
       self._mirrorFrom(m);
       self._touchHb();
       /* P2-D（R8）：广播统一携带奖池状态（广播只是刷新信号，IDB 是权威数据源） */
       notifyOthers(self.game, { credits: m.credits, card: (m.card != null) ? m.card : self.cardBalance(), seq: m.seq,
                                 jackpot: res.jackpot, jpepoch: res.jpepoch });
-      /* P1（R12）：settlements 镜像到单键状态（降级仍保幂等键） */
-      return self._store.listSettlements().then(function (ss) {
-        self._mirrorSettlementsToState(ss);
-        return res;
-      }).catch(function () { return res; });
+      /* P2（R13）：settlements **增量**镜像——只并入本次事务写出的条目，
+         不再每次全量 listSettlements（随局数增长成本失控）。 */
+      var inc = null;
+      if (res.claimRec && res.claimRec.key) { inc = inc || {}; inc[res.claimRec.key] = res.claimRec.val; }
+      if (res.skey && res.settlement) { inc = inc || {}; inc[res.skey] = res.settlement; }
+      if (inc) self._mirrorSettlementsToState(inc);
+      return Promise.resolve(res);
     }
     return this._store.snapshot().then(function (snap) {
       self._mirrorFrom(snap);
@@ -549,13 +583,13 @@ window.CasinoCore = window.CasinoCore || {};
         self._sync();
         var st = self._legacyEnsure();
         st.settlements = st.settlements || {};
-        var key = "bonus|" + bonusId + "#" + idx, now = Date.now();
+        var key = "bonus|" + bonusId + ((idx === "" || idx == null) ? "" : "#" + idx), now = Date.now();
         var ttl = Math.max(1000, +ttlMs || 15000);
         var cur = st.settlements[key];
         /* P1（R12）：done 永久有效——不论标签页/租约是否过期，都不能再认领 */
         if (cur && cur.type === "bonus_claim" && cur.done === true)
           return { ok: false, already: "settled", by: cur.tab };
-        if (cur && cur.type === "bonus_claim" && cur.tab !== self._tabId && now - (cur.t || 0) < ttl)
+        if (cur && cur.type === "bonus_claim" && cur.tab !== self._tabId && now - (cur.t || 0) < ((cur.ttl != null) ? cur.ttl : ttl))
           return { ok: false, already: "claimed", by: cur.tab };
         var tok = ((cur && typeof cur.tok === "number") ? cur.tok : 0) + 1;   /* P1/R12：fencing token */
         st.settlements[key] = { type: "bonus_claim", bonusId: bonusId, idx: idx,
@@ -574,7 +608,7 @@ window.CasinoCore = window.CasinoCore || {};
         self._sync();
         var st = self._legacyEnsure();
         st.settlements = st.settlements || {};
-        var key = "bonus|" + bonusId + "#" + idx, cur = st.settlements[key];
+        var key = "bonus|" + bonusId + ((idx === "" || idx == null) ? "" : "#" + idx), cur = st.settlements[key];
         if (!cur || cur.tab !== self._tabId) return { ok: false, already: "not_owner" };
         if (mode === "done") st.settlements[key] = { type: "bonus_claim", bonusId: bonusId, idx: idx,
                                                      tab: self._tabId, t: cur.t, done: true };
@@ -730,6 +764,15 @@ window.CasinoCore = window.CasinoCore || {};
     try { raw = JSON.parse(localStorage.getItem(STATE_KEY)); } catch (e) {}
     if (raw && raw.v === 2 && isFinite(raw.credits)) {
       this.journal = Array.isArray(raw.journal) ? raw.journal : [];
+      /* P1（R13）：IDB 镜像的在途 PENDING 交易并入 journal——降级后 recover 能退款 */
+      if (Array.isArray(raw.pending) && raw.pending.length) {
+        var _ids = {};
+        this.journal.forEach(function (t) { if (t && t.id) _ids[t.id] = 1; });
+        for (var _pi = 0; _pi < raw.pending.length; _pi++) {
+          var _pt = raw.pending[_pi];
+          if (_pt && _pt.id && !_ids[_pt.id]) this.journal.push(_pt);
+        }
+      }
       this._st = { credits: Math.max(0, Math.floor(raw.credits)), card: Math.max(0, Math.floor(raw.card || 0)), journal: this.journal,
                    settlements: (raw.settlements && typeof raw.settlements === "object") ? raw.settlements : {},
                    /* P1（R11）：单键无奖池时回退 IDB 镜像键（IDB→legacy 降级恢复） */
@@ -754,7 +797,8 @@ window.CasinoCore = window.CasinoCore || {};
      （页面初始化 / 其它实现直接读 slot_credits 等键仍工作）。 */
   Wallet.prototype._commitLegacy = function () {
     var st = this._legacyEnsure();
-    try { localStorage.setItem(STATE_KEY, JSON.stringify({ v: 2, credits: st.credits, card: st.card, journal: st.journal.slice(-JCAP), settlements: st.settlements || {}, jackpot: st.jackpot, jpepoch: Math.max(0, Math.floor(st.jpepoch || 0)) })); } catch (e) {}
+    try { localStorage.setItem(STATE_KEY, JSON.stringify({ v: 2, credits: st.credits, card: st.card, journal: st.journal.slice(-JCAP), settlements: st.settlements || {}, jackpot: st.jackpot, jpepoch: Math.max(0, Math.floor(st.jpepoch || 0)),
+      pending: (function () { var p = []; for (var i = 0; i < st.journal.length; i++) { var t = st.journal[i]; if (t && t.status === "PENDING") p.push(t); } return p.slice(-200); })() })); } catch (e) {}
     save(this.creditsKey, st.credits);
     save(this.cardKey, st.card);
     saveJournal(st.journal);
@@ -998,7 +1042,14 @@ window.CasinoCore = window.CasinoCore || {};
     st.settlements = st.settlements || {};
     opt = opt || {};
     var skey = roundKey ? (this.game + "|" + roundKey) : null;
-    /* P1（R12）：免费转结算须持有效认领令牌（claimTok）——过期/被接管即拒绝 */
+    /* P1（R12/R13）：免费转结算须持有效认领令牌（claimTok）——过期/被接管即拒绝；
+       无令牌 fail-closed：免费转结算键（无注金 id + roundKey）一律拒绝。 */
+    if (roundKey && !id && opt.claimTok == null) {
+      var anyClaim = st.settlements["bonus|" + roundKey];
+      return { ok: false,
+               already: (anyClaim && anyClaim.type === "bonus_claim" && !anyClaim.done) ? "claim_lost" : "claim_required",
+               balance: st.credits };
+    }
     var ckey = (roundKey && opt.claimTok != null) ? ("bonus|" + roundKey) : null;
     var ccur = ckey ? st.settlements[ckey] : null;
     if (ckey && (!ccur || ccur.type !== "bonus_claim" || ccur.tok !== opt.claimTok ||
