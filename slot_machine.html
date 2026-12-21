@@ -1508,9 +1508,15 @@
           var _rsRec = await wallet.roundSettlement(bonus.id + "#" + bonus.pending.idx);
           var _credRec = (_rsRec && typeof _rsRec.total === "number") ? _rsRec.total
                        : (typeof bonus.pending.win === "number" ? bonus.pending.win : 0);
+          /* P2（R15/R17）：崩溃在写全局统计前 → 按权威金额补一次（事件账本去重）；
+             统计写入成功后才累计 paid / 推进序号——失败保留 pending 重试，不虚增。 */
+          var _stOk1 = await applyWinStats(_credRec, bonus.id + "#" + bonus.pending.idx);
+          if (!_stOk1) {
+            saveBonus();
+            if (typeof updateHUD === "function") updateHUD();
+            return;
+          }
           bonus.paid = (bonus.paid || 0) + _credRec;
-          /* P2（R15）：崩溃在写全局统计前 → 这里按权威金额补齐一次（statSettledIdx 去重） */
-          applyWinStats(_credRec, bonus.id + "#" + bonus.pending.idx);   /* 事件账本去重（重复恢复只计一次） */
           bonus.statSettledIdx = bonus.pending.idx;
           bonus.settledIdx = bonus.pending.idx;
           bonus.idx = bonus.pending.idx + 1;
@@ -1553,18 +1559,19 @@
                           claimTab: wallet._tabId });
         /* P1-B（R8）：三态判定——拒绝（epoch_stale）绝不清 pending 当成功 */
         if (_pr && (_pr.ok === true || _pr.already === "settled")){
+          var _prCred = (_pr.ok === true) ? _pw.win
+                      : ((_pr.settlement && typeof _pr.settlement.total === "number") ? _pr.settlement.total : _pw.win);
+          /* P2-A（R17）：先写统计事件成功，再累计 paid/清 pending/推进（失败保留 pending 重试） */
+          var _stOk2 = await applyWinStats(_prCred, bonus.id + "#" + _pw.idx);
+          if (!_stOk2) {
+            saveBonus();
+            if (typeof updateHUD === "function") updateHUD();
+            return;
+          }
+          bonus.paid += _prCred;
+          bonus.statSettledIdx = _pw.idx;
           bonus.pending = null;
           bonus.settledIdx = _pw.idx; bonus.idx = _pw.idx + 1;
-          var _prCred;
-          if (_pr.ok === true){ _prCred = _pw.win; bonus.paid += _pw.win; }
-          else {
-            /* P2（R14）：已结算——按权威 settlement 金额补统计（不用 pending.win 以免含未派发奖池） */
-            _prCred = (_pr.settlement && typeof _pr.settlement.total === "number") ? _pr.settlement.total : _pw.win;
-            bonus.paid += _prCred;
-          }
-          /* P2（R15）：全局统计同样补齐一次（崩溃发生在统计写入前） */
-          applyWinStats(_prCred, bonus.id + "#" + _pw.idx);
-          bonus.statSettledIdx = _pw.idx;
           bonus.left = Math.max(0, bonus.left);   /* 该转已在减后计数中，不再归还 */
           if (_pr.ok === true){
             credits = _pr.balance;
@@ -1598,8 +1605,13 @@
           /* P2（R14）：重试成功只入账普通奖金 _nw；已幂等命中则取权威记录金额 */
           var _r2Cred = (_r2 && _r2.ok === true) ? _nw
                       : ((_r2.settlement && typeof _r2.settlement.total === "number") ? _r2.settlement.total : _nw);
+          var _stOk3 = await applyWinStats(_r2Cred, bonus.id + "#" + _pw.idx);
+          if (!_stOk3) {
+            saveBonus();
+            if (typeof updateHUD === "function") updateHUD();
+            return;
+          }
           bonus.paid += _r2Cred;
-          applyWinStats(_r2Cred, bonus.id + "#" + _pw.idx);
           bonus.statSettledIdx = _pw.idx;
           bonus.pending = null;
           bonus.settledIdx = _pw.idx; bonus.idx = _pw.idx + 1;
@@ -1617,6 +1629,18 @@
       if (typeof updateHUD === "function") updateHUD();
       setTimeout(function(){ if (freeSpinsLeft > 0 && !spinning) doSpin(); }, 600);
     }
+    /* P2-B（R17）：付费下注统计崩溃恢复**（无 bonus 时也运行）**——扫描最近已结算注单，
+       事件账本缺记录的按权威金额补计一次（eventId=注金交易 id，幂等）。 */
+    try {
+      var _rsList = await wallet.recentSettled(50);
+      for (var _ri = 0; _ri < (_rsList ? _rsList.length : 0); _ri++) {
+        var _rt = _rsList[_ri];
+        if (_rt && _rt.id && typeof _rt.amount === "number" && _rt.amount > 0) {
+          await applyWinStats(_rt.amount, _rt.id);
+        }
+      }
+      if (typeof updateHUD === "function") updateHUD();
+    } catch(e){}
   });
   // 下注档位也持久化（越界/脏数据回落默认），刷新后保持上次的线数/币数/面额
   var coinIdx = (function(){
@@ -2554,21 +2578,51 @@
   })();
   statWon = winLedger.won; statMaxWin = winLedger.maxwin;
   lsSave(LS_WON, statWon); lsSave(LS_MAXWIN, statMaxWin);   /* 兼容镜像与事件账本对齐 */
-  function applyWinStats(amount, eventId){
+  /* P2-A/B（R17）：异步事件账本——
+     · 用 navigator.locks 跨标签页串行（同源多页不互相覆盖），锁内**重读**最新账本再合并；
+     · 写入失败回滚内存并把 false 返回给调用方（调用方不得清 pending / 推进序号）；
+     · eventId 幂等：已计入返回 true（不重复累计）。
+     返回值：true=已计入或此前已计入；false=持久化失败。 */
+  async function applyWinStats(amount, eventId){
     amount = Math.max(0, Math.floor(amount || 0));
-    if (!(amount > 0)) return false;
-    if (eventId && winLedger.marks[eventId]){
-      statWon = winLedger.won; statMaxWin = winLedger.maxwin;   /* 已计入：不重复累计 */
-      return false;
+    if (!(amount > 0)) return true;
+    function op(){
+      try {
+        var o = JSON.parse(localStorage.getItem(LS_WINLEDGER));
+        if (o && typeof o.won === "number" && typeof o.maxwin === "number"){
+          o.marks = (o.marks && typeof o.marks === "object") ? o.marks : {};
+          winLedger = o;
+        }
+      } catch(e){}
+      if (eventId && winLedger.marks[eventId]){
+        statWon = winLedger.won; statMaxWin = winLedger.maxwin;
+        lsSave(LS_MAXWIN, statMaxWin); lsSave(LS_WON, statWon);
+        return true;   /* 已计入：幂等成功，不重复累计 */
+      }
+      var prevWon = winLedger.won, prevMax = winLedger.maxwin;
+      var next = { won: winLedger.won + amount, maxwin: Math.max(winLedger.maxwin, amount),
+                   marks: winLedger.marks };
+      if (eventId) next.marks[eventId] = amount;
+      try { localStorage.setItem(LS_WINLEDGER, JSON.stringify(next)); }
+      catch(e){
+        winLedger.won = prevWon; winLedger.maxwin = prevMax;
+        if (eventId) delete winLedger.marks[eventId];
+        if (typeof console !== "undefined" && console.warn) console.warn("[slot] 中奖事件账本写入失败:", e && e.name);
+        return false;
+      }
+      winLedger = next;
+      statWon = winLedger.won; statMaxWin = winLedger.maxwin;
+      lsSave(LS_MAXWIN, statMaxWin); lsSave(LS_WON, statWon);
+      return true;
     }
-    winLedger.won += amount;
-    if (amount > winLedger.maxwin) winLedger.maxwin = amount;
-    if (eventId) winLedger.marks[eventId] = amount;
-    try { localStorage.setItem(LS_WINLEDGER, JSON.stringify(winLedger)); } catch(e){}
-    statWon = winLedger.won; statMaxWin = winLedger.maxwin;
-    lsSave(LS_MAXWIN, statMaxWin); lsSave(LS_WON, statWon);
-    return true;
+    if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function") {
+      try {
+        return await navigator.locks.request("casino_winledger", { mode: "exclusive" }, function () { return op(); });
+      } catch(e){ /* 锁不可用：退化为单页内读改写（同页操作仍串行） */ }
+    }
+    return op();
   }
+  window.__applyWinStats = applyWinStats;   /* 测试钩子：跨页并发统计验证用 */
   var statLost   = Math.max(0, Math.floor(lsLoad(LS_LOST, 0)));     // 累计输分（＝累计投注额，免费转不计）
   var brokeFlag = (credits < 1);   // 加载时若已是破产状态（上次没点重新开始），本次不重复计数
   var peakEl  = document.getElementById("peakVal");
@@ -3956,11 +4010,19 @@
         if (bonus){
           /* P1（R11/R12）：认领 done 标记已由 slotSettle 同事务写入（令牌校验通过时）；
              此处只推进本地序号/派彩。 */
+          /* P2-A（R17）：先 await 事件账本写入成功，再累计 paid / 清 pending / 推进序号；
+             写入失败则保留 pending（下次恢复重试），不漏计、不虚增。 */
+          var _stOkN = true;
+          if (creditedWin > 0) _stOkN = await applyWinStats(creditedWin, bonus.id + "#" + bonus.idx);
+          if (!_stOkN) {
+            statsApplied = false;
+            spinning = false; spinBtn.disabled = false;
+            if (typeof updateHUD === "function") updateHUD();
+            return;   /* pending 保留，待下次刷新恢复 */
+          }
+          statsApplied = true;
           bonus.settledIdx = bonus.idx;
           bonus.paid += creditedWin;   /* P2/R14：按实际入账金额累计（被拒的奖池金额不计） */
-          /* P2-A（R16）：先写事件账本（单键原子）再清 pending——任何时刻崩溃都不漏计、不重复计 */
-          if (creditedWin > 0) applyWinStats(creditedWin, bonus.id + "#" + bonus.idx);
-          statsApplied = true;
           bonus.statSettledIdx = bonus.idx;
           bonus.idx = (bonus.idx || 0) + 1;
           bonus.pending = null;
@@ -3970,7 +4032,7 @@
         }
       }
       if (creditedWin > 0){
-        if (!statsApplied) applyWinStats(creditedWin, spinTx ? spinTx.id : null);
+        if (!statsApplied) await applyWinStats(creditedWin, spinTx ? spinTx.id : null);
         setWin(creditedWin);
         highlightLines(res.winLines);
         winMeter.classList.add("win");

@@ -424,6 +424,28 @@ window.CasinoCore = window.CasinoCore || {};
     });
   };
 
+  /* P2-B（R17）：最近已结算的注金交易（付费下注统计崩溃恢复用）——只返回有实际派彩的
+     SETTLED 交易；按 closedAt 倒序取 limit 条。 */
+  Store.prototype.listRecentSettled = function (game, limit) {
+    var self = this;
+    limit = Math.max(1, Math.floor(limit || 50));
+    return new Promise(function (resolve) {
+      var tx = self.db.transaction(["txns"], "readonly");
+      var out = [];
+      tx.objectStore("txns").openCursor(null, "prev").onsuccess = function (e) {
+        var cur = e.target.result;
+        if (!cur || out.length >= limit) { resolve(out); return; }
+        var t = cur.value;
+        if (t && t.status === "SETTLED" && typeof t.payout === "number" && t.payout > 0 &&
+            (!game || t.game === game)) {
+          out.push({ id: t.id, amount: t.payout, t: t.closedAt || t.t || 0 });
+        }
+        cur.continue();
+      };
+      tx.onerror = function () { resolve(out); };
+    });
+  };
+
   /* P2（R14）：读取单条整局结算记录（权威金额）——恢复时据此补齐统计，避免把未派发的
      奖池金额（pending.win 含 jp）误计入 bonus.paid。找不到返回 null。 */
   Store.prototype.getRoundSettlement = function (game, roundKey) {

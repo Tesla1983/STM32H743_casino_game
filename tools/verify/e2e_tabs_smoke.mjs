@@ -599,6 +599,106 @@ try {
     eff50a && s.won === 700 && s.maxwin === 700 && s.bonus && s.bonus.paid === 700,
     JSON.stringify({ won: s.won, maxwin: s.maxwin, paid: s.bonus && s.bonus.paid, pre: r50bpre && r50bpre.ledger }));
 
+  /* FI-57（R17）：中奖统计事件账本跨页并发——两个真实页面同时 applyWinStats，合计不丢失 */
+  log("FI-57");
+  const t57 = await fetch(`http://127.0.0.1:${DBG}/json/new?${encodeURIComponent(SLOT)}`, { method: "PUT" }).then(r => r.json());
+  const tabB57 = makeConn(t57.webSocketDebuggerUrl);
+  await tabB57.ready;
+  conns.push(tabB57);
+  await tabB57.send("Runtime.enable");
+  await tabB57.send("Page.enable");
+  await sleep(1200);
+  await page.evaluate(`localStorage.setItem("slot_winledger", JSON.stringify({ won: 100, maxwin: 100, marks: {} })); true`);
+  const p57a = page.evaluate(`(async function(){ return await window.__applyWinStats(50, "evA"); })()`);
+  const p57b = tabB57.evaluate(`(async function(){ return await window.__applyWinStats(80, "evB"); })()`);
+  const [r57a, r57b] = await Promise.all([p57a, p57b]);
+  const led57 = await page.evaluate(`JSON.parse(localStorage.getItem("slot_winledger")||"{}")`);
+  t("FI-57 跨页并发累计不丢事件（won=230、marks 含 evA/evB）",
+    r57a === true && r57b === true && led57 && led57.won === 230 &&
+    led57.marks && led57.marks.evA === 50 && led57.marks.evB === 80,
+    JSON.stringify({ a: r57a, b: r57b, led: led57 }));
+  await fetch(`http://127.0.0.1:${DBG}/json/close/${t57.id}`).catch(() => {});
+  try { tabB57.ws.close(); } catch {}
+  await sleep(300);
+
+  /* FI-58（R17）：统计事件账本写入失败 → 保留 pending（不推进序号/不清在途），恢复后补计一次 */
+  log("FI-58");
+  await navWait(HARNESS, "/tools/verify/e2e_harness.html");
+  const sc58 = await page.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(function(){var o=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(sessionStorage.getItem("blockWL")==="1"&&String(k)==="slot_winledger")throw new DOMException("QuotaExceededError");return o.apply(this,arguments);};})();`,
+  });
+  await page.evaluate(`(async function(){
+    await CasinoCore.IdbStore._resetForTest();
+    Object.keys(localStorage).forEach(function(k){ localStorage.removeItem(k); });
+    localStorage.setItem("slot_credits", "50000");
+    localStorage.setItem("slot_jackpot", "1250000");
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    await w.setTo(50000, "E2E");
+    await w.setJackpot(1250000);
+    localStorage.setItem("slot_seed_done", "1");
+    localStorage.setItem("slot_bonus", JSON.stringify({ v: 1, id: "fbfi58", left: 0, lines: 9, coin: 1, denom: 1,
+      idx: 4, settledIdx: 3, paid: 0, pending: { idx: 4, win: 500, jp: 0 } }));
+    localStorage.removeItem("slot_winledger");
+    localStorage.removeItem("slot_won"); localStorage.removeItem("slot_maxwin");
+    localStorage.removeItem("slot_hb_slot");
+    return true;
+  })()`);
+  const r58pre = await page.evaluate(`(async function(){
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    var c = await w.claimBonusSpin("fbfi58", 4);
+    var r = await w.slotSettle(null, 500, "fbfi58#4",
+      { jpPay: 0, jpBase: 1250000, claimTok: c.tok, claimTab: w._tabId });
+    sessionStorage.setItem("blockWL", "1");
+    return { ok: r.ok, bal: w.balance() };
+  })()`);
+  await navWait(SLOT, "/slot_machine.html");
+  await sleep(1700);
+  s = await readState();
+  t("FI-58a 统计账本写入失败 → 保留 pending、paid 不虚增（待恢复重试）",
+    r58pre && r58pre.ok === true && s.credits === 50500 && s.bonus &&
+    s.bonus.pending !== null && s.bonus.paid === 0 && s.won === 0,
+    JSON.stringify({ credits: s.credits, pending: s.bonus && s.bonus.pending, paid: s.bonus && s.bonus.paid, won: s.won }));
+  await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: sc58.identifier }).catch(() => {});
+  await page.evaluate(`sessionStorage.removeItem("blockWL"); true`);
+  await page.send("Page.reload", { ignoreCache: true });
+  await sleep(1700);
+  s = await readState();
+  t("FI-58b 解除阻塞后恢复：补计 500 一次、pending 清、paid=500",
+    s.bonus && s.bonus.pending === null && s.bonus.paid === 500 && s.won === 500 && s.maxwin === 500,
+    JSON.stringify({ pending: s.bonus && s.bonus.pending, paid: s.bonus && s.bonus.paid, won: s.won }));
+
+  /* FI-59（R17）：付费下注统计崩溃恢复——账本已结算、统计未写 → 启动扫描补计一次；再刷新不重复 */
+  log("FI-59");
+  await navWait(HARNESS, "/tools/verify/e2e_harness.html");
+  const r59pre = await page.evaluate(`(async function(){
+    await CasinoCore.IdbStore._resetForTest();
+    Object.keys(localStorage).forEach(function(k){ localStorage.removeItem(k); });
+    localStorage.setItem("slot_credits", "50000");
+    localStorage.setItem("slot_jackpot", "1250000");
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    await w.setTo(50000, "E2E");
+    await w.setJackpot(1250000);
+    localStorage.setItem("slot_seed_done", "1");
+    localStorage.removeItem("slot_winledger");
+    localStorage.removeItem("slot_won"); localStorage.removeItem("slot_maxwin");
+    localStorage.removeItem("slot_hb_slot");
+    var tx = await w.bet(1000);
+    await w.settle(tx, 1500);   /* 付费注单已结算，但统计事件未写 */
+    return { tid: tx.id, bal: w.balance(), ledger: localStorage.getItem("slot_winledger") };
+  })()`);
+  await navWait(SLOT, "/slot_machine.html");
+  await sleep(1700);
+  s = await readState();
+  t("FI-59a 付费下注统计崩溃恢复：启动扫描补计 1500 一次",
+    r59pre && r59pre.bal === 50500 && r59pre.ledger === null &&
+    s.credits === 50500 && s.won === 1500 && s.maxwin === 1500,
+    JSON.stringify({ credits: s.credits, won: s.won, maxwin: s.maxwin, pre: r59pre && r59pre.ledger }));
+  await page.send("Page.reload", { ignoreCache: true });
+  await sleep(1500);
+  s = await readState();
+  t("FI-59b 再刷新不重复计：won 仍 1500", s.won === 1500 && s.maxwin === 1500,
+    JSON.stringify({ won: s.won, maxwin: s.maxwin }));
+
   /* FI-24：__jackpot.payout 认领失败（epoch_stale）时不得通过 adjust 派发整池 */
   log("FI-24");
   await page.send("Page.navigate", { url: SLOT });

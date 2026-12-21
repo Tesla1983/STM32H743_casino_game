@@ -1123,6 +1123,137 @@ window.runFaultTests = async function () {
       JSON.stringify({ a: r52a && r52a.ok, b: r52b && { ok: r52b.ok, already: r52b.already } }));
   }
 
+  /* ================= FI-53/54/55/56/59a（R17）：提交失败回滚 / API 失败语义 / 锁 fail-closed / 镜像失败 / 统计恢复扫描 ================= */
+
+  /* FI-53 legacy：settlement 独立键已写但 STATE_KEY 写失败 → 必须回滚独立键，重试同键仍能真正入账一次 */
+  await reset();
+  {
+    localStorage.clear();
+    localStorage.setItem("slot_wallet_state", JSON.stringify({
+      v: 2, credits: 10000, card: 0, journal: [], settlements: {}, jackpot: JP_BASE, jpepoch: 1 }));
+    localStorage.setItem("slot_credits", "10000");
+    localStorage.setItem("slot_seed_done", "1");
+    var origOpen53 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w53 = new CC.Wallet("slot"); await w53.ready;
+    CC.IdbStore.open = origOpen53;
+    var origSet53 = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k) === "slot_wallet_state") throw new DOMException("QuotaExceededError");
+      return origSet53.apply(this, arguments);
+    };
+    var r53 = await w53.adjustOnce("fi53-round", 500, "LEGACY_SETTLE");
+    Storage.prototype.setItem = origSet53;
+    var skey53 = localStorage.getItem("slot_settle_" + encodeURIComponent("slot|fi53-round"));
+    t("FI-53a STATE_KEY 写失败 → settlement 独立键已回滚、余额不变（10000）",
+      r53 === 10000 && skey53 === null && w53.balance() === 10000,
+      JSON.stringify({ r: r53, skey: skey53 }));
+    var r53b = await w53.adjustOnce("fi53-round", 500, "LEGACY_SETTLE");
+    t("FI-53b 恢复后重试同一结算键真正入账一次（余额 10500，非假 settled）",
+      r53b === 10500 && w53.balance() === 10500, JSON.stringify({ r: r53b, bal: w53.balance() }));
+  }
+
+  /* FI-54 其余 legacy 资金接口提交失败语义：closeRound / transferCard / setJackpot */
+  await reset();
+  {
+    localStorage.clear();
+    localStorage.setItem("slot_wallet_state", JSON.stringify({
+      v: 2, credits: 10000, card: 100, journal: [], settlements: {}, jackpot: JP_BASE, jpepoch: 1 }));
+    localStorage.setItem("slot_credits", "10000");
+    localStorage.setItem("slot_card", "100");
+    localStorage.setItem("slot_seed_done", "1");
+    var origOpen54 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w54 = new CC.Wallet("slot"); await w54.ready;
+    CC.IdbStore.open = origOpen54;
+    var t54 = await w54.bet(100);
+    var origSet54 = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k) === "slot_wallet_state") throw new DOMException("QuotaExceededError");
+      return origSet54.apply(this, arguments);
+    };
+    var rc54 = await w54.closeRound([t54.id], 300, "fi54-r");
+    Storage.prototype.setItem = origSet54;
+    t("FI-54a legacy closeRound 提交失败 → 返回持久化余额（9900，非 10200）且不建 settlement",
+      rc54 === 9900 && w54.balance() === 9900 &&
+      localStorage.getItem("slot_settle_" + encodeURIComponent("slot|fi54-r")) === null,
+      JSON.stringify({ rc: rc54, bal: w54.balance() }));
+  }
+  await reset();
+  {
+    localStorage.clear();
+    localStorage.setItem("slot_wallet_state", JSON.stringify({
+      v: 2, credits: 10000, card: 100, journal: [], settlements: {}, jackpot: JP_BASE, jpepoch: 1 }));
+    localStorage.setItem("slot_credits", "10000");
+    localStorage.setItem("slot_card", "100");
+    localStorage.setItem("slot_seed_done", "1");
+    var origOpen54b = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w54b = new CC.Wallet("slot"); await w54b.ready;
+    CC.IdbStore.open = origOpen54b;
+    var origSet54b = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k) === "slot_wallet_state") throw new DOMException("QuotaExceededError");
+      return origSet54b.apply(this, arguments);
+    };
+    var tc54 = await w54b.transferCard("in", 50);
+    var sj54err = null;
+    try { await w54b.setJackpot(JP_BASE + 1); } catch (e) { sj54err = e; }
+    Storage.prototype.setItem = origSet54b;
+    t("FI-54b legacy transferCard 提交失败 → ok:false；setJackpot 提交失败 → reject",
+      tc54 && tc54.ok === false && tc54.already === "persist_failed" && !!sj54err,
+      JSON.stringify({ tc: tc54, sjErr: !!sj54err }));
+  }
+
+  /* FI-55 无 Web Locks → 认领 fail-closed lock_failed（不落入伪锁） */
+  await reset();
+  {
+    var w55 = new CC.Wallet("slot"); await w55.ready;
+    await w55.setTo(50000, "TOPUP");
+    var _locksDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, "locks");
+    var _locksVal = navigator.locks;
+    var _noLockOk = true;
+    try { Object.defineProperty(navigator, "locks", { value: undefined, configurable: true }); } catch (e) { _noLockOk = false; }
+    var c55 = null;
+    if (_noLockOk) c55 = await w55.claimBonusSpin("fi55", "0");
+    try { if (_noLockOk) Object.defineProperty(navigator, "locks", { value: _locksVal, configurable: true }); } catch (e) {}
+    t("FI-55 无 Web Locks → 认领返回 lock_failed 且不写任何认领记录",
+      _noLockOk ? (c55 && c55.ok === false && c55.already === "lock_failed" &&
+        !localStorage.getItem("slot_settle_" + encodeURIComponent("bonus|fi55#0"))) : "no-locks-shim-unavailable",
+      JSON.stringify({ shim: _noLockOk, c: c55 }));
+  }
+
+  /* FI-56 IDB 认领镜像写失败 → 释放 IDB 认领并 fail-closed；恢复后可重新认领 */
+  await reset();
+  {
+    var w56 = new CC.Wallet("slot"); await w56.ready;
+    await w56.setTo(50000, "TOPUP");
+    var origSet56 = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k).indexOf("slot_settle_") === 0) throw new DOMException("QuotaExceededError");
+      return origSet56.apply(this, arguments);
+    };
+    var c56 = await w56.claimBonusSpin("fi56", "0");
+    Storage.prototype.setItem = origSet56;
+    var c56b = await w56.claimBonusSpin("fi56", "0");
+    t("FI-56 IDB 认领镜像写失败 → mirror_failed 且已释放认领（重试成功）",
+      c56 && c56.ok === false && c56.already === "mirror_failed" && c56b && c56b.ok === true,
+      JSON.stringify({ a: c56 && { ok: c56.ok, already: c56.already }, b: c56b && c56b.ok }));
+  }
+
+  /* FI-59a recentSettled：返回已结算注单（付费统计恢复扫描数据源） */
+  await reset();
+  {
+    var w59 = new CC.Wallet("slot"); await w59.ready;
+    await w59.setTo(50000, "TOPUP");
+    var t59 = await w59.bet(1000);
+    await w59.settle(t59, 1500);
+    var rs59 = await w59.recentSettled(10);
+    t("FI-59a recentSettled 返回已结算注单金额（1500）",
+      rs59 && rs59.length >= 1 && rs59[0].id === t59.id && rs59[0].amount === 1500,
+      JSON.stringify(rs59));
+  }
+
   unpatchAll();
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");
