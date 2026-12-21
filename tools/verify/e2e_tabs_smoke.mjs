@@ -503,14 +503,18 @@ try {
   t("FI-27 双页面同时认领同一免费转序号 → 仅一个取得认领权",
     won === 1 && [c1, c2].some(r => r.ok === false && r.already === "claimed"),
     JSON.stringify([c1, c2]));
-  /* done 后不可再认领 */
-  await first.evaluate(`(async function(){
+  /* done 后不可再认领。注意：并发认领的胜者可能是任一页（CI 调度下曾出现 third 胜出），
+     必须在胜者上下文结束认领——否则 finish 因 tabId 不符被拒，账本未结算，第三页再次认领
+     就是合法行为（测试侧竞态，非产品缺陷）。 */
+  const winnerConn = (c1 && c1.ok === true) ? first : third;
+  const fin = await winnerConn.evaluate(`(async function(){
     var w=new CasinoCore.Wallet("slot"); await w.ready;
     return await w.finishBonusSpin("fbfi27", 3, "done");
   })()`);
   const c3 = await third.evaluate(claimExpr);
   t("FI-27b 已结算序号永久不可再认领（防重复抽取）",
-    c3 && c3.ok === false && c3.already === "settled", JSON.stringify(c3));
+    fin && fin.ok === true && c3 && c3.ok === false && c3.already === "settled",
+    JSON.stringify({ fin: fin, c3: c3 }));
   await fetch(`http://127.0.0.1:${DBG}/json/close/${t3.id}`).catch(() => {});
   try { third.ws.close(); } catch {}
   await sleep(300);
