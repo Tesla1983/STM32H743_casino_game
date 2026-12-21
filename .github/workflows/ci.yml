@@ -15,15 +15,15 @@ jobs:
         with:
           node-version: 22
       - name: casino core 单测（ByteQueue/random/wallet/sicbo）
-        run: node tools/verify/core.test.js
+        run: bash tools/verify/ci_runner.sh "casino core 单测" node tools/verify/core.test.js
       - name: 21 点引擎单测
-        run: node tools/verify/bj_engine.test.js
+        run: bash tools/verify/ci_runner.sh "21 点引擎单测" node tools/verify/bj_engine.test.js
       - name: 百家乐引擎单测
-        run: node tools/verify/baccarat_engine.test.js
+        run: bash tools/verify/ci_runner.sh "百家乐引擎单测" node tools/verify/baccarat_engine.test.js
       - name: 五游戏公平性理论模型（蒙特卡洛 vs 解析理论，含老虎机完整免费转链 RTP）
-        run: node tools/verify/fairness.test.js
+        run: bash tools/verify/ci_runner.sh "公平性理论模型" node tools/verify/fairness.test.js
       - name: 五页 JS 语法 + 引擎/核心模块（含 slot_round_engine）
-        run: python3 tools/verify/js_syntax_check.py
+        run: bash tools/verify/ci_runner.sh "五页 JS 语法" python3 tools/verify/js_syntax_check.py
       - name: 浏览器冒烟（五页加载 + 骰宝钱包闭环，Chrome headless）
         run: |
           python3 -m http.server 8790 --bind 127.0.0.1 >/dev/null 2>&1 &
@@ -38,12 +38,14 @@ jobs:
           "$BIN" --version || true
           test -n "$BIN"
           export BROWSER_BIN="$BIN"
-          node tools/verify/pages_load_smoke.mjs
-          node tools/verify/dice_browser_smoke.mjs
-          node tools/verify/wallet_idb_smoke.mjs
-          node tools/verify/fault_injection_smoke.mjs
-          node tools/verify/e2e_tabs_smoke.mjs
-          node tools/verify/capacity_stress_smoke.mjs
+          rc=0
+          bash tools/verify/ci_runner.sh "五页加载" node tools/verify/pages_load_smoke.mjs || rc=1
+          bash tools/verify/ci_runner.sh "骰宝钱包闭环" node tools/verify/dice_browser_smoke.mjs || rc=1
+          bash tools/verify/ci_runner.sh "钱包 IDB" node tools/verify/wallet_idb_smoke.mjs || rc=1
+          bash tools/verify/ci_runner.sh "故障注入" node tools/verify/fault_injection_smoke.mjs || rc=1
+          bash tools/verify/ci_runner.sh "端到端页签" node tools/verify/e2e_tabs_smoke.mjs || rc=1
+          bash tools/verify/ci_runner.sh "容量压测" node tools/verify/capacity_stress_smoke.mjs || rc=1
+          exit $rc
 
   python-tests:
     name: Python 语法与审计自证
