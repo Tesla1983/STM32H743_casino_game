@@ -1681,6 +1681,8 @@
       }
       if (typeof updateHUD === "function") updateHUD();
     } catch(e){}
+    /* P2（R23）：启动时按阈值对统计 marks 做一次分段压缩（异步、失败忽略） */
+    try { if (typeof compactWinLedger === "function") compactWinLedger().catch(function(){}); } catch(eC){}
   });
   // 下注档位也持久化（越界/脏数据回落默认），刷新后保持上次的线数/币数/面额
   var coinIdx = (function(){
@@ -2606,6 +2608,53 @@
      幂等标识 eventId（bonusId#idx / 注金交易 id）保证正常派奖与崩溃恢复重复调用只计一次。
      slot_won / slot_maxwin 仅作兼容镜像（HUD/旧读取方）。 */
   var LS_WINLEDGER = "slot_winledger";
+  /* P2（R23）：容量治理第三阶段——统计幂等 marks 分段压缩：
+     · 热 marks 只保留最近 WIN_HOT_MAX 条；
+     · 更老的 marks 迁入紧凑段数组 slot_winledger_seg_<n>（只存 eventId，不存金额），
+       段数最多 WIN_SEG_MAX 段，最老段滚动淘汰；
+     · 待处理队列中的 eventId（wallet winEvents / legacy slot_winq_* / 免费转 pending）
+       始终钉在热 marks 中，绝不归档/淘汰，保证重放幂等。 */
+  var WIN_HOT_MAX = 500, WIN_SEG_SIZE = 500, WIN_SEG_MAX = 4;
+  var WIN_SEG_PREFIX = "slot_winledger_seg_";
+  function _winSegKeys(){
+    var out = [];
+    try {
+      for (var i = 0; i < localStorage.length; i++){
+        var k = localStorage.key(i);
+        if (k && k.indexOf(WIN_SEG_PREFIX) === 0) out.push(k);
+      }
+    } catch(e){}
+    out.sort(function(a,b){
+      return (parseInt(a.slice(WIN_SEG_PREFIX.length), 10) || 0) - (parseInt(b.slice(WIN_SEG_PREFIX.length), 10) || 0);
+    });
+    return out;
+  }
+  function _winMarkArchived(id){
+    if (!id) return false;
+    var keys = _winSegKeys();
+    for (var i = 0; i < keys.length; i++){
+      try {
+        var a = JSON.parse(localStorage.getItem(keys[i]));
+        if (Array.isArray(a) && a.indexOf(id) >= 0) return true;
+      } catch(e){}
+    }
+    return false;
+  }
+  async function _winPendingEventIds(){
+    var ids = {};
+    try {
+      var evs = await wallet.listWinEvents(0);
+      (evs || []).forEach(function(ev){ if (ev && ev.id) ids[String(ev.id)] = 1; });
+    } catch(e){}
+    try {
+      var b = bonus || loadBonus();
+      if (b && b.id != null){
+        if (b.pending && b.pending.idx != null) ids[b.id + "#" + b.pending.idx] = 1;
+        if (b.idx != null) ids[b.id + "#" + b.idx] = 1;
+      }
+    } catch(e2){}
+    return ids;
+  }
   var winLedger = (function(){
     try {
       var o = JSON.parse(localStorage.getItem(LS_WINLEDGER));
@@ -2618,10 +2667,94 @@
   })();
   statWon = winLedger.won; statMaxWin = winLedger.maxwin;
   lsSave(LS_WON, statWon); lsSave(LS_MAXWIN, statMaxWin);   /* 兼容镜像与事件账本对齐 */
-  /* P2-A/B（R17）：异步事件账本——
-     · 用 navigator.locks 跨标签页串行（同源多页不互相覆盖），锁内**重读**最新账本再合并；
-     · 写入失败回滚内存并把 false 返回给调用方（调用方不得清 pending / 推进序号）；
-     · eventId 幂等：已计入返回 true（不重复累计）。
+  /* P2（R23）：marks 分段压缩（与统计写入共用 casino_winledger 锁，跨页串行）。
+     opts 可覆盖阈值（测试用）；无 Web Locks 时 fail-closed 返回 ok:false，不改账本。 */
+  async function compactWinLedger(opts){
+    opts = opts || {};
+    var hotMax = Math.max(1, Math.floor(opts.hotMax != null ? opts.hotMax : WIN_HOT_MAX));
+    var segSize = Math.max(1, Math.floor(opts.segSize != null ? opts.segSize : WIN_SEG_SIZE));
+    var segMax = Math.max(0, Math.floor(opts.segMax != null ? opts.segMax : WIN_SEG_MAX));
+    if (typeof navigator === "undefined" || !navigator.locks || typeof navigator.locks.request !== "function") {
+      if (typeof console !== "undefined" && console.warn) console.warn("[slot] Web Locks 不可用，拒绝无锁压缩统计账本");
+      return { ok: false, already: "lock_failed", hot: 0, archived: 0, dropped: 0, segments: 0 };
+    }
+    var pinned = await _winPendingEventIds();
+    try {
+      return await navigator.locks.request("casino_winledger", { mode: "exclusive" }, function(){
+        try {
+          var raw = null;
+          try { raw = JSON.parse(localStorage.getItem(LS_WINLEDGER)); } catch(e0){}
+          if (!raw || typeof raw.won !== "number" || typeof raw.maxwin !== "number")
+            return { ok: true, hot: 0, archived: 0, dropped: 0, segments: 0, noop: true };
+          var marks = (raw.marks && typeof raw.marks === "object") ? raw.marks : {};
+          var keys = Object.keys(marks);
+          var hot = {}, unpinned = [];
+          for (var i = 0; i < keys.length; i++){
+            var k = keys[i];
+            if (pinned[k]) hot[k] = marks[k];
+            else unpinned.push(k);
+          }
+          var keepStart = Math.max(0, unpinned.length - hotMax);
+          var toArchive = unpinned.slice(0, keepStart);
+          for (var j = keepStart; j < unpinned.length; j++) hot[unpinned[j]] = marks[unpinned[j]];
+          var segs = [];
+          _winSegKeys().forEach(function(sk){
+            try {
+              var a = JSON.parse(localStorage.getItem(sk));
+              if (Array.isArray(a)) segs.push(a);
+            } catch(eS){}
+          });
+          for (var t = 0; t < toArchive.length; t++){
+            if (!segs.length || segs[segs.length - 1].length >= segSize) segs.push([]);
+            segs[segs.length - 1].push(toArchive[t]);
+          }
+          var dropped = 0;
+          while (segs.length > segMax){ var oldSeg = segs.shift(); dropped += oldSeg.length; }
+          var touched = {};
+          function setKey(key, val){
+            if (!(key in touched)) { try { touched[key] = localStorage.getItem(key); } catch(eT){ touched[key] = null; } }
+            localStorage.setItem(key, val);
+          }
+          try {
+            for (var s = 0; s < segs.length; s++) setKey(WIN_SEG_PREFIX + s, JSON.stringify(segs[s]));
+            var ledgerNext = { won: raw.won, maxwin: raw.maxwin, marks: hot };
+            setKey(LS_WINLEDGER, JSON.stringify(ledgerNext));
+            var keepSegKeys = {};
+            for (var s2 = 0; s2 < segs.length; s2++) keepSegKeys[WIN_SEG_PREFIX + s2] = 1;
+            _winSegKeys().forEach(function(sk2){
+              if (!keepSegKeys[sk2]){
+                if (!(sk2 in touched)) { try { touched[sk2] = localStorage.getItem(sk2); } catch(eT2){ touched[sk2] = null; } }
+                localStorage.removeItem(sk2);
+              }
+            });
+            winLedger = ledgerNext;
+            statWon = winLedger.won; statMaxWin = winLedger.maxwin;
+            lsSave(LS_MAXWIN, statMaxWin); lsSave(LS_WON, statWon);
+          } catch(eW){
+            for (var tk in touched){
+              try {
+                if (touched[tk] === null) localStorage.removeItem(tk);
+                else localStorage.setItem(tk, touched[tk]);
+              } catch(eR){}
+            }
+            if (typeof console !== "undefined" && console.warn) console.warn("[slot] 统计 marks 压缩写入失败:", eW && eW.name);
+            return { ok: false, already: "persist_failed", hot: 0, archived: 0, dropped: 0, segments: 0 };
+          }
+          var archivedCount = 0;
+          for (var ai = 0; ai < segs.length; ai++) archivedCount += segs[ai].length;
+          return { ok: true, hot: Object.keys(hot).length, archived: archivedCount, dropped: dropped, segments: segs.length };
+        } catch(e){
+          return { ok: false, already: "error", hot: 0, archived: 0, dropped: 0, segments: 0 };
+        }
+      });
+    } catch(e){
+      return { ok: false, already: "lock_failed", hot: 0, archived: 0, dropped: 0, segments: 0 };
+    }
+  }
+  /* P2-A/B（R17/R23）：异步事件账本——
+     · 用 navigator.locks 跨页串行，锁内重读最新账本再合并；
+     · eventId 幂等同时查热 marks 与压缩段，已计入返回 true；
+     · 写入失败回滚内存并返回 false；热 marks 超阈值后异步触发分段压缩。
      返回值：true=已计入或此前已计入；false=持久化失败。 */
   async function applyWinStats(amount, eventId){
     amount = Math.max(0, Math.floor(amount || 0));
@@ -2634,10 +2767,10 @@
           winLedger = o;
         }
       } catch(e){}
-      if (eventId && winLedger.marks[eventId]){
+      if (eventId && (Object.prototype.hasOwnProperty.call(winLedger.marks, eventId) || _winMarkArchived(eventId))){
         statWon = winLedger.won; statMaxWin = winLedger.maxwin;
         lsSave(LS_MAXWIN, statMaxWin); lsSave(LS_WON, statWon);
-        return true;   /* 已计入：幂等成功，不重复累计 */
+        return true;   /* 已计入（热 marks 或压缩段）：幂等成功，不重复累计 */
       }
       var prevWon = winLedger.won, prevMax = winLedger.maxwin;
       var next = { won: winLedger.won + amount, maxwin: Math.max(winLedger.maxwin, amount),
@@ -2660,14 +2793,22 @@
       if (typeof console !== "undefined" && console.warn) console.warn("[slot] Web Locks 不可用，拒绝无锁更新统计账本");
       return false;
     }
+    var res = false;
     try {
-      return await navigator.locks.request("casino_winledger", { mode: "exclusive" }, function () { return op(); });
+      res = await navigator.locks.request("casino_winledger", { mode: "exclusive" }, function () { return op(); });
     } catch(e){
       if (typeof console !== "undefined" && console.warn) console.warn("[slot] 统计账本锁请求失败:", e && e.name);
       return false;
     }
+    /* 热 marks 超过阈值：异步触发分段压缩（同一把锁串行，不阻塞本次统计写入） */
+    if (res === true && winLedger && winLedger.marks &&
+        Object.keys(winLedger.marks).length > WIN_HOT_MAX + 50) {
+      try { compactWinLedger().catch(function(){}); } catch(eC){}
+    }
+    return res;
   }
   window.__applyWinStats = applyWinStats;   /* 测试钩子：跨页并发统计验证用 */
+  window.__compactWinLedger = compactWinLedger;   /* 测试钩子：分段压缩验证用 */
   var statLost   = Math.max(0, Math.floor(lsLoad(LS_LOST, 0)));     // 累计输分（＝累计投注额，免费转不计）
   var brokeFlag = (credits < 1);   // 加载时若已是破产状态（上次没点重新开始），本次不重复计数
   var peakEl  = document.getElementById("peakVal");
