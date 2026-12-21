@@ -1496,7 +1496,9 @@
     } catch(e){}
   }
   var wallet = new CasinoCore.Wallet("slot", { seed: credits });
-  wallet.ready.then(function () {
+  /* R30+（测试可观测性）：启动链存为 promise，末尾暴露 window.__slotBoot 供端到端冒烟等待
+     「恢复 + 补计」真正完成，不再依赖固定 sleep（慢机器上固定等待会过早断言）。 */
+  var __slotBoot = wallet.ready.then(function () {
     credits = wallet.balance();
     if (typeof cardBalance === "number") cardBalance = wallet.cardBalance();
     if (typeof updateHUD === "function") updateHUD();
@@ -1685,6 +1687,9 @@
     /* P2（R23）：启动时按阈值对统计 marks 做一次分段压缩（异步、失败忽略） */
     try { if (typeof compactWinLedger === "function") compactWinLedger().catch(function(){}); } catch(eC){}
   });
+  /* R30+：启动链完成信号（成功/失败都 resolve 成字符串，导航等待方不会挂死；不改变任何业务分支） */
+  window.__slotBoot = __slotBoot.then(function () { return "ok"; },
+    function (e) { return "err:" + ((e && e.message) || e); });
   // 下注档位也持久化（越界/脏数据回落默认），刷新后保持上次的线数/币数/面额
   var coinIdx = (function(){
     var v = lsLoad("slot_coinIdx", 0);

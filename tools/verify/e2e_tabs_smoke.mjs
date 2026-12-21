@@ -26,6 +26,7 @@ if (edge.stderr) edge.stderr.on("data", d => { if (errBuf.length < 4000) errBuf 
 function makeConn(wsUrl) {
   let id = 0;
   const pending = new Map();
+  const handlers = new Map();          /* CDP 事件监听: method -> [fn] (导航/刷新后的 load 屏障用) */
   const ws = new WebSocket(wsUrl);
   const ready = new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
   ws.onmessage = ev => {
@@ -34,8 +35,27 @@ function makeConn(wsUrl) {
       const { resolve, reject } = pending.get(msg.id);
       pending.delete(msg.id);
       msg.error ? reject(new Error(JSON.stringify(msg.error))) : resolve(msg.result);
+    } else if (msg.method && handlers.has(msg.method)) {
+      const arr = handlers.get(msg.method);
+      handlers.delete(msg.method);
+      for (const fn of arr) { try { fn(msg.params || {}); } catch (e) {} }
     }
   };
+  /* 等下一个 CDP 事件（如 Page.loadEventFired）；超时返回 false，不挂死 */
+  const once = (method, timeoutMs = 15000) => new Promise(res => {
+    const arr = handlers.get(method) || [];
+    let done = false;
+    const wrap = () => { if (done) return; done = true; res(true); };
+    arr.push(wrap);
+    handlers.set(method, arr);
+    setTimeout(() => {
+      if (done) return;
+      done = true;
+      const rest = (handlers.get(method) || []).filter(f => f !== wrap);
+      if (rest.length) handlers.set(method, rest); else handlers.delete(method);
+      res(false);
+    }, timeoutMs);
+  });
   const send = (method, params = {}) => new Promise((resolve, reject) => {
     const mid = ++id;
     pending.set(mid, { resolve, reject });
@@ -49,13 +69,34 @@ function makeConn(wsUrl) {
     if (r.exceptionDetails) throw new Error("页面异常: " + JSON.stringify(r.exceptionDetails).slice(0, 400));
     return r.result.value;
   };
-  return { ws, ready, send, evaluate };
+  return { ws, ready, send, evaluate, once };
+}
+
+/* R30+（去脆化）：harness 页加载屏障——等新文档 load 事件 + CasinoCore/E2E 就绪，再补足最小等待窗。
+   避免慢机器上脚本尚未执行就 evaluate("CasinoCore...") 直接抛错（RUNNER ERROR）。 */
+async function harnessLoad(c, action, minMs) {
+  const t0 = Date.now();
+  const loaded = c.once("Page.loadEventFired", 20000);
+  await action();
+  await loaded;
+  let ready = false;
+  for (let i = 0; i < 100; i++) {
+    try {
+      ready = (await c.evaluate('(document.readyState === "complete" && !!window.CasinoCore && !!window.E2E)')) === true;
+    } catch (e) { ready = false; }
+    if (ready) break;
+    await sleep(100);
+  }
+  const rest = (minMs || 0) - (Date.now() - t0);
+  if (rest > 0) await sleep(rest);
+  return ready;
 }
 
 const log = m => process.stderr.write("[e2e] " + m + "\n");
 const results = [];
+const T0 = Date.now();                    /* 逐用例耗时：定位慢机器上过头的时间点 */
 function t(name, cond, detail) {
-  results.push({ name, ok: !!cond, detail: detail == null ? "" : String(detail) });
+  results.push({ name, ok: !!cond, detail: detail == null ? "" : String(detail), ms: Date.now() - T0 });
 }
 
 let conns = [];
@@ -87,8 +128,7 @@ try {
   await second.send("Page.enable");
   await sleep(800);
 
-  await first.send("Page.navigate", { url: HARNESS });
-  await sleep(800);
+  await harnessLoad(first, () => first.send("Page.navigate", { url: HARNESS }), 800);
   log("prepare tabs");
   /* 内联展开（已验证的调用序列；E2E.prepare 包装在 CDP awaitPromise 下会挂起） */
   const prepareExpr = `(async function(){
@@ -137,13 +177,59 @@ try {
   try { second.ws.close(); } catch {}
   await sleep(300);
   const page = first;
+  /* R30+（去脆化）：老虎机页启动链屏障。导航/刷新后不再只等固定时长，而是
+     1) 等新文档 load 事件（保证后续 evaluate 落在新上下文）2) 等 window.__slotBoot 完成
+     （钱包就绪→奖池迁移→崩溃恢复→免费转恢复→统计补计）3) 再补足原有最小等待窗 minMs。
+     快机器行为不变，慢机器不会在恢复完成前就断言（CI 偶发失败的根因）。 */
+  async function waitSlotBoot(tries) {
+    for (let i = 0; i < (tries || 150); i++) {
+      let r = null;
+      try {
+        r = await page.evaluate(`(async function(){
+          if (!window.__slotBoot) return "pending";
+          return "done:" + (await window.__slotBoot);
+        })()`);
+      } catch (e) { r = null; }
+      if (typeof r === "string" && r.indexOf("done:") === 0) return r;
+      await sleep(100);
+    }
+    return "timeout";
+  }
+  async function slotLoad(action, minMs) {
+    const t0 = Date.now();
+    const loaded = page.once("Page.loadEventFired", 20000);
+    await action();
+    await loaded;
+    const boot = await waitSlotBoot();
+    const rest = (minMs || 0) - (Date.now() - t0);
+    if (rest > 0) await sleep(rest);
+    const used = Date.now() - t0;
+    if (boot !== "done:ok") log("slotBoot=" + boot + " (" + used + "ms)");
+    else if (used > (minMs || 0) + 1500) log("slotBoot slow: " + used + "ms（minMs=" + (minMs || 0) + "）");
+    return boot;
+  }
+  const reloadSlot = (ignoreCache, minMs) =>
+    slotLoad(() => page.send("Page.reload", { ignoreCache: !!ignoreCache }), minMs);
+  const navSlot = minMs =>
+    slotLoad(() => page.send("Page.navigate", { url: SLOT }), minMs);
+
   /* 导航并等到目标路径真正生效（固定 sleep 在慢机器上可能在旧页面上下文求值，导致串扰） */
   async function navWait(url, wantPath) {
     await page.send("Page.navigate", { url });
     for (let i = 0; i < 60; i++) {
       try {
         const pth = await page.evaluate("location.pathname");
-        if (pth === wantPath) { await sleep(150); return true; }
+        if (pth === wantPath) {
+          await sleep(150);
+          if (wantPath === "/slot_machine.html") await waitSlotBoot();
+          else for (let k = 0; k < 100; k++) {
+            let hOk = false;
+            try { hOk = (await page.evaluate('(document.readyState === "complete" && !!window.CasinoCore && !!window.E2E)')) === true; } catch (e) { hOk = false; }
+            if (hOk) break;
+            await sleep(100);
+          }
+          return true;
+        }
       } catch (e) {}
       await sleep(100);
     }
@@ -151,8 +237,7 @@ try {
   }
   /* 准备函数：在 harness 页设账本种子 + bonus 存档，然后导航到 slot 页 */
   async function prepareReload(bonus, topup) {
-    await page.send("Page.navigate", { url: HARNESS });
-    await sleep(500);
+    await harnessLoad(page, () => page.send("Page.navigate", { url: HARNESS }), 500);
     await page.evaluate(`(async function(){
       await CasinoCore.IdbStore._resetForTest();
       Object.keys(localStorage).forEach(function(k){ localStorage.removeItem(k); });
@@ -206,8 +291,7 @@ try {
     s.credits === 50800 && s.mirror === 50800 && s.bonus && s.bonus.pending === null && s.bonus.idx === 4,
     JSON.stringify({ credits: s.credits, mirror: s.mirror, bonus: s.bonus }));
   /* 重放：再次 reload 不重复入账（幂等键） */
-  await page.send("Page.reload", { ignoreCache: false });
-  await sleep(1200);
+  await reloadSlot(false, 1200);
   s = await readState();
   t("R-2 重放刷新：同键 no-op，余额不变", s.credits === 50800 && s.bonus.pending === null,
     "credits=" + s.credits);
@@ -242,8 +326,7 @@ try {
     s.credits === 50000 + fixedWin && s.bonus && s.bonus.pending === null && s.bonus.idx === 5 && s.bonus.left === 0,
     JSON.stringify({ credits: s.credits, fixedWin: fixedWin, bonus: s.bonus }));
   /* 二次刷新：停位结果不变，不重复派彩 */
-  await page.send("Page.reload", { ignoreCache: false });
-  await sleep(1200);
+  await reloadSlot(false, 1200);
   s = await readState();
   t("FI-24b 固定停位重放：余额不变（同一转序号只一个结果）",
     s.credits === 50000 + fixedWin && s.bonus.pending === null,
@@ -259,8 +342,7 @@ try {
   /* 5.5 入账已完成但 pending 未清：刷新走 already-settled 分支，不重复派彩且补齐 paid */
   log("R-6");
   /* 在 harness 页（无页面自动恢复）种子化 + 写 pending 存档，然后**真实认领 + 持有效令牌**完成结算 */
-  await page.send("Page.navigate", { url: HARNESS });
-  await sleep(500);
+  await harnessLoad(page, () => page.send("Page.navigate", { url: HARNESS }), 500);
   await page.evaluate(`(async function(){
     await CasinoCore.IdbStore._resetForTest();
     Object.keys(localStorage).forEach(function(k){ localStorage.removeItem(k); });
@@ -283,8 +365,7 @@ try {
   })()`);
   t("R-6pre 预置：真实认领 + 持令牌结算成功入账（账本已 SETTLED）",
     r6pre && r6pre.claim === true && r6pre.ok === true && r6pre.bal === 50900, JSON.stringify(r6pre));
-  await page.send("Page.navigate", { url: SLOT });
-  await sleep(1500);
+  await navSlot(1500);
   s = await readState();
   t("R-6 入账后未清 pending 刷新：already-settled 命中，余额不变 + paid 补齐 + idx 推进",
     s.credits === 50900 && s.bonus && s.bonus.pending === null && s.bonus.idx === 6 &&
@@ -295,8 +376,7 @@ try {
      实际到账仅普通奖金，bonus.paid 也只记普通奖金（不得把未派发的奖池统计进去）；
      再刷新一次不得重复累计。 */
   log("FI-41");
-  await page.send("Page.navigate", { url: HARNESS });
-  await sleep(500);
+  await harnessLoad(page, () => page.send("Page.navigate", { url: HARNESS }), 500);
   await page.evaluate(`(async function(){
     await CasinoCore.IdbStore._resetForTest();
     Object.keys(localStorage).forEach(function(k){ localStorage.removeItem(k); });
@@ -313,14 +393,12 @@ try {
     localStorage.removeItem("slot_hb_slot");
     return true;
   })()`);
-  await page.send("Page.navigate", { url: SLOT });
-  await sleep(1800);
+  await navSlot(1800);
   s = await readState();
   t("FI-41a JACKPOT 认领失败：只入账普通奖金 500，bonus.paid=500、pending 清、idx 推进",
     s.credits === 50500 && s.bonus && s.bonus.pending === null && s.bonus.paid === 500 && s.bonus.idx === 8,
     JSON.stringify({ credits: s.credits, bonus: s.bonus }));
-  await page.send("Page.reload", { ignoreCache: true });
-  await sleep(1500);
+  await reloadSlot(true, 1500);
   s = await readState();
   t("FI-41b 再刷新不重复累计：余额 50500、paid 仍为 500",
     s.credits === 50500 && s.bonus && s.bonus.paid === 500 && s.bonus.pending === null,
@@ -366,8 +444,7 @@ try {
     s.bonus.epoch === 2,
     JSON.stringify({ credits: s.credits, expect: expect23, jackpot: s.jackpot, paid: s.bonus && s.bonus.paid, ep: s.bonus && s.bonus.epoch }));
   /* 二次刷新不重复入账 */
-  await page.send("Page.reload", { ignoreCache: false });
-  await sleep(1200);
+  await reloadSlot(false, 1200);
   s = await readState();
   t("FI-23b 合格停位存档重放：不重复派彩", s.credits === expect23 && s.bonus.pending === null,
     "credits=" + s.credits);
@@ -412,8 +489,7 @@ try {
   conns.push(third);
   await third.send("Runtime.enable");
   await sleep(500);
-  await first.send("Page.navigate", { url: HARNESS });
-  await sleep(500);
+  await harnessLoad(first, () => first.send("Page.navigate", { url: HARNESS }), 500);
   await first.evaluate(`(async function(){
     await CasinoCore.IdbStore._resetForTest();
     return true;
@@ -477,8 +553,7 @@ try {
     s.credits === 50600 && s.bonus && s.bonus.pending === null &&
     s.bonus.paid === 600 && s.bonus.idx === 5 && s.won === 600 && s.maxwin === 600,
     JSON.stringify({ credits: s.credits, paid: s.bonus && s.bonus.paid, idx: s.bonus && s.bonus.idx, won: s.won, maxwin: s.maxwin }));
-  await page.send("Page.reload", { ignoreCache: true });
-  await sleep(1400);
+  await reloadSlot(true, 1400);
   s = await readState();
   t("FI-46b 再刷新不重复计统计：won 仍 600、paid 仍 600",
     s.won === 600 && s.maxwin === 600 && s.bonus && s.bonus.paid === 600,
@@ -495,8 +570,7 @@ try {
   await tabB48.send("Page.enable");
   await sleep(600);
   await navWait(HARNESS, "/tools/verify/e2e_harness.html");
-  await tabB48.send("Page.navigate", { url: HARNESS });
-  await sleep(700);
+  await harnessLoad(tabB48, () => tabB48.send("Page.navigate", { url: HARNESS }), 700);
   await page.evaluate(`(async function(){
     await CasinoCore.IdbStore._resetForTest();
     Object.keys(localStorage).forEach(function(k){ localStorage.removeItem(k); });
@@ -592,8 +666,7 @@ try {
   await sleep(1600);
   s = await readState();
   const eff50a = s.won === 700 && s.maxwin === 700 && s.bonus && s.bonus.paid === 700 && r50bpre && r50bpre.ok === true && r50bpre.ledger === null;
-  await page.send("Page.reload", { ignoreCache: true });
-  await sleep(1400);
+  await reloadSlot(true, 1400);
   s = await readState();
   t("FI-50b 事件账本未写刷新：补计一次（700）且再刷新不重复",
     eff50a && s.won === 700 && s.maxwin === 700 && s.bonus && s.bonus.paid === 700,
@@ -660,8 +733,7 @@ try {
     JSON.stringify({ credits: s.credits, pending: s.bonus && s.bonus.pending, paid: s.bonus && s.bonus.paid, won: s.won }));
   await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: sc58.identifier }).catch(() => {});
   await page.evaluate(`sessionStorage.removeItem("blockWL"); true`);
-  await page.send("Page.reload", { ignoreCache: true });
-  await sleep(1700);
+  await reloadSlot(true, 1700);
   s = await readState();
   t("FI-58b 解除阻塞后恢复：补计 500 一次、pending 清、paid=500",
     s.bonus && s.bonus.pending === null && s.bonus.paid === 500 && s.won === 500 && s.maxwin === 500,
@@ -693,8 +765,7 @@ try {
     r59pre && r59pre.bal === 50500 && r59pre.ledger === null &&
     s.credits === 50500 && s.won === 1500 && s.maxwin === 1500,
     JSON.stringify({ credits: s.credits, won: s.won, maxwin: s.maxwin, pre: r59pre && r59pre.ledger }));
-  await page.send("Page.reload", { ignoreCache: true });
-  await sleep(1500);
+  await reloadSlot(true, 1500);
   s = await readState();
   t("FI-59b 再刷新不重复计：won 仍 1500", s.won === 1500 && s.maxwin === 1500,
     JSON.stringify({ won: s.won, maxwin: s.maxwin }));
@@ -729,8 +800,7 @@ try {
     r64pre && r64pre.n === 60 && r64pre.bal === 50600 && r64pre.ledger === null &&
     s.won === 1200 && s.maxwin === 20 && q64 === 0,
     JSON.stringify({ pre: r64pre && { n: r64pre.n, bal: r64pre.bal }, won: s.won, maxwin: s.maxwin, q: q64 }));
-  await page.send("Page.reload", { ignoreCache: true });
-  await sleep(1700);
+  await reloadSlot(true, 1700);
   s = await readState();
   t("FI-64b 刷新后不重复计：won 仍 1200", s.won === 1200 && s.maxwin === 20,
     JSON.stringify({ won: s.won, maxwin: s.maxwin }));
@@ -1116,8 +1186,7 @@ try {
     fi77.rPin === true && fi77.wonAfterPin === 777 &&
     fi77.rNew === true && fi77.wonEnd === 802 && fi77.marksEnd === 102,
     JSON.stringify(fi77));
-  await page.send("Page.reload", { ignoreCache: true });
-  await sleep(1700);
+  await reloadSlot(true, 1700);
   const fi77b = await page.evaluate(`(async function(){
     var wonBefore = JSON.parse(localStorage.getItem("slot_winledger") || "{}").won;
     var rArch = await window.__applyWinStats(999, "ev520");
@@ -1171,8 +1240,7 @@ try {
     fi77c.rHot === true && fi77c.wonAfterHot === 3000 &&
     fi77c.rNew === true && fi77c.wonEnd === 3005 && fi77c.hasNew === true,
     JSON.stringify(fi77c));
-  await page.send("Page.reload", { ignoreCache: true });
-  await sleep(1700);
+  await reloadSlot(true, 1700);
   const fi77d = await page.evaluate(`(async function(){
     var wonBefore = JSON.parse(localStorage.getItem("slot_winledger") || "{}").won;
     var r0 = await window.__applyWinStats(500, "ev0");
@@ -1214,8 +1282,7 @@ try {
 
   /* FI-24：__jackpot.payout 认领失败（epoch_stale）时不得通过 adjust 派发整池 */
   log("FI-24");
-  await page.send("Page.navigate", { url: SLOT });
-  await sleep(1200);
+  await navSlot(1200);
   const fi24 = await page.evaluate(`(async function(){
     var st = await CasinoCore.IdbStore.open();
     var proto = Object.getPrototypeOf(st);
@@ -1277,9 +1344,12 @@ try {
 }
 
 let fails = 0;
+const showTime = !!process.env.E2E_TIMING;
 for (const it of results) {
   if (!it.ok) fails++;
-  console.log(`${it.ok ? "OK  " : "FAIL"} ${it.name}${it.detail ? " — " + it.detail : ""}`);
+  /* 耗时默认只在失败行输出（+12.3s），E2E_TIMING=1 时全量输出，便于对照慢机器时间线 */
+  const tag = (showTime || !it.ok) ? ` [+${(it.ms / 1000).toFixed(1)}s]` : "";
+  console.log(`${it.ok ? "OK  " : "FAIL"} ${it.name}${it.detail ? " — " + it.detail : ""}${tag}`);
 }
 console.log(`\n${results.length - fails} 通过, ${fails} 失败`);
 process.exitCode = fails ? 1 : 0;
