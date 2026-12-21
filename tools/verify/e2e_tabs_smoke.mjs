@@ -137,6 +137,18 @@ try {
   try { second.ws.close(); } catch {}
   await sleep(300);
   const page = first;
+  /* 导航并等到目标路径真正生效（固定 sleep 在慢机器上可能在旧页面上下文求值，导致串扰） */
+  async function navWait(url, wantPath) {
+    await page.send("Page.navigate", { url });
+    for (let i = 0; i < 60; i++) {
+      try {
+        const pth = await page.evaluate("location.pathname");
+        if (pth === wantPath) { await sleep(150); return true; }
+      } catch (e) {}
+      await sleep(100);
+    }
+    return false;
+  }
   /* 准备函数：在 harness 页设账本种子 + bonus 存档，然后导航到 slot 页 */
   async function prepareReload(bonus, topup) {
     await page.send("Page.navigate", { url: HARNESS });
@@ -180,7 +192,10 @@ try {
       var w = new CasinoCore.Wallet("slot"); await w.ready;
       var jp = await w.jackpot();
       return { bonus: b, credits: w.balance(), jackpot: jp,
-               mirror: Number(localStorage.getItem("slot_credits")||0) };
+               mirror: Number(localStorage.getItem("slot_credits")||0),
+               won: Number(localStorage.getItem("slot_won")||0),
+               maxwin: Number(localStorage.getItem("slot_maxwin")||0),
+               };
     })()`);
   }
   /* 5.1 中奖免费转：刷新后入账一次、pending 清、序号推进 */
@@ -423,6 +438,51 @@ try {
   await fetch(`http://127.0.0.1:${DBG}/json/close/${t3.id}`).catch(() => {});
   try { third.ws.close(); } catch {}
   await sleep(300);
+
+  /* FI-46（R15）：账本已结算、全局统计尚未写入时崩溃刷新 → bonus.paid 与全局统计同时补齐且只补一次 */
+  log("FI-46");
+  await navWait(HARNESS, "/tools/verify/e2e_harness.html");
+  await page.evaluate(`(async function(){
+    await CasinoCore.IdbStore._resetForTest();
+    Object.keys(localStorage).forEach(function(k){ localStorage.removeItem(k); });
+    localStorage.setItem("slot_credits", "50000");
+    localStorage.setItem("slot_jackpot", "1250000");
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    await w.setTo(50000, "E2E");
+    await w.setJackpot(1250000);
+    var b = { v: 1, id: "fbfi46", left: 0, lines: 9, coin: 1, denom: 1,
+              idx: 4, settledIdx: 3, paid: 0,
+              pending: { idx: 4, win: 600, jp: 0 } };
+    localStorage.removeItem("slot_won");
+    localStorage.removeItem("slot_maxwin");
+    localStorage.setItem("slot_seed_done", "1");   /* 禁用一次性 seed 导入（避免旧存档统计污染） */
+    localStorage.setItem("slot_bonus", JSON.stringify(b));
+    localStorage.removeItem("slot_hb_slot");
+    return { won: localStorage.getItem("slot_won"), maxwin: localStorage.getItem("slot_maxwin") };
+  })()`);
+  const r46pre = await page.evaluate(`(async function(){
+    var w=new CasinoCore.Wallet("slot"); await w.ready;
+    var c = await w.claimBonusSpin("fbfi46", 4);
+    var r = await w.slotSettle(null, 600, "fbfi46#4",
+      { jpPay: 0, jpBase: 1250000, claimTok: c.tok, claimTab: w._tabId });
+    return { ok: r.ok, already: r.already || null, bal: w.balance(),
+             won: localStorage.getItem("slot_won") };
+  })()`);
+  t("FI-46pre 预置：账本已结算 600（全局统计尚未写入）",
+    r46pre && r46pre.ok === true && r46pre.bal === 50600 && r46pre.won === null, JSON.stringify(r46pre));
+  await navWait(SLOT, "/slot_machine.html");
+  await sleep(1600);
+  s = await readState();
+  t("FI-46a 恢复补统计：paid=600 且 slot_won/slot_maxwin 同步补齐",
+    s.credits === 50600 && s.bonus && s.bonus.pending === null &&
+    s.bonus.paid === 600 && s.bonus.idx === 5 && s.won === 600 && s.maxwin === 600,
+    JSON.stringify({ credits: s.credits, paid: s.bonus && s.bonus.paid, idx: s.bonus && s.bonus.idx, won: s.won, maxwin: s.maxwin }));
+  await page.send("Page.reload", { ignoreCache: true });
+  await sleep(1400);
+  s = await readState();
+  t("FI-46b 再刷新不重复计统计：won 仍 600、paid 仍 600",
+    s.won === 600 && s.maxwin === 600 && s.bonus && s.bonus.paid === 600,
+    JSON.stringify({ won: s.won, maxwin: s.maxwin, paid: s.bonus && s.bonus.paid }));
 
   /* FI-24：__jackpot.payout 认领失败（epoch_stale）时不得通过 adjust 派发整池 */
   log("FI-24");

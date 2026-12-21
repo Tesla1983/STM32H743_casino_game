@@ -37,6 +37,41 @@ window.CasinoCore = window.CasinoCore || {};
   var SEQ_KEY = "slot_wallet_seq";
   var STATE_KEY = "slot_wallet_state";   /* legacy 单键原子状态 {v:2, credits, card, journal} */
   var LOCK_KEY = "slot_wallet_lock";     /* P0-2：legacy 跨页短租约锁 {id, exp} */
+  /* P1（R15）：幂等记录 / 在途交易改为**每条独立键**——跨标签页各写各的互不覆盖，
+     不再依赖单个大 JSON 的读改写（并发下会丢条目）；单键状态保留作兼容镜像。 */
+  var SKEY_P = "slot_settle_";
+  var PKEY_P = "slot_pend_";
+  function _lsKeys(prefix) {
+    var out = [];
+    try {
+      for (var i = 0; i < localStorage.length; i++) {
+        var k = localStorage.key(i);
+        if (k && k.indexOf(prefix) === 0) out.push(k);
+      }
+    } catch (e) {}
+    return out;
+  }
+  function _standaloneSettlements() {
+    var out = {};
+    _lsKeys(SKEY_P).forEach(function (k) {
+      try {
+        var key = decodeURIComponent(k.slice(SKEY_P.length));
+        var v = JSON.parse(localStorage.getItem(k));
+        if (v && typeof v === "object") out[key] = v;
+      } catch (e) {}
+    });
+    return out;
+  }
+  function _standalonePending() {
+    var arr = [];
+    _lsKeys(PKEY_P).forEach(function (k) {
+      try {
+        var t = JSON.parse(localStorage.getItem(k));
+        if (t && t.id) arr.push(t);
+      } catch (e) {}
+    });
+    return arr;
+  }
   var LOCK_TTL = 3000, LOCK_RETRY = 6, LOCK_RETRY_MS = 50;       /* 镜像对应账本序号：防旧快照回写覆盖新镜像 */
 
   /* 跨标签页通知：本页账本提交成功后广播，别的标签页收到后从权威账本 refresh()
@@ -155,6 +190,7 @@ window.CasinoCore = window.CasinoCore || {};
   };
 
   Wallet.prototype._mirrorFrom = function (snap) {
+    var selfM = this;
     if (snap.seq != null) {
       var curSeq = loadNum(SEQ_KEY, 0);
       if (snap.seq < curSeq) return;          /* 旧快照：不得回退镜像 */
@@ -196,21 +232,44 @@ window.CasinoCore = window.CasinoCore || {};
             var arr = (curState && Array.isArray(curState.pending)) ? curState.pending.slice() : [];
             if (Array.isArray(snap.txns)) {
               arr = snap.txns.filter(function (t) { return t && t.status === "PENDING"; });
+              /* P1（R15）：全量快照重建独立 pending 键（先清后写当前 PENDING） */
+              try {
+                _lsKeys(PKEY_P).forEach(function (k) { localStorage.removeItem(k); });
+                arr.forEach(function (t) { localStorage.setItem(PKEY_P + encodeURIComponent(t.id), JSON.stringify(t)); });
+              } catch (eSnap) { selfM._mirrorDegraded = true; }
             } else if (snap.pendingOps) {
               var ops = snap.pendingOps;
+              var _pendOk = true;
               if (ops.remove && ops.remove.length) {
                 arr = arr.filter(function (t) { return ops.remove.indexOf(t.id) < 0; });
+                ops.remove.forEach(function (id) {
+                  try { localStorage.removeItem(PKEY_P + encodeURIComponent(id)); }
+                  catch (eR) { _pendOk = false; }
+                });
               }
               if (ops.upsert && ops.upsert.length) {
                 ops.upsert.forEach(function (t) {
                   if (!t || !t.id) return;
                   arr = arr.filter(function (x) { return x.id !== t.id; });
                   if (t.status === "PENDING") {
-                    arr.push({ id: t.id, game: t.game, type: t.type, amount: t.amount,
-                               before: t.before, after: t.after, status: "PENDING", t: t.t,
-                               jpAdded: t.jpAdded, jpepoch: t.jpepoch });
+                    var rec = { id: t.id, game: t.game, type: t.type, amount: t.amount,
+                                before: t.before, after: t.after, status: "PENDING", t: t.t,
+                                jpAdded: t.jpAdded, jpepoch: t.jpepoch };
+                    arr.push(rec);
+                    /* P1（R15）：在途交易独立键——单键 JSON 配额/并发覆盖都不再丢恢复证据 */
+                    try { localStorage.setItem(PKEY_P + encodeURIComponent(t.id), JSON.stringify(rec)); }
+                    catch (eP2) { _pendOk = false; }
+                  } else {
+                    try { localStorage.removeItem(PKEY_P + encodeURIComponent(t.id)); } catch (eP3) {}
                   }
                 });
+              }
+              /* P2（R15）：在途证据写入失败 → 标记降级，拒绝开启下一笔资金操作 */
+              if (!_pendOk) {
+                selfM._mirrorDegraded = true;
+                if (typeof console !== "undefined" && console.warn) console.warn("[wallet] PENDING 镜像写入失败，暂停新资金操作");
+              } else if (!selfM._mirrorDegraded || selfM._mirrorDegraded === "pending") {
+                selfM._mirrorDegraded = false;
               }
             }
             /* P1（R14）：pending 是在途资金恢复证据，绝不按数量裁剪（此前 slice(-200) 会丢最早未完成交易） */
@@ -288,21 +347,31 @@ window.CasinoCore = window.CasinoCore || {};
      P2（R14）：写入失败不再完全静默——记 _settleMirrorFail 计数并告警（长期容量治理见计划文档）。 */
   Wallet.prototype._mirrorSettlementsToState = function (ss) {
     if (!ss || typeof ss !== "object") return false;
+    var ok = true;
+    /* P1（R15）：每条幂等记录独立键——跨标签页并发写不同 roundKey 互不覆盖；
+       即使单键 JSON 合并被后写者覆盖，独立键仍在，降级时可完整恢复。 */
+    for (var k in ss) {
+      try { localStorage.setItem(SKEY_P + encodeURIComponent(k), JSON.stringify(ss[k])); }
+      catch (eW) {
+        ok = false;
+        this._settleMirrorFail = (this._settleMirrorFail || 0) + 1;
+        if (typeof console !== "undefined" && console.warn)
+          console.warn("[wallet] settlement 独立键写入失败（可能超配额）:", eW && eW.name);
+      }
+    }
+    /* 兼容：尽力合并进单键状态（旧读取方）；失败不影响独立键镜像 */
     try {
       var cur = null;
       try { cur = JSON.parse(localStorage.getItem(STATE_KEY)); } catch (e) {}
-      if (!cur || cur.v !== 2) return false;
-      var merged = cur.settlements && typeof cur.settlements === "object" ? cur.settlements : {};
-      for (var k in ss) merged[k] = ss[k];
-      cur.settlements = merged;
-      localStorage.setItem(STATE_KEY, JSON.stringify(cur));
-      return true;
-    } catch (e2) {
-      this._settleMirrorFail = (this._settleMirrorFail || 0) + 1;
-      if (typeof console !== "undefined" && console.warn)
-        console.warn("[wallet] settlements 镜像写入失败（可能超配额）:", e2 && e2.name);
-      return false;
-    }
+      if (cur && cur.v === 2) {
+        var merged = cur.settlements && typeof cur.settlements === "object" ? cur.settlements : {};
+        for (var k2 in ss) merged[k2] = ss[k2];
+        cur.settlements = merged;
+        localStorage.setItem(STATE_KEY, JSON.stringify(cur));
+      }
+    } catch (e2) {}
+    if (!ok) this._mirrorDegraded = true;
+    return ok;
   };
 
   /* ================= P0-2：legacy 跨页短租约锁 =================
@@ -396,6 +465,8 @@ window.CasinoCore = window.CasinoCore || {};
     amount = Math.floor(amount);
     if (!(amount > 0)) return Promise.resolve(null);
     return this.ready.then(function () {
+      /* P2（R15）：在途镜像写入失败（配额等）→ 拒绝开启新资金操作，不产生无法恢复的注单 */
+      if (self._mirrorDegraded) return null;
       if (self.backend === "idb") {
         return self._store.bet(amount, self.game).then(function (r) {
           return self._afterIdb(r).then(function () { return r.ok ? r.txn : null; });
@@ -444,6 +515,33 @@ window.CasinoCore = window.CasinoCore || {};
     return this.settle(id, payout);
   };
 
+  /* P2（R15）：返回完整结算结果 {ok, already, balance, txnId}——页面据此确认
+     普通奖金确已入账（settleById 只返回余额，拒绝与成功无法区分）。 */
+  Wallet.prototype.settleTx = function (tx, payout) {
+    var self = this;
+    payout = Math.max(0, Math.floor(payout || 0));
+    return this.ready.then(function () {
+      if (self.backend === "idb") {
+        var id = idOf(tx);
+        if (!id) return { ok: false, already: "missing", balance: self.balance(), txnId: null };
+        return self._store.settle(id, payout, self.game).then(function (r) {
+          return self._afterIdb(r).then(function () {
+            return { ok: !!(r && r.ok === true), already: (r && r.already) ? r.already : null,
+                     balance: (r && r.balance != null) ? r.balance : self.balance(), txnId: id };
+          });
+        });
+      }
+      return self._locked(function () {
+        self._sync();
+        var r = self._legacySettleResult(tx, payout);
+        self._notifyLegacy();
+        return r;
+      }).then(function (r) {
+        return (r === undefined) ? { ok: false, already: "lock_failed", balance: self.balance() } : r;
+      });
+    });
+  };
+
   Wallet.prototype.refund = function (tx) {
     var self = this;
     return this.ready.then(function () {
@@ -477,6 +575,7 @@ window.CasinoCore = window.CasinoCore || {};
     opt = opt || {};
     if (!(amount > 0)) return Promise.resolve(null);
     return this.ready.then(function () {
+      if (self._mirrorDegraded) return null;   /* P2（R15）：恢复证据不可写 → 拒绝新下注 */
       if (self.backend === "idb") {
         return self._store.slotBet(amount, self.game, opt).then(function (r) {
           return self._afterIdb(r).then(function () { return r.ok ? r : null; });
@@ -600,7 +699,27 @@ window.CasinoCore = window.CasinoCore || {};
   Wallet.prototype.claimBonusSpin = function (bonusId, idx, ttlMs) {
     var self = this;
     return this.ready.then(function () {
-      if (self.backend === "idb") return self._store.claimBonusSpin(bonusId, idx, self._tabId, ttlMs);
+      if (self.backend === "idb") {
+        /* P1（R15）：混合后端互斥——先看独立键里另一后端（legacy 降级页）的认领记录 */
+        var rk15 = "bonus|" + bonusId + ((idx === "" || idx == null) ? "" : "#" + idx);
+        var ttl15 = Math.max(1000, +ttlMs || 15000);
+        var ext15 = null;
+        try { ext15 = JSON.parse(localStorage.getItem(SKEY_P + encodeURIComponent(rk15))); } catch (e15) {}
+        if (ext15 && ext15.type === "bonus_claim") {
+          if (ext15.done === true)
+            return Promise.resolve({ ok: false, already: "settled", by: ext15.tab, backend: "legacy" });
+          if (ext15.tab !== self._tabId && Date.now() - (ext15.t || 0) < ((ext15.ttl != null) ? ext15.ttl : ttl15))
+            return Promise.resolve({ ok: false, already: "claimed", by: ext15.tab, backend: "legacy" });
+        }
+        return self._store.claimBonusSpin(bonusId, idx, self._tabId, ttlMs).then(function (r15) {
+          /* P1（R15）：IDB 认领记录镜像到独立键——legacy 后端页面据此拒绝重复认领 */
+          if (r15 && r15.ok === true && r15.skey && r15.settlement) {
+            var _o = {}; _o[r15.skey] = r15.settlement;
+            self._mirrorSettlementsToState(_o);
+          }
+          return r15;
+        });
+      }
       return self._locked(function () {
         self._sync();
         var st = self._legacyEnsure();
@@ -625,7 +744,32 @@ window.CasinoCore = window.CasinoCore || {};
   Wallet.prototype.finishBonusSpin = function (bonusId, idx, mode) {
     var self = this;
     return this.ready.then(function () {
-      if (self.backend === "idb") return self._store.finishBonusSpin(bonusId, idx, self._tabId, mode);
+      if (self.backend === "idb") {
+        return self._store.finishBonusSpin(bonusId, idx, self._tabId, mode).then(function (r) {
+          if (r && r.ok === true) {
+            /* P1（R15）：done/release 同步到独立键——混合后端页面据此判定已结算/可接管 */
+            var rk = "bonus|" + bonusId + ((idx === "" || idx == null) ? "" : "#" + idx);
+            if (mode === "done") {
+              var rec = null;
+              try { rec = JSON.parse(localStorage.getItem(SKEY_P + encodeURIComponent(rk))); } catch (e) {}
+              if (!rec) rec = { type: "bonus_claim", bonusId: bonusId, idx: idx, tab: self._tabId };
+              rec.done = true;
+              var o = {}; o[rk] = rec;
+              self._mirrorSettlementsToState(o);
+            } else {
+              try { localStorage.removeItem(SKEY_P + encodeURIComponent(rk)); } catch (e2) {}
+              try {
+                var cur = JSON.parse(localStorage.getItem(STATE_KEY));
+                if (cur && cur.v === 2 && cur.settlements) {
+                  delete cur.settlements[rk];
+                  localStorage.setItem(STATE_KEY, JSON.stringify(cur));
+                }
+              } catch (e3) {}
+            }
+          }
+          return r;
+        });
+      }
       return self._locked(function () {
         self._sync();
         var st = self._legacyEnsure();
@@ -786,17 +930,24 @@ window.CasinoCore = window.CasinoCore || {};
     try { raw = JSON.parse(localStorage.getItem(STATE_KEY)); } catch (e) {}
     if (raw && raw.v === 2 && isFinite(raw.credits)) {
       this.journal = Array.isArray(raw.journal) ? raw.journal : [];
-      /* P1（R13）：IDB 镜像的在途 PENDING 交易并入 journal——降级后 recover 能退款 */
-      if (Array.isArray(raw.pending) && raw.pending.length) {
-        var _ids = {};
-        this.journal.forEach(function (t) { if (t && t.id) _ids[t.id] = 1; });
-        for (var _pi = 0; _pi < raw.pending.length; _pi++) {
-          var _pt = raw.pending[_pi];
-          if (_pt && _pt.id && !_ids[_pt.id]) this.journal.push(_pt);
-        }
+      /* P1（R13/R15）：IDB 镜像的在途 PENDING 交易并入 journal——单键 + 独立键都收
+         （独立键抗并发覆盖/配额，是主恢复证据）。 */
+      var _ids = {};
+      this.journal.forEach(function (t) { if (t && t.id) _ids[t.id] = 1; });
+      var _rawPend = Array.isArray(raw.pending) ? raw.pending : [];
+      var _allPend = _rawPend.concat(_standalonePending());
+      for (var _pi = 0; _pi < _allPend.length; _pi++) {
+        var _pt = _allPend[_pi];
+        if (_pt && _pt.id && !_ids[_pt.id]) { this.journal.push(_pt); _ids[_pt.id] = 1; }
       }
+      /* P1（R15）：settlements 以独立键为准（覆盖单键里的旧/被并发覆盖值） */
+      var _ssRaw = (raw.settlements && typeof raw.settlements === "object") ? raw.settlements : {};
+      var _ssStand = _standaloneSettlements();
+      var _ssAll = {};
+      for (var _sk in _ssRaw) _ssAll[_sk] = _ssRaw[_sk];
+      for (var _sk2 in _ssStand) _ssAll[_sk2] = _ssStand[_sk2];
       this._st = { credits: Math.max(0, Math.floor(raw.credits)), card: Math.max(0, Math.floor(raw.card || 0)), journal: this.journal,
-                   settlements: (raw.settlements && typeof raw.settlements === "object") ? raw.settlements : {},
+                   settlements: _ssAll,
                    /* P1（R11）：单键无奖池时回退 IDB 镜像键（IDB→legacy 降级恢复） */
                    jackpot: (raw.jackpot !== undefined && raw.jackpot !== null)
                              ? Math.max(0, Math.floor(raw.jackpot))
@@ -805,9 +956,16 @@ window.CasinoCore = window.CasinoCore || {};
                    jpepoch: Math.max(0, Math.floor(raw.jpepoch != null ? raw.jpepoch : loadNum("slot_jp_epoch", 0))) };
     } else {
       this.journal = loadJournal();
+      /* P1（R15）：无单键状态时同样从独立键收集在途交易与幂等记录 */
+      var _ids0 = {};
+      this.journal.forEach(function (t) { if (t && t.id) _ids0[t.id] = 1; });
+      var _p0 = _standalonePending();
+      for (var _mi = 0; _mi < _p0.length; _mi++) {
+        if (_p0[_mi] && _p0[_mi].id && !_ids0[_p0[_mi].id]) this.journal.push(_p0[_mi]);
+      }
       this._st = { credits: Math.max(0, Math.floor(loadNum(this.creditsKey, 0))),
                    card: Math.max(0, Math.floor(loadNum(this.cardKey, 0))), journal: this.journal,
-                   settlements: {},
+                   settlements: _standaloneSettlements(),
                    jackpot: (localStorage.getItem("slot_jackpot") != null ? Math.max(0, Math.floor(loadNum("slot_jackpot", 0))) : null),
                    jpepoch: Math.max(0, Math.floor(loadNum("slot_jp_epoch", 0))) };
     }
@@ -824,6 +982,25 @@ window.CasinoCore = window.CasinoCore || {};
     save(this.creditsKey, st.credits);
     save(this.cardKey, st.card);
     saveJournal(st.journal);
+    /* P1（R15）：同步独立键——每条幂等记录 / 每笔在途交易各一个键 */
+    try {
+      var _ss = st.settlements || {};
+      for (var _k in _ss) {
+        try { localStorage.setItem(SKEY_P + encodeURIComponent(_k), JSON.stringify(_ss[_k])); } catch (eS) {}
+      }
+      var _pendIds = {};
+      for (var _i = 0; _i < st.journal.length; _i++) {
+        var _t = st.journal[_i];
+        if (_t && _t.id && _t.status === "PENDING") {
+          _pendIds[_t.id] = 1;
+          try { localStorage.setItem(PKEY_P + encodeURIComponent(_t.id), JSON.stringify(_t)); } catch (eP) {}
+        }
+      }
+      _lsKeys(PKEY_P).forEach(function (k) {
+        var id = decodeURIComponent(k.slice(PKEY_P.length));
+        if (!_pendIds[id]) { try { localStorage.removeItem(k); } catch (eD) {} }
+      });
+    } catch (e0) {}
   };
   Wallet.prototype._persist = function (txn) {
     this._legacyEnsure().journal.push(txn);
@@ -869,16 +1046,18 @@ window.CasinoCore = window.CasinoCore || {};
     return txn;
   };
 
-  Wallet.prototype._legacySettle = function (tx, payout) {
+  /* P2（R15）：legacy 结算核心（返回结果对象）；_legacySettle 保留余额返回值兼容旧调用 */
+  Wallet.prototype._legacySettleResult = function (tx, payout) {
     if (typeof tx === "string") { this._legacyEnsure(); tx = this._lookup(tx); }
     var cur = this._fresh(tx);
     if (cur && this.game && cur.game && cur.game !== this.game) {   /* P0-1：跨游戏拒绝 */
       if (tx) tx.status = cur.status;
-      return this.balance();
+      return { ok: false, already: "wrong_game", balance: this.balance() };
     }
-    if (!cur || cur.status !== "PENDING") {
-      if (cur && tx) tx.status = cur.status;
-      return this.balance();
+    if (!cur) return { ok: false, already: "missing", balance: this.balance() };
+    if (cur.status !== "PENDING") {
+      if (tx) tx.status = cur.status;
+      return { ok: false, already: cur.status, balance: this.balance() };
     }
     payout = Math.max(0, Math.floor(payout || 0));
     var st = this._legacyEnsure();
@@ -894,7 +1073,11 @@ window.CasinoCore = window.CasinoCore || {};
       status: "SETTLED", t: Date.now()
     });
     this._commitLegacy();
-    return after;
+    return { ok: true, already: null, balance: after, txnId: cur.id };
+  };
+  Wallet.prototype._legacySettle = function (tx, payout) {
+    var r = this._legacySettleResult(tx, payout);
+    return r.balance;
   };
 
   Wallet.prototype._legacyRefund = function (tx) {

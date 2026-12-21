@@ -957,6 +957,83 @@ window.runFaultTests = async function () {
       JSON.stringify({ res: res43, fails: w43._settleMirrorFail }));
   }
 
+  /* ================= FI-44/45/47（R15）：混合后端认领互斥 / 独立键幂等 / settleTx + 配额门 ================= */
+
+  /* FI-44 混合 IDB/legacy 后端：A 在 IDB 认领后镜像到独立键；B 强制降级 legacy（不同 tabId）认领同序号必须被拒 */
+  await reset();
+  {
+    var w44 = new CC.Wallet("slot"); await w44.ready;
+    await w44.setTo(50000, "TOPUP");
+    var c44 = await w44.claimBonusSpin("fi44", "0");
+    var sk44raw = localStorage.getItem("slot_settle_" + encodeURIComponent("bonus|fi44#0"));
+    var sk44 = sk44raw ? JSON.parse(sk44raw) : null;
+    t("FI-44a IDB 认领记录镜像到独立键（供 legacy 页面互斥）",
+      c44 && c44.ok === true && sk44 && sk44.type === "bonus_claim" && sk44.tab === w44._tabId,
+      JSON.stringify(sk44 && { tab: sk44.tab, tok: sk44.tok }));
+    var origOpen44 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down for B")); };
+    var wB44 = new CC.Wallet("slot"); await wB44.ready;
+    CC.IdbStore.open = origOpen44;
+    wB44._tabId = "OTHER_TAB_B";            /* 模拟另一个浏览器标签页 */
+    wB44._st = null;
+    var cB44 = await wB44.claimBonusSpin("fi44", "0");
+    t("FI-44b 混合后端：legacy 页面看到 IDB 活跃认领 → 拒绝（无双所有权）",
+      wB44.backend === "legacy" && cB44 && cB44.ok === false && cB44.already === "claimed",
+      JSON.stringify({ backend: wB44.backend, res: cB44 && { ok: cB44.ok, already: cB44.already } }));
+  }
+
+  /* FI-45 settlements 独立键抗并发覆盖：单键被旧快照覆盖后，独立键仍完整恢复全部幂等记录 */
+  await reset();
+  {
+    var w45 = new CC.Wallet("slot"); await w45.ready;
+    await w45.setTo(50000, "TOPUP");
+    await w45.adjustOnce("fi45-a", 100, "LEGACY_SETTLE");
+    await w45.adjustOnce("fi45-b", 200, "LEGACY_SETTLE");
+    /* 模拟跨页读-改-写覆盖丢失：把单键里的 settlements 抹空（后写者持旧快照） */
+    var st45 = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    st45.settlements = {};
+    localStorage.setItem("slot_wallet_state", JSON.stringify(st45));
+    var origOpen45 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var wl45 = new CC.Wallet("slot"); await wl45.ready;
+    CC.IdbStore.open = origOpen45;
+    var stL45 = wl45._legacyEnsure();
+    t("FI-45a 单键被并发覆盖后，独立键仍恢复两条幂等记录",
+      !!(stL45.settlements["slot|fi45-a"] && stL45.settlements["slot|fi45-b"]),
+      JSON.stringify(Object.keys(stL45.settlements)));
+    await wl45.adjustOnce("fi45-a", 100, "LEGACY_SETTLE");
+    t("FI-45b 降级后重放 fi45-a no-op（余额不再增加）",
+      wl45.balance() === 50300, "bal=" + wl45.balance());
+  }
+
+  /* FI-47 settleTx 结果接口 + 配额失败后拒绝开启新资金操作 */
+  await reset();
+  {
+    var w47 = new CC.Wallet("slot"); await w47.ready;
+    await w47.setTo(50000, "TOPUP");
+    var bad47 = await w47.settleTx("no-such-id", 100);
+    t("FI-47a settleTx 对不存在交易返回 ok:false/missing（页面不记 creditedWin）",
+      bad47 && bad47.ok === false && bad47.already === "missing", JSON.stringify(bad47));
+    var t47 = await w47.bet(1000);
+    var ok47 = await w47.settleTx(t47, 1500);
+    t("FI-47b settleTx 成功返回 ok:true + balance + txnId",
+      ok47 && ok47.ok === true && ok47.balance === 50500 && ok47.txnId === t47.id,
+      JSON.stringify(ok47));
+    /* 让 pending 独立键写入抛配额异常 */
+    var origSet47 = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k) {
+      if (String(k).indexOf("slot_pend_") === 0) throw new DOMException("QuotaExceededError");
+      return origSet47.apply(this, arguments);
+    };
+    await w47.bet(100);
+    Storage.prototype.setItem = origSet47;
+    t("FI-47c pending 独立键写入失败 → 标记镜像降级", w47._mirrorDegraded === true,
+      "degraded=" + w47._mirrorDegraded);
+    var blocked47 = await w47.bet(100);
+    t("FI-47d 降级态拒绝开启新资金操作（bet 返回 null）", blocked47 === null,
+      JSON.stringify(blocked47));
+  }
+
   unpatchAll();
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");
