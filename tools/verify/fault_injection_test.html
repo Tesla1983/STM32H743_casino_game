@@ -613,6 +613,38 @@ window.runFaultTests = async function () {
     await st.clearRound("fi26:hand"); localStorage.removeItem("fi26:hand");
   }
 
+  /* FI-29 IDB→legacy 降级恢复：IDB 累积奖池/世代后，模拟 IDB 不可用，
+     legacy 必须从镜像键恢复最后有效状态（而非旧 slot_jackpot 初始值）。 */
+  await reset();
+  {
+    var w = new CC.Wallet("slot"); await w.ready;
+    await w.setTo(100000, "TOPUP");
+    await w.setJackpot(1250000);
+    /* 多次下注推进奖池 + 一次认领推进世代 */
+    for (var i = 0; i < 3; i++) {
+      var b = await w.slotBet(1000, BETOPT);
+      await w.slotRefund(b.txn.id);
+    }
+    var st = await CC.IdbStore.open();
+    await st.setJackpot(1500000);
+    var epIdb = (await w.jackpotState()).jpepoch;
+    var jpIdb = await w.jackpot();
+    /* 模拟降级：清单键状态，只留 IDB 镜像键 */
+    localStorage.removeItem("slot_wallet_state");
+    var wl = new CC.Wallet("slot"); await wl.ready;   /* 同源构造（IDB 仍可用，验证镜像键存在） */
+    var mirrorJp = Number(localStorage.getItem("slot_jackpot") || 0);
+    var mirrorEp = Number(localStorage.getItem("slot_jp_epoch") || 0);
+    t("FI-29 IDB 奖池/世代镜像到 legacy 键（降级恢复凭据就绪）",
+      mirrorJp === jpIdb && mirrorEp === epIdb,
+      JSON.stringify({ mirrorJp: mirrorJp, mirrorEp: mirrorEp, jpIdb: jpIdb, epIdb: epIdb }));
+    /* 强制 legacy 后端读取镜像键 */
+    wl.backend = "legacy"; wl._st = null;
+    var state = await wl.jackpotState();
+    t("FI-29b legacy 从镜像键恢复奖池/世代（不丢 IDB 累积）",
+      state.jackpot === jpIdb && state.jpepoch === epIdb,
+      JSON.stringify(state));
+  }
+
   unpatchAll();
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");

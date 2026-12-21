@@ -382,7 +382,7 @@ window.CasinoCore = window.CasinoCore || {};
     return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["accounts", "txns", "log"], "readonly");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
-      var out = { credits: 0, card: 0, seq: 0, txns: [], log: [] };
+      var out = { credits: 0, card: 0, jackpot: null, jpepoch: 0, seq: 0, txns: [], log: [] };
       acc.get("seq").onsuccess = function (e) {
         out.seq = Math.max(0, Math.floor(e.target.result || 0));
       };
@@ -391,6 +391,13 @@ window.CasinoCore = window.CasinoCore || {};
       };
       acc.get("card").onsuccess = function (e) {
         out.card = Math.max(0, Math.floor(e.target.result || 0));
+      };
+      /* P1（R11）：奖池/世代并入快照——IDB→legacy 降级时据此恢复，不丢已累积奖池 */
+      acc.get("jackpot").onsuccess = function (e) {
+        out.jackpot = (e.target.result === undefined) ? null : Math.max(0, Math.floor(e.target.result));
+      };
+      acc.get("jpepoch").onsuccess = function (e) {
+        out.jpepoch = Math.max(0, Math.floor(e.target.result || 0));
       };
       txns.getAll().onsuccess = function (e) { out.txns = e.target.result || []; };
       log.getAll().onsuccess = function (e) {
@@ -617,6 +624,57 @@ window.CasinoCore = window.CasinoCore || {};
           };
         };
       };
+    });
+  };
+
+  /* P1（R11）：释放/完结认领——mode="release" 删除键（掉线归还，别的页可接手）；
+     mode="done" 标记为已结算（同一序号永久不可再认领）。 */
+  Store.prototype.finishBonusSpin = function (bonusId, idx, tabId, mode) {
+    var self = this;
+    var key = "bonus|" + bonusId + "#" + idx;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["settlements", "accounts"], "readwrite");
+      var st = tx.objectStore("settlements");
+      nextSeq(tx.objectStore("accounts"), tx);
+      st.get(key).onsuccess = function (e) {
+        var cur = e.target.result;
+        if (!cur || cur.tab !== tabId) { resolve({ ok: false, already: "not_owner" }); return; }
+        if (mode === "done") st.put({ type: "bonus_claim", bonusId: bonusId, idx: idx,
+                                      tab: tabId, t: cur.t, done: true }, key);
+        else st.delete(key);
+        resolve({ ok: true });
+      };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("finishBonusSpin failed")); };
+    });
+  };
+
+  /* P1（R11）：免费转序号原子认领——取随机数**之前**在账本登记 bonusId#idx，
+     同一序号只允许一个标签页取得认领权；带租约（TTL）防持锁页崩溃后永久锁死。
+     借用 settlements store，键 "bonus|bonusId#idx"。 */
+  Store.prototype.claimBonusSpin = function (bonusId, idx, tabId, ttlMs) {
+    var self = this;
+    var key = "bonus|" + bonusId + "#" + idx;
+    ttlMs = Math.max(1000, +ttlMs || 15000);
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["settlements", "accounts"], "readwrite");
+      var st = tx.objectStore("settlements"), acc = tx.objectStore("accounts");
+      nextSeq(acc, tx);
+      var result = null, now = Date.now();
+      st.get(key).onsuccess = function (e) {
+        var cur = e.target.result;
+        if (cur && cur.type === "bonus_claim" && cur.done === true) {
+          result = { ok: false, already: "settled", by: cur.tab }; return;   /* 该序号已结算 */
+        }
+        if (cur && cur.type === "bonus_claim" && cur.tab !== tabId && now - (cur.t || 0) < ttlMs) {
+          result = { ok: false, already: "claimed", by: cur.tab };   /* 已被别的标签页认领 */
+          return;
+        }
+        st.put({ type: "bonus_claim", bonusId: bonusId, idx: idx, tab: tabId,
+                 t: now, ttl: ttlMs }, key);
+        result = { ok: true, tab: tabId, t: now };
+      };
+      tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("claimBonusSpin failed")); };
     });
   };
 

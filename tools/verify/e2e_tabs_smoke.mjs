@@ -259,18 +259,118 @@ try {
     s.credits === 50900 && s.bonus && s.bonus.pending === null && s.bonus.idx === 6,
     JSON.stringify({ credits: s.credits, bonus: s.bonus }));
 
-  /* FI-23（R10）：停位已存但未算结果时，若具备 Jackpot 资格，恢复必须按固定停位
-     重判并用观察池值认领——不能静默把 jp 清零。 */
+  /* FI-23（R10/R11）：真实合格/不合格停位 + 精确金额断言。
+     合格停位从条带中搜索（真实五连 7），不合格停位明确无七；两者都按
+     pending 落盘的 jpEligible 恢复，验证资格判定与派彩精度。 */
   log("FI-23 jp eligible");
+  const jpSearch = await page.evaluate(`(function(){
+    var S=CasinoCore.slot;
+    var seven=[];
+    for (var i=0;i<5;i++){
+      var f=-1;
+      for (var j=0;j<S.REELS[i].length;j++) if (S.REELS[i][j]==="seven"||S.REELS[i][j]==="wild"){ f=j; break; }
+      if (f<0) return null;
+      seven.push(f);
+    }
+    var bad=[];
+    for (var i=0;i<5;i++){
+      var f=-1;
+      for (var j=0;j<S.REELS[i].length;j++) if (S.REELS[i][j]!=="seven"&&S.REELS[i][j]!=="wild"){ f=j; break; }
+      bad.push(f);
+    }
+    return { seven: seven, bad: bad };
+  })()`);
+  /* 合格停位：五轴均落在 seven/wild（对齐第 3 行中线） */
+  const goodPos = jpSearch.seven.map(p => (p + 1) % 64);
   const jpBonus = bonusP(9, null, 0, 0);
-  jpBonus.pending.pos = [0, 0, 0, 0, 0];   /* 任意固定停位 */
+  jpBonus.pending.pos = goodPos;
   jpBonus.pending.jpEligible = true;
   jpBonus.pending.jpSeen = 1250000;
   await prepareReload(jpBonus, 50000);
   s = await readState();
-  t("FI-23 免转恢复按资格重判 Jackpot（观察池值认领，账本校验）",
-    s.credits >= 50000 && s.bonus && s.bonus.pending === null && s.bonus.idx === 10,
-    JSON.stringify({ credits: s.credits, bonus: s.bonus }));
+  const normalWin23 = await page.evaluate(`(function(){
+    var S=CasinoCore.slotRound;
+    return S.spinOnce(${JSON.stringify(goodPos)},{betPerLine:1,activeLines:9,FREE_TRIGGER:15,FREE_MULT:3,MAX_WIN_MULT:5000},true).win;
+  })()`);
+  const expect23 = 50000 + normalWin23 + 1250000;
+  t("FI-23 合格停位恢复 Jackpot（精确金额/池重置/世代+1/bonus.paid）",
+    s.credits === expect23 && s.jackpot === 1250000 && s.bonus &&
+    s.bonus.pending === null && s.bonus.idx === 10 && s.bonus.paid === (normalWin23 + 1250000) &&
+    s.bonus.epoch === 2,
+    JSON.stringify({ credits: s.credits, expect: expect23, jackpot: s.jackpot, paid: s.bonus && s.bonus.paid, ep: s.bonus && s.bonus.epoch }));
+  /* 二次刷新不重复入账 */
+  await page.send("Page.reload", { ignoreCache: false });
+  await sleep(1200);
+  s = await readState();
+  t("FI-23b 合格停位存档重放：不重复派彩", s.credits === expect23 && s.bonus.pending === null,
+    "credits=" + s.credits);
+  /* 不合格停位 + jpEligible=false：只普通奖金，奖池/世代不变 */
+  const badPos = jpSearch.bad.map(p => (p + 1) % 64);
+  const badBonus = bonusP(12, null, 0, 0);
+  badBonus.pending.pos = badPos;
+  badBonus.pending.jpEligible = false;
+  badBonus.pending.jpSeen = 1250000;
+  await prepareReload(badBonus, 50000);
+  s = await readState();
+  const normalWinBad = await page.evaluate(`(function(){
+    var S=CasinoCore.slotRound;
+    return S.spinOnce(${JSON.stringify(badPos)},{betPerLine:1,activeLines:9,FREE_TRIGGER:15,FREE_MULT:3,MAX_WIN_MULT:5000},true).win;
+  })()`);
+  t("FI-23c 不合格停位不派 Jackpot（只普通奖金，池/世代不变）",
+    s.credits === 50000 + normalWinBad && s.jackpot === 1250000 && s.bonus.pending === null,
+    JSON.stringify({ credits: s.credits, expect: 50000 + normalWinBad, jackpot: s.jackpot }));
+
+  /* FI-28：面额 5 的免费转，停位已存结果未存刷新——恢复派彩必须等于
+     正常路径对同一停位的计算（coin × denom），不得漏乘面额。 */
+  log("FI-28");
+  const denomBonus = bonusP(11, null, 0, 0);
+  denomBonus.coin = 2; denomBonus.denom = 5; denomBonus.lines = 9;
+  denomBonus.pending.pos = [1, 2, 3, 4, 5];
+  await prepareReload(denomBonus, 50000);
+  s = await readState();
+  const fixedWin28 = await page.evaluate(`(function(){
+    var S=CasinoCore.slotRound;
+    return S.spinOnce([1,2,3,4,5],{betPerLine:2*5,activeLines:9,FREE_TRIGGER:15,FREE_MULT:3,MAX_WIN_MULT:5000},true).win;
+  })()`);
+  t("FI-28 免费转恢复含面额倍率（coin×denom 与正常路径一致）",
+    s.credits === 50000 + fixedWin28 && s.bonus && s.bonus.pending === null,
+    JSON.stringify({ credits: s.credits, expect: 50000 + fixedWin28, fixedWin: fixedWin28 }));
+
+  /* FI-27：两个真实页面同时认领同一免费转序号——只有一个取得认领权。
+     用 harness 双 target 直接并发调用账本 claimBonusSpin（页面取数前也走同一接口）。 */
+  log("FI-27");
+  const t3 = await fetch(`http://127.0.0.1:${DBG}/json/new?${encodeURIComponent(HARNESS)}`, { method: "PUT" }).then(r => r.json());
+  const third = makeConn(t3.webSocketDebuggerUrl);
+  await third.ready;
+  conns.push(third);
+  await third.send("Runtime.enable");
+  await sleep(500);
+  await first.send("Page.navigate", { url: HARNESS });
+  await sleep(500);
+  await first.evaluate(`(async function(){
+    await CasinoCore.IdbStore._resetForTest();
+    return true;
+  })()`);
+  const claimExpr = `(async function(){
+    var w=new CasinoCore.Wallet("slot"); await w.ready;
+    return await w.claimBonusSpin("fbfi27", 3, 15000);
+  })()`;
+  const [c1, c2] = await Promise.all([first.evaluate(claimExpr), third.evaluate(claimExpr)]);
+  const won = [c1, c2].filter(r => r && r.ok === true).length;
+  t("FI-27 双页面同时认领同一免费转序号 → 仅一个取得认领权",
+    won === 1 && [c1, c2].some(r => r.ok === false && r.already === "claimed"),
+    JSON.stringify([c1, c2]));
+  /* done 后不可再认领 */
+  await first.evaluate(`(async function(){
+    var w=new CasinoCore.Wallet("slot"); await w.ready;
+    return await w.finishBonusSpin("fbfi27", 3, "done");
+  })()`);
+  const c3 = await third.evaluate(claimExpr);
+  t("FI-27b 已结算序号永久不可再认领（防重复抽取）",
+    c3 && c3.ok === false && c3.already === "settled", JSON.stringify(c3));
+  await fetch(`http://127.0.0.1:${DBG}/json/close/${t3.id}`).catch(() => {});
+  try { third.ws.close(); } catch {}
+  await sleep(300);
 
   /* FI-24：__jackpot.payout 认领失败（epoch_stale）时不得通过 adjust 派发整池 */
   log("FI-24");

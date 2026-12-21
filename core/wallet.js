@@ -162,6 +162,16 @@ window.CasinoCore = window.CasinoCore || {};
     }
     save(this.creditsKey, Math.max(0, Math.floor(snap.credits || 0)));
     if (snap.card !== undefined) save(this.cardKey, Math.max(0, Math.floor(snap.card || 0)));
+    /* P1（R11）：IDB 奖池/世代镜像到 legacy 键——降级时据此恢复。
+       用镜像 seq 判断是否更新：旧快照不得覆盖新奖池/世代（防旧标签页回退）。 */
+    if (snap.jackpot != null || snap.jpepoch != null){
+      var jpSeq = loadNum("slot_jp_seq", 0);
+      if (snap.seq == null || snap.seq >= jpSeq){
+        if (snap.jackpot != null) save("slot_jackpot", Math.max(0, Math.floor(snap.jackpot)));
+        if (snap.jpepoch != null) save("slot_jp_epoch", Math.max(0, Math.floor(snap.jpepoch)));
+        if (snap.seq != null) save("slot_jp_seq", snap.seq);
+      }
+    }
     if (Array.isArray(snap.log)) {
       try { localStorage.setItem(JKEY, JSON.stringify(snap.log.slice(-JCAP))); } catch (e) {}
     }
@@ -180,6 +190,9 @@ window.CasinoCore = window.CasinoCore || {};
     if (res && res.seq != null) {
       var m = { credits: (res.balance != null) ? res.balance : res.credits, seq: res.seq };
       if (res.card != null) m.card = res.card;
+      /* P1（R11）：资金操作结果带奖池/世代时同步镜像——降级时恢复到最近一次有效状态 */
+      if (res.jackpot != null) m.jackpot = res.jackpot;
+      if (res.jpepoch != null) m.jpepoch = res.jpepoch;
       self._mirrorFrom(m);
       self._touchHb();
       /* P2-D（R8）：广播统一携带奖池状态（广播只是刷新信号，IDB 是权威数据源） */
@@ -484,6 +497,48 @@ window.CasinoCore = window.CasinoCore || {};
     });
   };
 
+  /* P1（R11）：免费转序号原子认领（双后端统一接口；legacy 走短租约锁）。
+     返回 {ok:true}|{ok:false,already:"claimed"}；失败时**不得**取随机数。 */
+  Wallet.prototype.claimBonusSpin = function (bonusId, idx, ttlMs) {
+    var self = this;
+    return this.ready.then(function () {
+      if (self.backend === "idb") return self._store.claimBonusSpin(bonusId, idx, self._tabId, ttlMs);
+      return self._locked(function () {
+        self._sync();
+        var st = self._legacyEnsure();
+        st.settlements = st.settlements || {};
+        var key = "bonus|" + bonusId + "#" + idx, now = Date.now();
+        var ttl = Math.max(1000, +ttlMs || 15000);
+        var cur = st.settlements[key];
+        if (cur && cur.type === "bonus_claim" && cur.tab !== self._tabId && now - (cur.t || 0) < ttl)
+          return { ok: false, already: "claimed", by: cur.tab };
+        st.settlements[key] = { type: "bonus_claim", bonusId: bonusId, idx: idx,
+                                tab: self._tabId, t: now, ttl: ttl };
+        self._commitLegacy();
+        return { ok: true, tab: self._tabId, t: now };
+      }).then(function (r) { return (r === undefined) ? { ok: false, already: "lock_failed" } : r; });
+    });
+  };
+
+  Wallet.prototype.finishBonusSpin = function (bonusId, idx, mode) {
+    var self = this;
+    return this.ready.then(function () {
+      if (self.backend === "idb") return self._store.finishBonusSpin(bonusId, idx, self._tabId, mode);
+      return self._locked(function () {
+        self._sync();
+        var st = self._legacyEnsure();
+        st.settlements = st.settlements || {};
+        var key = "bonus|" + bonusId + "#" + idx, cur = st.settlements[key];
+        if (!cur || cur.tab !== self._tabId) return { ok: false, already: "not_owner" };
+        if (mode === "done") st.settlements[key] = { type: "bonus_claim", bonusId: bonusId, idx: idx,
+                                                     tab: self._tabId, t: cur.t, done: true };
+        else delete st.settlements[key];
+        self._commitLegacy();
+        return { ok: true };
+      }).then(function (r) { return (r === undefined) ? { ok: false, already: "lock_failed" } : r; });
+    });
+  };
+
   Wallet.prototype.closeRound = function (ids, totalReturn, roundKey) {
     var self = this;
     ids = ids || [];
@@ -631,15 +686,19 @@ window.CasinoCore = window.CasinoCore || {};
       this.journal = Array.isArray(raw.journal) ? raw.journal : [];
       this._st = { credits: Math.max(0, Math.floor(raw.credits)), card: Math.max(0, Math.floor(raw.card || 0)), journal: this.journal,
                    settlements: (raw.settlements && typeof raw.settlements === "object") ? raw.settlements : {},
-                   /* P1-3（R5）：奖池并入 legacy 单键状态（旧档无此键则为 null，由页面池底兜底） */
-                   jackpot: (raw.jackpot === undefined || raw.jackpot === null) ? null : Math.max(0, Math.floor(raw.jackpot)),
-                   /* P1（R9）：世代随 legacy 状态持久化，刷新后认领校验可靠 */
-                   jpepoch: Math.max(0, Math.floor(raw.jpepoch || 0)) };
+                   /* P1（R11）：单键无奖池时回退 IDB 镜像键（IDB→legacy 降级恢复） */
+                   jackpot: (raw.jackpot !== undefined && raw.jackpot !== null)
+                             ? Math.max(0, Math.floor(raw.jackpot))
+                             : (localStorage.getItem("slot_jackpot") != null ? Math.max(0, Math.floor(loadNum("slot_jackpot", 0))) : null),
+                   /* P1（R9）：世代随 legacy 状态持久化；无值时回退 IDB 镜像键 */
+                   jpepoch: Math.max(0, Math.floor(raw.jpepoch != null ? raw.jpepoch : loadNum("slot_jp_epoch", 0))) };
     } else {
       this.journal = loadJournal();
       this._st = { credits: Math.max(0, Math.floor(loadNum(this.creditsKey, 0))),
                    card: Math.max(0, Math.floor(loadNum(this.cardKey, 0))), journal: this.journal,
-                   settlements: {}, jackpot: null, jpepoch: 0 };
+                   settlements: {},
+                   jackpot: (localStorage.getItem("slot_jackpot") != null ? Math.max(0, Math.floor(loadNum("slot_jackpot", 0))) : null),
+                   jpepoch: Math.max(0, Math.floor(loadNum("slot_jp_epoch", 0))) };
     }
     return this._st;
   };

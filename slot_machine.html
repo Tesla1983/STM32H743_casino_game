@@ -1498,7 +1498,7 @@
          用观察值作为 jpPay 向账本认领（账本校验世代与当前池值）；资格无法证明时按 0
          处理但**不清零已固定的池值证据**（jpSeen 保留在存档，供人工核对）。 */
       if (bonus.pending && bonus.pending.win == null && bonus.pending.pos){
-        var _cfgR = { betPerLine: bonus.coin, activeLines: bonus.lines,
+        var _cfgR = { betPerLine: bonus.coin * bonus.denom, activeLines: bonus.lines,   /* P1/R11：补面额倍率（正常每线注 = coin × denom） */
                       FREE_TRIGGER: FREE_TRIGGER, FREE_MULT: FREE_MULT, MAX_WIN_MULT: MAX_WIN_MULT };
         var _winR = CasinoCore.slotRound.spinOnce(bonus.pending.pos, _cfgR, true).win;
         var _jpR = 0;
@@ -2603,8 +2603,13 @@
   /* 视图收口：无论走 storage 兜底还是跨页广播，都先从权威账本 refresh() 再刷视图 */
   function refreshWalletView(){
     return wallet.refresh().then(function (snap) {
-      /* P2（R9）：跨标签页奖池视图同步——账本为权威，广播只是刷新信号 */
+      /* P2（R11）：跨标签页奖池视图同步——账本为权威，广播只是刷新信号。
+         同步权威世代到免费转链的**下一转**（无在途 pending 时）；进行中的
+         pending.epoch 是认领凭据，绝不能被覆盖。 */
       if (snap && typeof snap.jackpot === "number"){ jackpot = snap.jackpot; renderJackpot(true); }
+      if (snap && typeof snap.jpepoch === "number" && bonus && !bonus.pending){
+        bonus.epoch = snap.jpepoch; saveBonus();
+      }
       if (syncWalletFromStore()) updateHUD();
     }).catch(function () {
       if (syncWalletFromStore()) updateHUD();
@@ -2886,8 +2891,12 @@
      真正的「奖池扣减 + 玩家入账 + 结算登记」在随后的 wallet.slotSettle 单事务内完成。
      这样故障 B（派发后崩溃）不会造成"池子清了、玩家没收到钱"。 */
   function payoutJackpot(){
-    var paid = Math.floor(jackpot);
-    // 视图先按"即将重置"演出（真实值结算后由账本返回体写回，保持一致）
+    /* P2（R11）：只返回应派金额——庆祝动画/美元雨由账本认领**成功后**触发，
+       避免认领失败时仍播放「已中奖」演出。 */
+    return Math.floor(jackpot);
+  }
+  /* P2（R11）：认领成功后的庆祝演出（从 payoutJackpot 拆出） */
+  function celebrateJackpot(){
     usdRain();               // 全屏美元雨（持续，直到按键/点旋转）
     playJackpotSfx();        // airhorn → party 接力
     if (jackpotCardEl){
@@ -2901,7 +2910,6 @@
         updateJackpotFrozen();
       }, 2200);
     }
-    return paid;
   }
   // 派发资格徽标：只有「最大注」才点亮，让"必须最大注"这条一眼可见
   var jpEligEl = document.getElementById("jpElig");
@@ -2943,8 +2951,11 @@
       if (_r && _r.ok === true){
         credits = _r.balance;
         if (typeof _r.jackpot === "number"){ jackpot = _r.jackpot; renderJackpot(true); }
+        celebrateJackpot();   /* P2/R11：认领成功后才播庆祝 */
+        setSrcMsg("调试派发 +" + paid.toLocaleString("en-US") + "（奖池已重置回底池）");
       } else if (_r && _r.already === "settled"){
         credits = wallet.balance(); jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true);
+        setSrcMsg("奖池已被认领，视图已同步（未重复派发）");
       } else {
         /* P1（R10）：认领失败（epoch_stale 等）→ 只同步权威池视图，
            绝不能通过 adjust(paid) 把整池当普通奖金发出（绕过世代校验）。 */
@@ -2952,7 +2963,6 @@
         setSrcMsg("奖池已被其他会话认领，视图已同步（未派发）");
       }
       updateHUD();
-      setSrcMsg("调试派发 +" + paid.toLocaleString("en-US") + "（奖池已重置回底池）");
       return paid;
     },
     /* P1-C（R8）：调试修改奖池统一走账本 setJackpot（同事务推世代），不绕过世代管理 */
@@ -3552,6 +3562,16 @@
   async function doSpin(){
     if (spinning) return;
     var isFree = freeSpinsLeft > 0;
+    /* P1（R11）：本转配置快照——免费转最后一转 freeSpinsLeft-- 后，coinVal()/
+       denomVal()/activeLines() 会切回普通档位，导致最后一转用错注额、漏判 Jackpot。
+       在扣减次数**之前**固定本次旋转的冻结配置，后续所有计算只用快照。 */
+    var spinLines  = isFree ? frozenLines : LINE_TIERS[lineIdx];
+    var spinCoin   = isFree ? frozenCoin  : COIN_TIERS[coinIdx];
+    var spinDenom  = isFree ? frozenDenom : DENOM_TIERS[denomIdx];
+    var spinBetPerLine = spinCoin * spinDenom;
+    var spinIsMaxBet = spinLines === LINE_TIERS[LINE_TIERS.length-1]
+                    && spinCoin  === COIN_TIERS[COIN_TIERS.length-1]
+                    && spinDenom === DENOM_TIERS[DENOM_TIERS.length-1];
 
     // 随机源闸门：选中的来源必须已连上，否则不允许旋转。
     // 本游戏只有「H743 在线串口直供(online)」与「H743 离线快照+DRBG(offline)」两种来源，
@@ -3581,7 +3601,7 @@
         // 真·破产（credits<1 且 cardBalance<1）已有裂卡提示，不叠加
         return;
       }
-      wager = betVal();
+      wager = spinLines * spinBetPerLine;   /* P1/R11：用本转快照，不读会变化的档位 */
       /* P1-3（R5）：注金走账本流水，且**奖池累积同事务**完成（slotBet）。
          返回体给出权威余额与实际注入量 jpAdded：故障 A（下注后崩溃）不再让池子
          白吃幽灵投注——账本要么同时落"扣款+累积"，要么都不落。 */
@@ -3600,6 +3620,18 @@
       playSfx("click");            // 旋转按钮（收银机 kaching）：仅正常下注启动时响
       hasClick = true;
     } else {
+      /* P1（R11）：取随机数**之前**先向账本原子认领本转序号——两标签页同时消费同一
+         免费转时，只有一个能取得认领权并抽停位；另一个只同步状态，绝不重复抽取。 */
+      if (bonus){
+        var _claim = await wallet.claimBonusSpin(bonus.id, bonus.idx);
+        if (!_claim || _claim.ok !== true){
+          /* 已被别的标签页认领：同步权威状态与本页视图，不消耗次数、不抽停位。 */
+          await refreshWalletView();
+          bonus = loadBonus(); syncFreeFromBonus(); updateHUD();
+          spinning = false; spinBtn.disabled = false;
+          return;
+        }
+      }
       freeSpinsLeft--;
       /* P1-A（R7）：每消耗一次免费转即刻落盘剩余次数 + 在途标记（pending，未结算的
          该转序号）。崩溃/掉线后恢复据此归还或直接入账，不丢转、不重复派彩。 */
@@ -3633,6 +3665,8 @@
         freeSpinsLeft++;           // 免费转同样退回：这一转没真正用掉，不能白扣
         /* P1-A（R7）：掉线退回的免费转必须同步落盘——否则刷新后持久化记录少一次 */
         if (bonus){ bonus.left = freeSpinsLeft; bonus.pending = null; saveBonus(); }
+        /* P1（R11）：释放序号认领，别的标签页可接手本转 */
+        if (bonus) wallet.finishBonusSpin(bonus.id, bonus.idx, "release").catch(function(){});
       }
       spinning = false; spinBtn.disabled = false; updateHUD();
       notifySourceDrop();
@@ -3645,7 +3679,7 @@
     if (isFree && bonus && bonus.pending){
       bonus.pending.pos = pos;
       bonus.pending.jpSeen = Math.floor(jackpot);
-      bonus.pending.jpEligible = ((isMaxBet() && hasSevenFive(expandWilds(gridFrom(pos)))) ||
+      bonus.pending.jpEligible = ((spinIsMaxBet && hasSevenFive(expandWilds(gridFrom(pos)))) ||
                                   Math.floor(jackpot) >= JACKPOT_MUSTHIT);
       bonus.pending.jpBase = JACKPOT_BASE;
       saveBonus();
@@ -3688,13 +3722,13 @@
       // JACKPOT：最大注 + 任意激活线五连 7（含扩展 WILD）→ 派发整池并重置；
       // 或池子到达「必出上限」→ 本局必派（本机单级奖池的 must-hit-by）。
       var jpPaid = 0, mustHit = false;
-      if (isMaxBet() && hasSevenFive(expandWilds(rawGrid))) jpPaid = payoutJackpot();
+      if (spinIsMaxBet && hasSevenFive(expandWilds(rawGrid))) jpPaid = payoutJackpot();   /* P1/R11：快照判资格 */
       if (jpPaid === 0 && jackpot >= JACKPOT_MUSTHIT){ jpPaid = payoutJackpot(); mustHit = true; }
 
       /* P2-7（R6）：正常派彩改由引擎 slotRound.spinOnce 统一口径计算——
          线奖 ×FREE_MULT、scatter 派彩不乘、单局封顶全部取引擎结果，
          页面只负责展示与账本。生产与测试模型共用同一套规则，杜绝规则漂移。 */
-      var _spinCfg = { betPerLine: betPerLine(), activeLines: activeLines(),
+      var _spinCfg = { betPerLine: spinBetPerLine, activeLines: spinLines,   /* P1/R11：本转快照 */
                        FREE_TRIGGER: FREE_TRIGGER, FREE_MULT: FREE_MULT, MAX_WIN_MULT: MAX_WIN_MULT };
       var _spin = CasinoCore.slotRound.spinOnce(pos, _spinCfg, isFree);
       var normalWin = _spin.win, capped = _spin.capped, scatN = _spin.scat;   /* 口径统一取自引擎 */
@@ -3704,6 +3738,7 @@
          同事务提交，崩溃则两者都不生效，恢复后仍可正常派发。
          roundKey = 本局注金流水 id（唯一）；免费转用 bonusId#spinIndex 作幂等键（P2-3/R6）。 */
       var totalWin = normalWin + jpPaid;
+      var jpClaimed = false;   /* P2/R11：账本认领成功标记——庆祝演出只在此为真时触发 */
       /* P1-A（R7）：RESULT_READY——结果已算出但未入账，落盘。崩溃恢复按此直接
          走账本幂等入账（键 bonusId#idx），不重转、不重复派彩。 */
       if (isFree && bonus && bonus.pending){
@@ -3718,6 +3753,7 @@
           if (_st1 && _st1.ok === true){
             credits = _st1.balance;
             if (typeof _st1.jackpot === "number"){ jackpot = _st1.jackpot; renderJackpot(true); }
+            if (jpPaid > 0) jpClaimed = true;   /* P2/R11：认领成功 */
           } else if (_st1 && _st1.already === "settled"){
             /* 幂等命中：本局此前已入账 */
             credits = wallet.balance();
@@ -3745,6 +3781,7 @@
         if (_so === "ok"){
           credits = _sf.balance;
           if (typeof _sf.jackpot === "number"){ jackpot = _sf.jackpot; renderJackpot(true); }
+          if (jpPaid > 0) jpClaimed = true;   /* P2/R11：认领成功 */
           if (bonus && typeof _sf.jpepoch === "number") bonus.epoch = _sf.jpepoch;   /* 世代同步 */
         } else if (_so === "settled"){
           /* 幂等命中：此前已入账过——只同步权威视图，不再累计派彩 */
@@ -3763,6 +3800,8 @@
         }
         /* 本转已完成（或已幂等入账/已降级结算）——推进序号、清在途、落盘 */
         if (bonus){
+          /* P1（R11）：本序号认领标记为 done（永久不可再被别的页抽取） */
+          await wallet.finishBonusSpin(bonus.id, bonus.idx, "done").catch(function(){});
           bonus.settledIdx = bonus.idx;
           if (_so === "ok") bonus.paid += totalWin;
           bonus.idx = (bonus.idx || 0) + 1;
@@ -3803,7 +3842,9 @@
         setSrcMsg((isFree?"免费转中 ":"") + "★ " + scatN + " scatter → +" + FREE_TRIGGER + " 免费转");
       }
       if (jpPaid > 0){
-        setSrcMsg((mustHit ? "★★ 必出上限触发 · JACKPOT 派发 +" : "★★ JACKPOT 派发 +") + jpPaid.toLocaleString("en-US") + " ★★");
+        if (jpClaimed){ celebrateJackpot();   /* P2/R11：认领成功后才播放庆祝演出 */
+          setSrcMsg((mustHit ? "★★ 必出上限触发 · JACKPOT 派发 +" : "★★ JACKPOT 派发 +") + jpPaid.toLocaleString("en-US") + " ★★");
+        } else { setSrcMsg("奖池已被其他会话认领，本局未派发 JACKPOT（普通奖金照常结算）"); }
       } else if (capped){
         setSrcMsg("单局封顶 " + MAX_WIN_MULT + "× 总注，超出部分不计");
       }
