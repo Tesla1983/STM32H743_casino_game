@@ -1493,6 +1493,32 @@
        win 已算出 → 直接走账本幂等入账（不重转）；win 未算出 → 归还该转次数重转。 */
     bonus = loadBonus();
     if (bonus){
+      /* P1（R12）：启动恢复必须先参与原子认领——与正常 doSpin 同一套机制。
+         claimed（别的页持有有效租约）→ 本页不动 pending、不结算、不归还；
+         settled（done）→ 序号已结算，只清 pending 并推进；
+         ok → 取得令牌（旧 token 失效），先固化结果再带令牌结算。 */
+      var _restoreAbort = false;
+      if (bonus.pending){
+        var _rc = await wallet.claimBonusSpin(bonus.id, bonus.pending.idx);
+        if (_rc && _rc.already === "claimed"){
+          _restoreAbort = true;                       /* 另一页正在处理本转 */
+        } else if (_rc && _rc.already === "settled"){
+          bonus.pending = null;
+          bonus.settledIdx = bonus.idx; bonus.idx = bonus.idx + 1;
+          bonus.left = Math.max(0, bonus.left);
+          saveBonus();
+          _restoreAbort = true;
+        } else if (_rc && _rc.ok === true){
+          bonus.pending.tok = _rc.tok;                /* P1/R12：令牌随 pending 持久化 */
+          saveBonus();
+        }
+      }
+      if (_restoreAbort){
+        syncFreeFromBonus();
+        if (typeof updateHUD === "function") updateHUD();
+        setTimeout(function(){ if (freeSpinsLeft > 0 && !spinning) doSpin(); }, 600);
+        return;
+      }
       /* P1-C（R8）/P1（R10）：在途转已有停位（SPINNING 后崩溃）——按停位**固定结果**继续计算，
          不重抽。Jackpot 资格按同一停位重判：pending 已固定观察池值/世代，若具备资格则
          用观察值作为 jpPay 向账本认领（账本校验世代与当前池值）；资格无法证明时按 0
@@ -1512,7 +1538,9 @@
         var _pw = bonus.pending, _pk = bonus.id + "#" + _pw.idx;
         var _pr = await wallet.slotSettle(null, _pw.win, _pk,
                         { jpPay: _pw.jp || 0, jpBase: JACKPOT_BASE,
-                          expectedEpoch: (_pw.epoch != null) ? _pw.epoch : undefined });
+                          expectedEpoch: (_pw.epoch != null) ? _pw.epoch : undefined,
+                          claimTok: (_pw.tok != null) ? _pw.tok : undefined,
+                          claimTab: wallet._tabId });
         /* P1-B（R8）：三态判定——拒绝（epoch_stale）绝不清 pending 当成功 */
         if (_pr && (_pr.ok === true || _pr.already === "settled")){
           bonus.pending = null;
@@ -1528,6 +1556,10 @@
             jackpot = (await wallet.jackpot()) || jackpot;
           }
           saveBonus();
+        } else if (_pr && (_pr.already === "claim_lost")){
+          /* P1（R12）：令牌失效（另一页接管了本转）——放弃本页恢复，保留 pending 给对方 */
+          if (typeof updateHUD === "function") updateHUD();
+          return;
         } else {
           /* epoch_stale：先同步权威池，再用原键只结算普通中奖部分（奖池金额不计入） */
           if ((_pw.jp || 0) > 0){ jackpot = (await wallet.jackpot()) || jackpot; }
@@ -1545,7 +1577,9 @@
         }
         if (typeof updateHUD === "function") updateHUD();
       } else if (bonus.pending){
-        /* 在途但未出结果（取数前/计算前崩溃）：归还该转次数，重转该序号 */
+        /* 在途但未出结果（取数前/计算前崩溃）：归还该转次数并释放认领 */
+        if (bonus.pending && bonus.pending.tok != null)
+          wallet.finishBonusSpin(bonus.id, bonus.pending.idx, "release").catch(function(){});
         bonus.left = bonus.left + 1; bonus.pending = null; saveBonus();
       }
       syncFreeFromBonus();
@@ -3559,8 +3593,10 @@
   }
 
   /* ---------------- 旋转动画 ---------------- */
+  var _opSeq = 0;   /* P1（R12）：同页双击重入闸门——同步自增，await 后校验仍是最新 ops */
   async function doSpin(){
     if (spinning) return;
+    var myOp = ++_opSeq;
     var isFree = freeSpinsLeft > 0;
     /* P1（R11）：本转配置快照——免费转最后一转 freeSpinsLeft-- 后，coinVal()/
        denomVal()/activeLines() 会切回普通档位，导致最后一转用错注额、漏判 Jackpot。
@@ -3580,6 +3616,7 @@
       notifySourceBlocked();
       return;
     }
+    if (myOp !== _opSeq) return;   /* P1（R12）：被更晚的点击取代——放弃本次 */
     if (entropyStrictDenied()){        // P0-4：strict 桥已降级（离线快照/板不健康）——禁止旋转
       setSrcMsgKey("src.msg.strictDenied");
       shakeSpin();
@@ -3624,6 +3661,7 @@
          免费转时，只有一个能取得认领权并抽停位；另一个只同步状态，绝不重复抽取。 */
       if (bonus){
         var _claim = await wallet.claimBonusSpin(bonus.id, bonus.idx);
+        if (myOp !== _opSeq) return;   /* P1（R12）：被更晚点击取代——不消耗次数 */
         if (!_claim || _claim.ok !== true){
           /* 已被别的标签页认领：同步权威状态与本页视图，不消耗次数、不抽停位。 */
           await refreshWalletView();
@@ -3631,11 +3669,12 @@
           spinning = false; spinBtn.disabled = false;
           return;
         }
+        bonus.pending = { idx: bonus.idx, epoch: bonus.epoch, tok: _claim.tok };   /* P1/R12：令牌随 pending 持久化 */
       }
       freeSpinsLeft--;
       /* P1-A（R7）：每消耗一次免费转即刻落盘剩余次数 + 在途标记（pending，未结算的
          该转序号）。崩溃/掉线后恢复据此归还或直接入账，不丢转、不重复派彩。 */
-      if (bonus){ bonus.left = freeSpinsLeft; bonus.pending = { idx: bonus.idx, epoch: bonus.epoch }; saveBonus(); }
+      if (bonus){ bonus.left = freeSpinsLeft; if (!bonus.pending) bonus.pending = { idx: bonus.idx, epoch: bonus.epoch }; saveBonus(); }
     }
     clearTimeout(_settleT);        // 上一局的落定定时器作废，避免它提前解除本局的 settling
     settling = false;
@@ -3774,7 +3813,9 @@
         var _bkey = (bonus) ? (bonus.id + "#" + (bonus.idx || 0)) : null;
         var _sf = await wallet.slotSettle(null, totalWin, _bkey,
                       { jpPay: jpPaid, jpBase: JACKPOT_BASE,
-                        expectedEpoch: (bonus && bonus.pending && bonus.pending.epoch != null) ? bonus.pending.epoch : undefined });
+                        expectedEpoch: (bonus && bonus.pending && bonus.pending.epoch != null) ? bonus.pending.epoch : undefined,
+                        claimTok: (bonus && bonus.pending && bonus.pending.tok != null) ? bonus.pending.tok : undefined,
+                        claimTab: wallet._tabId });   /* P1/R12：结算事务校验认领令牌 + 同事务标 done */
         var _so = (_sf && _sf.ok === true) ? "ok"
                 : (_sf && _sf.already === "settled") ? "settled"
                 : "rejected";
@@ -3800,12 +3841,14 @@
         }
         /* 本转已完成（或已幂等入账/已降级结算）——推进序号、清在途、落盘 */
         if (bonus){
-          /* P1（R11）：本序号认领标记为 done（永久不可再被别的页抽取） */
-          await wallet.finishBonusSpin(bonus.id, bonus.idx, "done").catch(function(){});
+          /* P1（R11/R12）：认领 done 标记已由 slotSettle 同事务写入（令牌校验通过时）；
+             此处只推进本地序号/派彩。 */
           bonus.settledIdx = bonus.idx;
           if (_so === "ok") bonus.paid += totalWin;
           bonus.idx = (bonus.idx || 0) + 1;
           bonus.pending = null;
+          /* P2（R12）：无论认领成败，本转结束后同步权威世代到下一转（不覆盖进行中 pending） */
+          try { var _epSync = await wallet.jackpotState(); if (_epSync && typeof _epSync.jpepoch === "number") bonus.epoch = _epSync.jpepoch; } catch(e) {}
           saveBonus();
         }
       }
@@ -3821,10 +3864,11 @@
 
       if (scatN >= 3){
         playSfx("free");
-        // 锁定触发这一手的线数/币数/面额，作为整段免费转的冻结注额
-        frozenLines = activeLines();
-        frozenCoin = coinVal();
-        frozenDenom = denomVal();
+        /* P1（R12）：触发时冻结配置必须沿用本转快照——最后一转 freeSpinsLeft 已减到 0，
+           activeLines()/coinVal()/denomVal() 会切回普通档位，不能用它们重新冻结。 */
+        frozenLines = spinLines;
+        frozenCoin = spinCoin;
+        frozenDenom = spinDenom;
         freeSpinsLeft += FREE_TRIGGER;
         /* P2-3（R6）：免费转链持久化——首次触发建 bonus 记录（新链则新 id）；
            续转（免费转中再触发）沿用同一 bonus，仅累加次数。

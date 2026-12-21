@@ -175,6 +175,30 @@ window.CasinoCore = window.CasinoCore || {};
     if (Array.isArray(snap.log)) {
       try { localStorage.setItem(JKEY, JSON.stringify(snap.log.slice(-JCAP))); } catch (e) {}
     }
+    /* P1（R12）：统一单键镜像（slot_wallet_state v2）——IDB 作为权威时持续同步，
+       降级启动时 _legacyEnsure 直接读到最新余额/卡/奖池/世代/settlements（不再被
+       旧单键状态覆盖）。seq 守卫防旧标签页回退。 */
+    try {
+      var curState = null;
+      try { curState = JSON.parse(localStorage.getItem(STATE_KEY)); } catch (e2) {}
+      var stSeq = (curState && curState.seq != null) ? curState.seq : 0;
+      if (snap.seq == null || snap.seq >= stSeq) {
+        var stOut = {
+          v: 2,
+          credits: Math.max(0, Math.floor(snap.credits || 0)),
+          card: Math.max(0, Math.floor(snap.card || (curState && curState.card) || 0)),
+          journal: (curState && Array.isArray(curState.journal)) ? curState.journal : [],
+          settlements: (snap.settlements && typeof snap.settlements === "object")
+                         ? snap.settlements : ((curState && curState.settlements) || {}),
+          jackpot: (snap.jackpot != null) ? Math.max(0, Math.floor(snap.jackpot))
+                    : ((curState && curState.jackpot != null) ? curState.jackpot : null),
+          jpepoch: (snap.jpepoch != null) ? Math.max(0, Math.floor(snap.jpepoch))
+                    : ((curState && curState.jpepoch != null) ? curState.jpepoch : 0),
+          seq: (snap.seq != null) ? snap.seq : stSeq
+        };
+        try { localStorage.setItem(STATE_KEY, JSON.stringify(stOut)); } catch (e3) {}
+      }
+    } catch (e4) {}
   };
 
   /* 银行卡余额（同步读镜像） */
@@ -198,13 +222,31 @@ window.CasinoCore = window.CasinoCore || {};
       /* P2-D（R8）：广播统一携带奖池状态（广播只是刷新信号，IDB 是权威数据源） */
       notifyOthers(self.game, { credits: m.credits, card: (m.card != null) ? m.card : self.cardBalance(), seq: m.seq,
                                 jackpot: res.jackpot, jpepoch: res.jpepoch });
-      return Promise.resolve(res);
+      /* P1（R12）：settlements 镜像到单键状态（降级仍保幂等键） */
+      return self._store.listSettlements().then(function (ss) {
+        self._mirrorSettlementsToState(ss);
+        return res;
+      }).catch(function () { return res; });
     }
     return this._store.snapshot().then(function (snap) {
       self._mirrorFrom(snap);
       notifyOthers(self.game, snap);
       return res;
     });
+  };
+
+  /* P1（R12）：把 IDB settlements 合并进统一单键镜像（不覆盖更旧/更少） */
+  Wallet.prototype._mirrorSettlementsToState = function (ss) {
+    if (!ss || typeof ss !== "object") return;
+    try {
+      var cur = null;
+      try { cur = JSON.parse(localStorage.getItem(STATE_KEY)); } catch (e) {}
+      if (!cur || cur.v !== 2) return;
+      var merged = cur.settlements && typeof cur.settlements === "object" ? cur.settlements : {};
+      for (var k in ss) merged[k] = ss[k];
+      cur.settlements = merged;
+      localStorage.setItem(STATE_KEY, JSON.stringify(cur));
+    } catch (e2) {}
   };
 
   /* ================= P0-2：legacy 跨页短租约锁 =================
@@ -510,12 +552,16 @@ window.CasinoCore = window.CasinoCore || {};
         var key = "bonus|" + bonusId + "#" + idx, now = Date.now();
         var ttl = Math.max(1000, +ttlMs || 15000);
         var cur = st.settlements[key];
+        /* P1（R12）：done 永久有效——不论标签页/租约是否过期，都不能再认领 */
+        if (cur && cur.type === "bonus_claim" && cur.done === true)
+          return { ok: false, already: "settled", by: cur.tab };
         if (cur && cur.type === "bonus_claim" && cur.tab !== self._tabId && now - (cur.t || 0) < ttl)
           return { ok: false, already: "claimed", by: cur.tab };
+        var tok = ((cur && typeof cur.tok === "number") ? cur.tok : 0) + 1;   /* P1/R12：fencing token */
         st.settlements[key] = { type: "bonus_claim", bonusId: bonusId, idx: idx,
-                                tab: self._tabId, t: now, ttl: ttl };
+                                tab: self._tabId, tok: tok, t: now, ttl: ttl };
         self._commitLegacy();
-        return { ok: true, tab: self._tabId, t: now };
+        return { ok: true, tab: self._tabId, tok: tok, t: now };
       }).then(function (r) { return (r === undefined) ? { ok: false, already: "lock_failed" } : r; });
     });
   };
@@ -952,7 +998,15 @@ window.CasinoCore = window.CasinoCore || {};
     st.settlements = st.settlements || {};
     opt = opt || {};
     var skey = roundKey ? (this.game + "|" + roundKey) : null;
-    if (skey && st.settlements[skey] != null) return { ok: false, already: "settled", balance: st.credits };
+    /* P1（R12）：免费转结算须持有效认领令牌（claimTok）——过期/被接管即拒绝 */
+    var ckey = (roundKey && opt.claimTok != null) ? ("bonus|" + roundKey) : null;
+    var ccur = ckey ? st.settlements[ckey] : null;
+    if (ckey && (!ccur || ccur.type !== "bonus_claim" || ccur.tok !== opt.claimTok ||
+                 (opt.claimTab && ccur.tab !== opt.claimTab)))
+      return { ok: false, already: "claim_lost", balance: st.credits };
+    if (skey && st.settlements[skey] != null) {
+      return { ok: false, already: "settled", balance: st.credits };
+    }
     var e = id ? this._lookup(id) : null;
     if (id) {
       if (!e) return { ok: false, already: "missing", balance: st.credits };
@@ -981,6 +1035,7 @@ window.CasinoCore = window.CasinoCore || {};
     st.journal.push({ id: id || uid(), game: this.game, type: "SETTLE", amount: payout, before: bal,
                       after: st.credits, status: "SETTLED", t: Date.now(), round: roundKey || null });
     if (skey) st.settlements[skey] = { total: payout, t: Date.now(), jpPay: Math.floor(opt.jpPay || 0) };
+    if (ckey && ccur) ccur.done = true;   /* P1/R12：同事务标记 done（legacy 单键原子写） */
     this._commitLegacy();
     /* P1（R9）：返回实际世代（未认领不推进） */
     return { ok: true, balance: st.credits, jackpot: jp1, jpepoch: (opt.jpPay > 0) ? ep0 + 1 : ep0 };
