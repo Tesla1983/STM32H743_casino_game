@@ -38,8 +38,33 @@ window.CasinoCore = window.CasinoCore || {};
   "use strict";
 
   var DB_NAME = "casino_wallet";
-  var DB_VER = 7;
+  var DB_VER = 8;
   var LOG_CAP = 200;
+  /* P2（R26）：冷表容量上限——logArchive/txnsArchive 滚动保留最近 N 条；
+     settlementsArchive 超限后最老记录压成 128-bit 封存指纹（幂等证据永续、体积可控）。 */
+  var LOG_ARCHIVE_CAP = 2000;
+  var TXN_ARCHIVE_CAP = 2000;
+  var SETTLE_ARCHIVE_CAP = 1000;
+
+  /* P2（R26）：结算键 128-bit 确定性指纹（与 wallet.js 保持一致）——用于冷表压缩封存 */
+  function settleHash(s) {
+    s = String(s);
+    var h1 = 1779033703, h2 = 3144134277, h3 = 1013904242, h4 = 2773480762;
+    for (var i = 0, k; i < s.length; i++) {
+      k = s.charCodeAt(i);
+      h1 = h2 ^ Math.imul(h1 ^ k, 597399067);
+      h2 = h3 ^ Math.imul(h2 ^ k, 2869860233);
+      h3 = h4 ^ Math.imul(h3 ^ k, 951274213);
+      h4 = h1 ^ Math.imul(h4 ^ k, 2716044179);
+    }
+    h1 = Math.imul(h3 ^ (h1 >>> 18), 597399067);
+    h2 = Math.imul(h4 ^ (h2 >>> 22), 2869860233);
+    h3 = Math.imul(h1 ^ (h3 >>> 17), 951274213);
+    h4 = Math.imul(h2 ^ (h4 >>> 19), 2716044179);
+    h1 ^= (h2 ^ h3 ^ h4); h2 ^= h1; h3 ^= h1; h4 ^= h1;
+    function hx(n) { return ("00000000" + (n >>> 0).toString(16)).slice(-8); }
+    return hx(h1) + hx(h2) + hx(h3) + hx(h4);
+  }
 
   /* P1-1：交易 ID 与游戏随机性明确分离——优先 crypto 128bit；
      Date.now+Math.random 仅作最后回退（Node 桩环境）。 */
@@ -107,8 +132,11 @@ window.CasinoCore = window.CasinoCore || {};
         if (!db.objectStoreNames.contains("txnsArchive")) db.createObjectStore("txnsArchive", { keyPath: "id" });
         /* P2（R24）：统计幂等事件回执的永久精确存储（localStorage 热 marks 只是缓存） */
         if (!db.objectStoreNames.contains("winMarks")) db.createObjectStore("winMarks");
-        /* P2（R25）：settlements 归档冷表——历史结算幂等证据迁出热表，永不直接删除 */
+        /* P2（R25/R26）：settlements 归档冷表 + 封存指纹表（超冷表上限后压缩保留幂等） */
         if (!db.objectStoreNames.contains("settlementsArchive")) db.createObjectStore("settlementsArchive");
+        if (!db.objectStoreNames.contains("settlementSeals")) db.createObjectStore("settlementSeals");
+        /* P2（R26）：终态交易冷表超限后的幂等封存（哈希 → 极简元数据，专区独立避免与结算键混淆） */
+        if (!db.objectStoreNames.contains("txnSeals")) db.createObjectStore("txnSeals");
       };
       req.onsuccess = function () {
         var db = req.result;
@@ -207,9 +235,10 @@ window.CasinoCore = window.CasinoCore || {};
     payout = Math.max(0, Math.floor(payout || 0));
     var self = this;
     return new Promise(function (resolve, reject) {
-      var tx = self.db.transaction(["accounts", "txns", "log", "winEvents", "txnsArchive"], "readwrite");
+      var tx = self.db.transaction(["accounts", "txns", "log", "winEvents", "txnsArchive", "txnSeals"], "readwrite");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
       var winEvents = tx.objectStore("winEvents"), txArch = tx.objectStore("txnsArchive");
+      var txnSeals = tx.objectStore("txnSeals");
       nextSeq(acc, tx);
       var result = null;
       tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
@@ -219,13 +248,12 @@ window.CasinoCore = window.CasinoCore || {};
         txns.get(id).onsuccess = function (e2) {
           var t = e2.target.result;
           if (!t) {
-            /* P2（R22）：热表未命中时查冷表——已归档终态交易仍返回幂等终态，不退化为 missing */
-            txArch.get(id).onsuccess = function (ae) {
-              var a = ae.target.result;
+            /* P2（R22/R26）：热表未命中时查冷表 → 封存指纹——已归档/已封存终态交易仍返回幂等终态，不退化为 missing */
+            txnGet(txns, txArch, txnSeals, id, expectedGame, function (a, arch) {
               if (!a) { result = { ok: false, already: "missing", balance: bal }; return; }
-              if (expectedGame && a.game !== expectedGame) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
+              if (expectedGame && a.game && a.game !== expectedGame) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
               result = { ok: false, already: String(a.status || "").toLowerCase(), balance: bal, archived: true };
-            };
+            });
             return;
           }
           if (expectedGame && t.game !== expectedGame) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
@@ -248,9 +276,10 @@ window.CasinoCore = window.CasinoCore || {};
   Store.prototype.refund = function (id, expectedGame) {
     var self = this;
     return new Promise(function (resolve, reject) {
-      var tx = self.db.transaction(["accounts", "txns", "log", "txnsArchive"], "readwrite");
+      var tx = self.db.transaction(["accounts", "txns", "log", "txnsArchive", "txnSeals"], "readwrite");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
       var txArch = tx.objectStore("txnsArchive");
+      var txnSeals = tx.objectStore("txnSeals");
       nextSeq(acc, tx);
       var result = null;
       tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
@@ -260,12 +289,11 @@ window.CasinoCore = window.CasinoCore || {};
         txns.get(id).onsuccess = function (e2) {
           var t = e2.target.result;
           if (!t) {
-            txArch.get(id).onsuccess = function (ae) {
-              var a = ae.target.result;
+            txnGet(txns, txArch, txnSeals, id, expectedGame, function (a, arch) {
               if (!a) { result = { ok: false, already: "missing", balance: bal }; return; }
-              if (expectedGame && a.game !== expectedGame) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
+              if (expectedGame && a.game && a.game !== expectedGame) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
               result = { ok: false, already: String(a.status || "").toLowerCase(), balance: bal, archived: true };
-            };
+            });
             return;
           }
           if (expectedGame && t.game !== expectedGame) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
@@ -290,10 +318,12 @@ window.CasinoCore = window.CasinoCore || {};
     ids = ids || [];
     var self = this;
     return new Promise(function (resolve, reject) {
-      var tx = self.db.transaction(["accounts", "txns", "log", "settlements", "settlementsArchive", "txnsArchive"], "readwrite");
+      var tx = self.db.transaction(["accounts", "txns", "log", "settlements", "settlementsArchive", "settlementSeals", "txnsArchive", "txnSeals"], "readwrite");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
       var settlements = tx.objectStore("settlements"), setArch = tx.objectStore("settlementsArchive");
+      var setSeals = tx.objectStore("settlementSeals");
       var txArch = tx.objectStore("txnsArchive");
+      var txnSeals = tx.objectStore("txnSeals");
       nextSeq(acc, tx);
       var result = null;
       tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
@@ -303,7 +333,7 @@ window.CasinoCore = window.CasinoCore || {};
         var bal = Math.max(0, Math.floor(e.target.result || 0));
         function checkSettled(then) {
           if (!skey) { then(); return; }
-          settleGet(settlements, setArch, skey, function (sv) {
+          settleGet(settlements, setArch, setSeals, skey, function (sv) {
             if (sv) { result = { ok: false, already: "settled", balance: bal, settlement: sv }; return; }
             then();
           });
@@ -341,18 +371,17 @@ window.CasinoCore = window.CasinoCore || {};
                          closedIds: targets.map(function (t) { return t.id; }) };   /* P1（R14）：真正完成状态转换的交易 */
             }
             if (missing.length) {
-              /* P2（R22）：热表缺失的 id 查冷表归档——已归档终态仍按已结算拒绝，不退化为 missing */
+              /* P2（R22/R26）：热表缺失的 id 查冷表归档 → 封存指纹——终态仍按已结算拒绝，不退化为 missing */
               var left = missing.length, archFail = null;
               missing.forEach(function (mid) {
-                txArch.get(mid).onsuccess = function (ae) {
-                  var a = ae.target.result;
+                txnGet(txns, txArch, txnSeals, mid, null, function (a, arch) {
                   if (a && a.status && a.status !== "PENDING") archFail = archFail || String(a.status).toLowerCase();
                   else archFail = archFail || "missing";
                   if (--left === 0) {
                     if (archFail) result = { ok: false, already: archFail, balance: bal, archived: true };
                     else finishClose();
                   }
-                };
+                });
               });
               return;
             }
@@ -442,57 +471,171 @@ window.CasinoCore = window.CasinoCore || {};
     });
   };
 
-  /* P2（R25）：结算幂等记录读取——热表未命中回退归档冷表（归档后仍识别已结算/已认领） */
-  function settleGet(hot, arch, key, cb) {
+  /* P2（R25/R26）：结算幂等记录读取——热表 → 归档冷表 → 封存指纹（归档压缩后仍识别已结算） */
+  function settleGet(hot, arch, seals, key, cb) {
     hot.get(key).onsuccess = function (e) {
       var v = e.target.result;
       if (v !== undefined && v !== null) { cb(v, false); return; }
-      arch.get(key).onsuccess = function (ae) { cb(ae.target.result || null, true); };
+      arch.get(key).onsuccess = function (ae) {
+        var av = ae.target.result;
+        if (av !== undefined && av !== null) { cb(av, true); return; }
+        if (!seals) { cb(null, false); return; }
+        seals.get(settleHash(key)).onsuccess = function (se) {
+          var sv = se.target.result;
+          if (sv !== undefined && sv !== null) {
+            cb({ sealed: true, t: sv.t || 0, total: (sv.total != null ? sv.total : undefined),
+                 type: sv.type || undefined, done: (sv.done === true) || undefined }, true);
+          } else cb(null, false);
+        };
+      };
     };
   }
 
-  /* 读单笔交易当前状态（热表 → 冷表归档回退，保证归档后仍可查询终态） */
+  /* P2（R26）：终态交易幂等读取——热表 → 归档冷表 → 封存指纹；返回 {txn, seal}，
+     seal 为封存指纹时 txn 形如 {id, status, sealed:true}（足以判定重复结算/退款）。 */
+  function txnGet(hot, arch, seals, id, expectedGame, cb) {
+    hot.get(id).onsuccess = function (e) {
+      var t = e.target.result;
+      if (t !== undefined && t !== null) { cb(t, false); return; }
+      arch.get(id).onsuccess = function (ae) {
+        var a = ae.target.result;
+        if (a !== undefined && a !== null) { cb(a, true); return; }
+        if (!seals) { cb(null, false); return; }
+        seals.get(settleHash(id)).onsuccess = function (se) {
+          var sv = se.target.result;
+          if (sv !== undefined && sv !== null) {
+            cb({ id: id, status: sv.status || "SETTLED", game: sv.game || null,
+                 amount: (sv.amount != null ? sv.amount : 0), sealed: true }, true);
+          } else cb(null, false);
+        };
+      };
+    };
+  }
+
+  /* 读单笔交易当前状态（热表 → 冷表归档 → 封存指纹回退，保证归档/封存后仍可查询终态） */
   Store.prototype.getTxn = function (id) {
     var self = this;
     return new Promise(function (resolve, reject) {
       if (id == null) { resolve(null); return; }
-      var tx = self.db.transaction(["txns", "txnsArchive"], "readonly");
-      tx.objectStore("txns").get(id).onsuccess = function (e) {
-        if (e.target.result) { resolve(e.target.result); return; }
-        tx.objectStore("txnsArchive").get(id).onsuccess = function (ae) {
-          resolve(ae.target.result || null);
-        };
-      };
+      var tx = self.db.transaction(["txns", "txnsArchive", "txnSeals"], "readonly");
+      txnGet(tx.objectStore("txns"), tx.objectStore("txnsArchive"), tx.objectStore("txnSeals"), id, null, function (t) {
+        resolve(t || null);
+      });
       tx.onerror = function () { reject(tx.error || new Error("getTxn error")); };
     });
   };
 
-  /* P2（R22）：历史归档维护——log 仅保留最近 logKeep 条，其余迁入 logArchive；
-     终态交易（SETTLED/REFUNDED）早于 txnBefore 的迁入 txnsArchive；PENDING 永不归档。 */
+  /* P2（R22/R25/R26）：历史归档维护——
+     · log 仅保留最近 logKeep 条，其余迁入 logArchive，冷表滚动保留最近 logArchiveCap 条；
+     · 终态交易（SETTLED/REFUNDED）早于 txnBefore 的迁入 txnsArchive，冷表滚动保留最近 txnArchiveCap 条；
+     · settlements 早于 settleBefore 的迁入 settlementsArchive；活动中的免费转认领不归档；
+       冷表超过 settleArchiveCap 后最老记录压成封存指纹（只保留幂等所需字段），绝不直接丢弃幂等证据；
+     · PENDING 永不归档。 */
   Store.prototype.archiveHistory = function (opts) {
     opts = opts || {};
     var logKeep = Math.max(0, Math.floor(opts.logKeep != null ? opts.logKeep : LOG_CAP));
+    var logArchCap = Math.max(1, Math.floor(opts.logArchiveCap != null ? opts.logArchiveCap : LOG_ARCHIVE_CAP));
+    var txnArchCap = Math.max(1, Math.floor(opts.txnArchiveCap != null ? opts.txnArchiveCap : TXN_ARCHIVE_CAP));
+    var settleArchCap = Math.max(1, Math.floor(opts.settleArchiveCap != null ? opts.settleArchiveCap : SETTLE_ARCHIVE_CAP));
     var cutoff = (opts.txnBefore != null) ? +opts.txnBefore
                : (Date.now() - (opts.txnRetainMs != null ? +opts.txnRetainMs : 7 * 24 * 3600 * 1000));
-    /* P2（R25）：settlements 热表只保留活动记录，早于 settleBefore 的迁入 settlementsArchive；
-       幂等证据只迁移不删除。 */
     var settleCutoff = (opts.settleBefore != null) ? +opts.settleBefore
                      : (opts.settleRetainMs != null ? (Date.now() - +opts.settleRetainMs) : cutoff);
     var self = this;
     return new Promise(function (resolve, reject) {
-      var tx = self.db.transaction(["log", "logArchive", "txns", "txnsArchive", "settlements", "settlementsArchive"], "readwrite");
+      var tx = self.db.transaction(["log", "logArchive", "txns", "txnsArchive", "txnSeals", "settlements", "settlementsArchive", "settlementSeals"], "readwrite");
       var log = tx.objectStore("log"), logArch = tx.objectStore("logArchive");
       var txns = tx.objectStore("txns"), txArch = tx.objectStore("txnsArchive");
       var settles = tx.objectStore("settlements"), settleArch = tx.objectStore("settlementsArchive");
+      var seals = tx.objectStore("settlementSeals");
+      var txSeals = tx.objectStore("txnSeals");
       var logArchived = 0, txnsArchived = 0, settlementsArchived = 0;
-      tx.oncomplete = function () { resolve({ ok: true, logArchived: logArchived, txnsArchived: txnsArchived, settlementsArchived: settlementsArchived }); };
+      var logEvicted = 0, txnsEvicted = 0, settlementsSealed = 0, txnsSealed = 0;
+      tx.oncomplete = function () {
+        resolve({ ok: true, logArchived: logArchived, txnsArchived: txnsArchived, settlementsArchived: settlementsArchived,
+                  logEvicted: logEvicted, txnsEvicted: txnsEvicted, settlementsSealed: settlementsSealed, txnsSealed: txnsSealed });
+      };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("archiveHistory failed")); };
+      function trimLogArch(done) {
+        logArch.count().onsuccess = function (ce) {
+          var total = ce.target.result || 0;
+          var excess = Math.max(0, total - logArchCap);
+          if (!excess) { done(); return; }
+          var del = 0;
+          logArch.openCursor().onsuccess = function (ev) {
+            var cur = ev.target.result;
+            if (!cur || del >= excess) { done(); return; }
+            cur.delete(); del++; logEvicted++;
+            cur.continue();
+          };
+        };
+      }
+      function trimTxnArch(done) {
+        txArch.count().onsuccess = function (ce) {
+          var total = ce.target.result || 0;
+          var excess = Math.max(0, total - txnArchCap);
+          if (!excess) { done(); return; }
+          var arr = [];
+          txArch.openCursor().onsuccess = function (ev) {
+            var cur = ev.target.result;
+            if (!cur) {
+              arr.sort(function (a, b) { return a.t - b.t; });
+              var n = Math.min(excess, arr.length);
+              /* P2（R26）：冷表超限不直接丢弃终态交易——压成幂等封存指纹（哈希 → status/game/amount），
+                 重复结算/退款仍能识别已终结，体积可控。 */
+              for (var i = 0; i < n; i++) {
+                var it = arr[i], v = it.v || {};
+                txSeals.put({ status: String(v.status || "").toUpperCase(),
+                              game: v.game || null,
+                              amount: (+v.amount || 0),
+                              t: (+v.closedAt || +v.t || 0) }, settleHash(it.k));
+                txArch.delete(it.k);
+                txnsSealed++;
+              }
+              done(); return;
+            }
+            var val = cur.value || {};
+            arr.push({ k: cur.primaryKey, t: (+val.closedAt || +val.t || 0), v: val });
+            cur.continue();
+          };
+        };
+      }
+      function sealSettlements(done) {
+        settleArch.count().onsuccess = function (ce) {
+          var total = ce.target.result || 0;
+          var excess = Math.max(0, total - settleArchCap);
+          if (!excess) { done(); return; }
+          var arr = [];
+          settleArch.openCursor().onsuccess = function (ev) {
+            var cur = ev.target.result;
+            if (!cur) {
+              arr.sort(function (a, b) { return a.t - b.t; });
+              var n = Math.min(excess, arr.length);
+              for (var i = 0; i < n; i++) {
+                var it = arr[i], v = it.v || {};
+                seals.put({ t: +v.t || 0,
+                            total: (v.total != null ? v.total : null),
+                            type: v.type || null,
+                            done: (v.done === true) || undefined }, settleHash(it.k));
+                settleArch.delete(it.k);
+                settlementsSealed++;
+              }
+              done(); return;
+            }
+            var val = cur.value || {};
+            arr.push({ k: cur.primaryKey, t: +val.t || 0, v: val });
+            cur.continue();
+          };
+        };
+      }
       function archiveSettlements() {
         settles.openCursor().onsuccess = function (ev) {
           var cur = ev.target.result;
-          if (!cur) return;   /* 事务在无挂起请求后自动提交 */
+          if (!cur) { trimLogArch(function () { trimTxnArch(function () { sealSettlements(function () {}); }); }); return; }
           var v = cur.value;
-          if (v && typeof v === "object" && (+v.t || 0) < settleCutoff) {
+          /* 活动中的免费转认领（未 done）不归档，避免租约证据被移出热表 */
+          var pinnedClaim = v && v.type === "bonus_claim" && v.done !== true;
+          if (v && typeof v === "object" && !pinnedClaim && (+v.t || 0) < settleCutoff) {
             settleArch.put(v, cur.primaryKey);
             settles.delete(cur.primaryKey);
             settlementsArchived++;
@@ -527,6 +670,24 @@ window.CasinoCore = window.CasinoCore || {};
           cur.continue();
         };
       };
+    });
+  };
+
+  /* P2（R26）：冷表容量观测（游标计数，不整表加载） */
+  Store.prototype.archiveStats = function () {
+    var self = this;
+    return new Promise(function (resolve) {
+      var out = { logArchive: 0, txnsArchive: 0, settlementsArchive: 0, settlementSeals: 0, txnSeals: 0 };
+      var tx = self.db.transaction(["logArchive", "txnsArchive", "settlementsArchive", "settlementSeals", "txnSeals"], "readonly");
+      var names = ["logArchive", "txnsArchive", "settlementsArchive", "settlementSeals", "txnSeals"];
+      var left = names.length;
+      names.forEach(function (n) {
+        tx.objectStore(n).count().onsuccess = function (e) {
+          out[n] = e.target.result || 0;
+          if (--left === 0) resolve(out);
+        };
+      });
+      tx.onerror = function () { resolve(out); };
     });
   };
 
@@ -576,8 +737,19 @@ window.CasinoCore = window.CasinoCore || {};
     var self = this;
     return new Promise(function (resolve) {
       if (id == null) { resolve(null); return; }
-      var tx = self.db.transaction(["txnsArchive"], "readonly");
-      tx.objectStore("txnsArchive").get(id).onsuccess = function (e) { resolve(e.target.result || null); };
+      var tx = self.db.transaction(["txnsArchive", "txnSeals"], "readonly");
+      var arch = tx.objectStore("txnsArchive"), seals = tx.objectStore("txnSeals");
+      arch.get(id).onsuccess = function (e) {
+        var a = e.target.result;
+        if (a !== undefined && a !== null) { resolve(a); return; }
+        seals.get(settleHash(id)).onsuccess = function (se) {
+          var sv = se.target.result;
+          if (sv !== undefined && sv !== null) {
+            resolve({ id: id, status: sv.status || "SETTLED", game: sv.game || null,
+                      amount: (sv.amount != null ? sv.amount : 0), sealed: true });
+          } else resolve(null);
+        };
+      };
       tx.onerror = function () { resolve(null); };
     });
   };
@@ -703,8 +875,9 @@ window.CasinoCore = window.CasinoCore || {};
     if (!roundKey) return Promise.resolve(null);
     var skey = (game ? (game + "|") : "") + roundKey;
     return new Promise(function (resolve, reject) {
-      var tx = self.db.transaction(["settlements", "settlementsArchive"], "readonly");
-      settleGet(tx.objectStore("settlements"), tx.objectStore("settlementsArchive"), skey, function (sv) {
+      var tx = self.db.transaction(["settlements", "settlementsArchive", "settlementSeals"], "readonly");
+      settleGet(tx.objectStore("settlements"), tx.objectStore("settlementsArchive"),
+                tx.objectStore("settlementSeals"), skey, function (sv) {
         resolve(sv || null);
       });
       tx.onerror = function () { reject(tx.error || new Error("getRoundSettlement error")); };
@@ -716,8 +889,9 @@ window.CasinoCore = window.CasinoCore || {};
     var self = this;
     if (!skey) return Promise.resolve(null);
     return new Promise(function (resolve) {
-      var tx = self.db.transaction(["settlements", "settlementsArchive"], "readonly");
-      settleGet(tx.objectStore("settlements"), tx.objectStore("settlementsArchive"), skey, function (sv) {
+      var tx = self.db.transaction(["settlements", "settlementsArchive", "settlementSeals"], "readonly");
+      settleGet(tx.objectStore("settlements"), tx.objectStore("settlementsArchive"),
+                tx.objectStore("settlementSeals"), skey, function (sv) {
         resolve(sv || null);
       });
       tx.onerror = function () { resolve(null); };
@@ -903,9 +1077,10 @@ window.CasinoCore = window.CasinoCore || {};
     var self = this;
     return new Promise(function (resolve, reject) {
       if (!settlementId) { reject(new Error("adjustOnce: settlementId required")); return; }
-      var tx = self.db.transaction(["accounts", "log", "settlements", "settlementsArchive"], "readwrite");
+      var tx = self.db.transaction(["accounts", "log", "settlements", "settlementsArchive", "settlementSeals"], "readwrite");
       var acc = tx.objectStore("accounts"), log = tx.objectStore("log");
       var settlements = tx.objectStore("settlements"), setArch = tx.objectStore("settlementsArchive");
+      var setSeals = tx.objectStore("settlementSeals");
       nextSeq(acc, tx);
       var result = null;
       tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
@@ -913,7 +1088,7 @@ window.CasinoCore = window.CasinoCore || {};
       var skey = game + "|" + settlementId;
       acc.get("credits").onsuccess = function (e) {
         var bal = Math.max(0, Math.floor(e.target.result || 0));
-        settleGet(settlements, setArch, skey, function (sv) {
+        settleGet(settlements, setArch, setSeals, skey, function (sv) {
           if (sv) { result = { ok: false, already: "settled", balance: bal }; return; }
           var after = bal + amount;
           if (after < 0) { result = { ok: false, balance: bal }; return; }
@@ -988,13 +1163,14 @@ window.CasinoCore = window.CasinoCore || {};
     var self = this;
     var key = "bonus|" + bonusId + "#" + idx;
     return new Promise(function (resolve, reject) {
-      var tx = self.db.transaction(["settlements", "settlementsArchive", "accounts"], "readwrite");
+      var tx = self.db.transaction(["settlements", "settlementsArchive", "settlementSeals", "accounts"], "readwrite");
       var st = tx.objectStore("settlements"), setArch = tx.objectStore("settlementsArchive");
+      var setSeals = tx.objectStore("settlementSeals");
       nextSeq(tx.objectStore("accounts"), tx);
       var result = null;
       tx.oncomplete = function () { resolve(result || { ok: false, already: "noop" }); };   /* P2/R12：等事务提交后再 resolve */
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("finishBonusSpin failed")); };
-      settleGet(st, setArch, key, function (cur, archived) {
+      settleGet(st, setArch, setSeals, key, function (cur, archived) {
         if (!cur || cur.tab !== tabId) { result = { ok: false, already: "not_owner" }; return; }
         if (mode === "done") {
           st.put({ type: "bonus_claim", bonusId: bonusId, idx: idx,
@@ -1018,8 +1194,9 @@ window.CasinoCore = window.CasinoCore || {};
     var key = "bonus|" + bonusId + ((idx === "" || idx == null) ? "" : "#" + idx);
     ttlMs = Math.max(1000, +ttlMs || 15000);
     return new Promise(function (resolve, reject) {
-      var tx = self.db.transaction(["settlements", "settlementsArchive", "accounts"], "readwrite");
+      var tx = self.db.transaction(["settlements", "settlementsArchive", "settlementSeals", "accounts"], "readwrite");
       var st = tx.objectStore("settlements"), setArch = tx.objectStore("settlementsArchive"), acc = tx.objectStore("accounts");
+      var setSeals = tx.objectStore("settlementSeals");
       nextSeq(acc, tx);
       var result = null, now = Date.now();
       tx.oncomplete = function () {
@@ -1033,7 +1210,7 @@ window.CasinoCore = window.CasinoCore || {};
         resolve(result);
       };
       tx.onerror = tx.onabort = function () { reject(tx.error || new Error("claimBonusSpin failed")); };
-      settleGet(st, setArch, key, function (cur, archived) {
+      settleGet(st, setArch, setSeals, key, function (cur, archived) {
         if (cur && cur.type === "bonus_claim" && cur.done === true) {
           result = { ok: false, already: "settled", by: cur.tab }; return;   /* 该序号已结算 */
         }
@@ -1056,9 +1233,10 @@ window.CasinoCore = window.CasinoCore || {};
   Store.prototype.slotRefund = function (id, game) {
     var self = this;
     return new Promise(function (resolve, reject) {
-      var tx = self.db.transaction(["accounts", "txns", "log", "txnsArchive"], "readwrite");
+      var tx = self.db.transaction(["accounts", "txns", "log", "txnsArchive", "txnSeals"], "readwrite");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
       var txArch = tx.objectStore("txnsArchive");
+      var txnSeals = tx.objectStore("txnSeals");
       nextSeq(acc, tx);
       var result = null;
       tx.oncomplete = function () { if (result && tx._seq != null) result.seq = tx._seq; resolve(result); };
@@ -1068,12 +1246,11 @@ window.CasinoCore = window.CasinoCore || {};
         txns.get(id).onsuccess = function (e2) {
           var t = e2.target.result;
           if (!t) {
-            txArch.get(id).onsuccess = function (ae) {
-              var a = ae.target.result;
+            txnGet(txns, txArch, txnSeals, id, game, function (a, arch) {
               if (!a) { result = { ok: false, already: "missing", balance: bal }; return; }
-              if (game && a.game !== game) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
+              if (game && a.game && a.game !== game) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
               result = { ok: false, already: String(a.status || "").toLowerCase(), balance: bal, archived: true };
-            };
+            });
             return;
           }
           if (game && t.game !== game) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
@@ -1111,10 +1288,12 @@ window.CasinoCore = window.CasinoCore || {};
     opt = opt || {};
     var self = this;
     return new Promise(function (resolve, reject) {
-      var tx = self.db.transaction(["accounts", "txns", "log", "settlements", "settlementsArchive", "winEvents", "txnsArchive"], "readwrite");
+      var tx = self.db.transaction(["accounts", "txns", "log", "settlements", "settlementsArchive", "settlementSeals", "winEvents", "txnsArchive", "txnSeals"], "readwrite");
       var acc = tx.objectStore("accounts"), txns = tx.objectStore("txns"), log = tx.objectStore("log");
       var settlements = tx.objectStore("settlements"), setArch = tx.objectStore("settlementsArchive");
+      var setSeals = tx.objectStore("settlementSeals");
       var winEvents = tx.objectStore("winEvents"), txArch = tx.objectStore("txnsArchive");
+      var txnSeals = tx.objectStore("txnSeals");
       nextSeq(acc, tx);
       var result = null, claimRec = null;
       tx.oncomplete = function () {
@@ -1172,12 +1351,11 @@ window.CasinoCore = window.CasinoCore || {};
           txns.get(id).onsuccess = function (e2) {
             var t = e2.target.result;
             if (!t) {
-              txArch.get(id).onsuccess = function (ae) {
-                var a = ae.target.result;
+              txnGet(txns, txArch, txnSeals, id, game, function (a, arch) {
                 if (!a) { result = { ok: false, already: "missing", balance: bal }; return; }
-                if (game && a.game !== game) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
+                if (game && a.game && a.game !== game) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
                 result = { ok: false, already: String(a.status || "").toLowerCase(), balance: bal, archived: true };
-              };
+              });
               return;
             }
             if (game && t.game !== game) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
@@ -1218,7 +1396,7 @@ window.CasinoCore = window.CasinoCore || {};
           if (opt.claimTok == null) {
             if (!id && roundKey) {
               var ck0 = "bonus|" + roundKey;
-              settleGet(settlements, setArch, ck0, function (c0) {
+              settleGet(settlements, setArch, setSeals, ck0, function (c0) {
                 result = { ok: false,
                            already: (c0 && c0.type === "bonus_claim" && !c0.done) ? "claim_lost" : "claim_required",
                            balance: bal };
@@ -1228,7 +1406,7 @@ window.CasinoCore = window.CasinoCore || {};
             afterNoKey(); return;
           }
           var ckey = "bonus|" + roundKey;
-          settleGet(settlements, setArch, ckey, function (cur) {
+          settleGet(settlements, setArch, setSeals, ckey, function (cur) {
             if (!cur || cur.type !== "bonus_claim" || cur.tok !== opt.claimTok ||
                 (opt.claimTab && cur.tab !== opt.claimTab)) {
               result = { ok: false, already: "claim_lost", balance: bal }; return;
@@ -1250,12 +1428,12 @@ window.CasinoCore = window.CasinoCore || {};
           };
         }
         if (skey) {
-          settleGet(settlements, setArch, skey, function (sv) {
+          settleGet(settlements, setArch, setSeals, skey, function (sv) {
             if (sv) {
               /* 已结算：仍须确认本次结算属于有效认领（令牌校验），否则拒绝冒领 */
               if (opt.claimTok != null) {
                 var ckey = "bonus|" + roundKey;
-                settleGet(settlements, setArch, ckey, function (cur) {
+                settleGet(settlements, setArch, setSeals, ckey, function (cur) {
                   if (!cur || cur.tok !== opt.claimTok || (opt.claimTab && cur.tab !== opt.claimTab)) {
                     result = { ok: false, already: "claim_lost", balance: bal }; return;
                   }
@@ -1416,16 +1594,18 @@ window.CasinoCore = window.CasinoCore || {};
   Store.prototype.clearAll = function () {
     var self = this;
     return new Promise(function (resolve, reject) {
-      var tx = self.db.transaction(["accounts", "txns", "log", "rounds", "settlements", "settlementsArchive", "winEvents", "logArchive", "txnsArchive", "winMarks"], "readwrite");
+      var tx = self.db.transaction(["accounts", "txns", "log", "rounds", "settlements", "settlementsArchive", "settlementSeals", "winEvents", "logArchive", "txnsArchive", "txnSeals", "winMarks"], "readwrite");
       tx.objectStore("accounts").clear();
       tx.objectStore("txns").clear();
       tx.objectStore("log").clear();
       tx.objectStore("rounds").clear();
       tx.objectStore("settlements").clear();
       tx.objectStore("settlementsArchive").clear();
+      tx.objectStore("settlementSeals").clear();
       tx.objectStore("winEvents").clear();
       tx.objectStore("logArchive").clear();
       tx.objectStore("txnsArchive").clear();
+      tx.objectStore("txnSeals").clear();
       tx.objectStore("winMarks").clear();
       tx.oncomplete = function () { resolve(true); };
       tx.onerror = function () { reject(tx.error || new Error("clear error")); };

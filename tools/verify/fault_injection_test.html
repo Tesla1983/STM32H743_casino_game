@@ -2050,6 +2050,167 @@ window.runFaultTests = async function () {
                        bal: balAfter79b, ar: ar79b }));
   }
 
+
+  /* ================= FI-80（R26）：冷表容量上限与封存指纹 ================= */
+
+  /* FI-80a IDB：logArchive/txnsArchive 超上限滚动裁剪；被挤出的终态交易压成 txnSeals 指纹，
+     旧交易重放/查询仍识别为终态（settled），不退化为 missing。 */
+  await reset();
+  {
+    var w80a = new CC.Wallet("slot"); await w80a.ready;
+    await w80a.setTo(50000, "TOPUP");
+    var ids80a = [];
+    for (var r80a = 0; r80a < 10; r80a++) {
+      var bt80a = await w80a.bet(100);
+      ids80a.push(bt80a.id);
+      var stl80a = await w80a.settleTx(bt80a, 120);
+      if (!stl80a || stl80a.ok !== true) throw new Error("FI-80a settle failed");
+      await new Promise(function (res) { setTimeout(res, 3); });
+    }
+    var bal0_80a = await w80a.balance();
+    var st80a = await CC.IdbStore.open();
+    var ar80a = await st80a.archiveHistory({ txnBefore: Date.now() + 100000, settleBefore: Date.now() + 100000,
+                                             logKeep: 4, logArchiveCap: 5, txnArchiveCap: 4, settleArchiveCap: 1000 });
+    var stats80a = await st80a.archiveStats();
+    var oldRec80a = await w80a.getArchivedTxn(ids80a[0]);
+    var newRec80a = await w80a.getArchivedTxn(ids80a[9]);
+    var byIdOld80a = await w80a.byId(ids80a[0]);
+    var repS80a = await w80a.settleTx({ id: ids80a[0] }, 99);
+    var repR80a = await w80a.refundTx({ id: ids80a[0] });
+    var fresh80a = await w80a.settleTx({ id: ids80a[9] }, 99);
+    var bal1_80a = await w80a.balance();
+    var sealKeys80a = 0;
+    for (var k80a in localStorage) if (k80a.indexOf("casino_wallet") >= 0) sealKeys80a++;
+    t("FI-80a IDB 冷表封存：txnsArchive 限 4 条、挤出 6 条压成 txnSeals；logArchive 限 5 条（evicted>0）；旧交易重放 settled",
+      ar80a && ar80a.ok === true && ar80a.txnsArchived === 10 && ar80a.txnsArchived > 0 &&
+      stats80a.logArchive === 5 && ar80a.logEvicted > 0 &&
+      stats80a.txnsArchive === 4 && stats80a.txnSeals === 6 &&
+      oldRec80a && oldRec80a.sealed === true && oldRec80a.status === "SETTLED" &&
+      newRec80a && !newRec80a.sealed && newRec80a.id === ids80a[9] && newRec80a.status === "SETTLED" &&
+      byIdOld80a && byIdOld80a.sealed === true && byIdOld80a.status === "SETTLED" &&
+      repS80a && repS80a.ok === false && repS80a.already === "settled" &&
+      repR80a && repR80a.ok === false && repR80a.already === "settled" &&
+      fresh80a && fresh80a.ok === false && fresh80a.already === "settled" &&
+      bal0_80a === bal1_80a,
+      JSON.stringify({ ar: ar80a, stats: stats80a, old: oldRec80a && { sealed: oldRec80a.sealed, st: oldRec80a.status },
+                       newRec: newRec80a && { sealed: newRec80a.sealed, id: newRec80a.id },
+                       repS: repS80a && { ok: repS80a.ok, already: repS80a.already }, bal: bal1_80a }));
+  }
+
+  /* FI-80b IDB：settlementsArchive 超上限压成 settlementSeals；热表清空、旧结算重放 no-op */
+  await reset();
+  {
+    var w80b = new CC.Wallet("slot"); await w80b.ready;
+    await w80b.setTo(10000, "TOPUP");
+    for (var i80b = 0; i80b < 12; i80b++) await w80b.adjustOnce("fi80b-" + i80b, 1, "ADJ");
+    var bal0_80b = await w80b.balance();
+    var st80b = await CC.IdbStore.open();
+    var ar80b = await st80b.archiveHistory({ settleBefore: Date.now() + 100000, settleArchiveCap: 3 });
+    var stats80b = await st80b.archiveStats();
+    var hot80b = await st80b.listSettlements();
+    var list80b = await w80b.listArchivedSettlements(0);
+    var g0_80b = await w80b.roundSettlement("fi80b-0");
+    var g9_80b = await w80b.roundSettlement("fi80b-9");
+    var sb0_80b = await w80b.settlementByKey("slot|fi80b-0");
+    var rep80b = await w80b.adjustOnceTx("fi80b-0", 1, "ADJ");
+    var repCr80b = await w80b.closeRoundTx([], 5, "fi80b-0");
+    var bal1_80b = await w80b.balance();
+    t("FI-80b IDB settlements 封存：归档 12 条保留 3、封存 9；封存键仍可查询且重放 no-op",
+      ar80b && ar80b.ok === true && ar80b.settlementsArchived === 12 && ar80b.settlementsSealed === 9 &&
+      Object.keys(hot80b).length === 0 && list80b.length === 3 &&
+      stats80b.settlementsArchive === 3 && stats80b.settlementSeals === 9 &&
+      g0_80b && g0_80b.sealed === true && g9_80b && !g9_80b.sealed && g9_80b.total === 1 &&
+      sb0_80b && sb0_80b.sealed === true &&
+      rep80b && rep80b.ok === false && rep80b.already === "settled" &&
+      repCr80b && repCr80b.ok === false && repCr80b.already === "settled" &&
+      bal0_80b === 10012 && bal1_80b === 10012,
+      JSON.stringify({ ar: ar80b, stats: stats80b, hot: Object.keys(hot80b).length, list: list80b.length,
+                       g0: g0_80b && { sealed: g0_80b.sealed }, g9: g9_80b && { sealed: g9_80b.sealed, total: g9_80b.total },
+                       sb0: sb0_80b && { sealed: sb0_80b.sealed }, rep: rep80b && { ok: rep80b.ok, already: rep80b.already },
+                       bal: bal1_80b }));
+  }
+
+  /* FI-80c legacy：冷表按 coldCap 滚动挤出 → 压成 txnSeal 指纹；旧交易查询/重放仍为终态 */
+  await reset();
+  {
+    _setupLegacy78(20000);
+    var w80c = await _openLegacy78();
+    var tb80c = await w80c.bet(100);
+    var s80c = await w80c.settleTx(tb80c, 150);
+    await _pushOutOfHot78(tb80c.id);
+    var fill1_80c = await w80c.adjustTx(1, "FILL");            /* 第一次裁剪：真实交易进冷表（默认上限 500） */
+    var cold1_80c = (JSON.parse(localStorage.getItem("slot_wallet_cold") || "{}").entries || []).length;
+    var st80c = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    for (var i80c = 0; i80c < 260; i80c++) {
+      st80c.journal.push({ id: "f80c-fill-" + i80c, game: "slot", type: "SETTLE", amount: 1,
+                           before: 0, after: 0, status: "SETTLED", t: 5000 + i80c });
+    }
+    localStorage.setItem("slot_wallet_state", JSON.stringify(st80c));
+    var bal0_80c = w80c.balance();
+    var ar80c = await w80c.archiveHistory({ coldCap: 5, txnSealChunkMax: 50 });
+    var cold2_80c = JSON.parse(localStorage.getItem("slot_wallet_cold") || "{}");
+    var stats80c = await w80c.archiveStats();
+    var sealKeys80c = 0;
+    for (var k80c in localStorage) if (k80c.indexOf("slot_txnseal_") === 0) sealKeys80c++;
+    var byId80c = await w80c.byId(tb80c.id);
+    var arch80c = await w80c.getArchivedTxn(tb80c.id);
+    var repS80c = await w80c.settleTx({ id: tb80c.id }, 99);
+    var repR80c = await w80c.refundTx({ id: tb80c.id });
+    var after80c = await w80c.adjustTx(1, "AFTER");
+    var bal1_80c = w80c.balance();
+    t("FI-80c legacy 冷表封存：coldCap=5 挤出压成 slot_txnseal_ 分块；封存交易仍可查询且重放 settled",
+      s80c && s80c.ok === true && cold1_80c > 5 &&
+      ar80c && ar80c.ok === true &&
+      (cold2_80c.entries || []).length === 5 && (cold2_80c.sealed || 0) > 0 &&
+      sealKeys80c >= 2 && stats80c.logArchive === 5 && stats80c.txnSeals === (cold2_80c.sealed || 0) &&
+      byId80c && byId80c.sealed === true && byId80c.status === "SETTLED" &&
+      arch80c && arch80c.sealed === true && arch80c.status === "SETTLED" &&
+      repS80c && repS80c.ok === false && repS80c.already === "settled" &&
+      repR80c && repR80c.ok === false && repR80c.already === "settled" &&
+      after80c && after80c.ok === true && w80c._coldCapOverride === null &&
+      bal0_80c === 20051 && bal1_80c === 20052,
+      JSON.stringify({ s: s80c && { ok: s80c.ok }, cold1: cold1_80c, ar: ar80c,
+                       cold2: (cold2_80c.entries || []).length, sealed: cold2_80c.sealed,
+                       sealKeys: sealKeys80c, stats: stats80c,
+                       byId: byId80c && { sealed: byId80c.sealed, st: byId80c.status },
+                       repS: repS80c && { ok: repS80c.ok, already: repS80c.already },
+                       repR: repR80c && { ok: repR80c.ok, already: repR80c.already },
+                       bal0: bal0_80c, bal1: bal1_80c }));
+  }
+
+  /* FI-80d legacy：settleArchiveCap 超限 → 最老归档结算压成 slot_settleseal_ 分块；热表/归档键配额受控 */
+  await reset();
+  {
+    _setupLegacy78(30000);
+    var w80d = await _openLegacy78();
+    for (var i80d = 0; i80d < 210; i80d++) await w80d.adjustOnce("fi80d-" + i80d, 1, "ADJ");
+    var bal0_80d = w80d.balance();
+    var ar80d = await w80d.archiveHistory({ settleArchiveCap: 4, sealChunkMax: 2 });
+    var stats80d = await w80d.archiveStats();
+    var sealKeys80d = 0;
+    for (var k80d in localStorage) if (k80d.indexOf("slot_settleseal_") === 0) sealKeys80d++;
+    var g0_80d = await w80d.roundSettlement("fi80d-0");
+    var g9_80d = await w80d.roundSettlement("fi80d-9");
+    var sb0_80d = await w80d.settlementByKey("slot|fi80d-0");
+    var rep80d = await w80d.adjustOnceTx("fi80d-0", 1, "ADJ");
+    var repCr80d = await w80d.closeRoundTx([], 5, "fi80d-0");
+    var bal1_80d = w80d.balance();
+    var ar2_80d = await w80d.archiveHistory({});
+    var stats2_80d = await w80d.archiveStats();
+    t("FI-80d legacy settlements 封存：归档键限 4 条、6 条压成封存分块（sealChunkMax=2）；重放 no-op 且默认恢复上限",
+      ar80d && ar80d.ok === true && ar80d.settlementsSealed === 6 &&
+      stats80d.settlementsArchive === 4 && stats80d.settlementSeals === 6 && sealKeys80d === 3 &&
+      g0_80d && g0_80d.sealed === true && g9_80d && g9_80d.total === 1 && !g9_80d.sealed &&
+      sb0_80d && sb0_80d.sealed === true &&
+      rep80d && rep80d.ok === false && rep80d.already === "settled" &&
+      repCr80d && repCr80d.ok === false && repCr80d.already === "settled" &&
+      bal0_80d === 30210 && bal1_80d === 30210 &&
+      ar2_80d && ar2_80d.ok === true && stats2_80d.settlementsArchive === 4 && stats2_80d.settlementSeals === 6,
+      JSON.stringify({ ar: ar80d, stats: stats80d, sealKeys: sealKeys80d,
+                       g0: g0_80d && { sealed: g0_80d.sealed }, g9: g9_80d && { total: g9_80d.total, sealed: g9_80d.sealed },
+                       rep: rep80d && { ok: rep80d.ok, already: rep80d.already }, bal: bal1_80d, stats2: stats2_80d }));
+  }
+
   unpatchAll();
 
   var dom = document.getElementById("out");
