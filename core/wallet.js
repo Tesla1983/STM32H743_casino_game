@@ -52,6 +52,10 @@ window.CasinoCore = window.CasinoCore || {};
   /* P1（R15）：幂等记录 / 在途交易改为**每条独立键**——跨标签页各写各的互不覆盖，
      不再依赖单个大 JSON 的读改写（并发下会丢条目）；单键状态保留作兼容镜像。 */
   var SKEY_P = "slot_settle_";
+  /* P2（R25）：历史结算幂等记录归档键（前缀与 SKEY_P 不重叠，避免被热键扫描误删）；
+     热键/STATE_KEY 只保留最近 SETTLE_HOT_MAX 条，更早的迁入归档键，幂等证据永不删除。 */
+  var ARCKEY_P = "slot_arcsettle_";
+  var SETTLE_HOT_MAX = 200;
   var PKEY_P = "slot_pend_";
   /* P2（R18）：待统计事件队列独立键（legacy 后端；IDB 后端用 winEvents 表同事务写入） */
   var QKEY_P = "slot_winq_";
@@ -152,6 +156,25 @@ window.CasinoCore = window.CasinoCore || {};
       } catch (e) {}
     });
     return out;
+  }
+  /* P2（R25）：结算幂等记录分层——按时间取最近 max 条热表；活动中的免费转认领
+     （bonus_claim 且未 done）始终固定在热表，避免认领租约被容量裁剪挤走。 */
+  function _settleHotSplit(all, max) {
+    var keys = [], hot = {}, overflow = {};
+    all = all || {};
+    max = Math.max(1, Math.floor(max || SETTLE_HOT_MAX));
+    for (var k in all) {
+      if (!Object.prototype.hasOwnProperty.call(all, k)) continue;
+      keys.push({ k: k, t: +((all[k] && all[k].t) || 0), pinned: !!(all[k] && all[k].type === "bonus_claim" && all[k].done !== true) });
+    }
+    keys.sort(function (a, b) { return b.t - a.t; });
+    var left = max;
+    for (var i = 0; i < keys.length; i++) {
+      var e = keys[i];
+      if (e.pinned || left > 0) { hot[e.k] = all[e.k]; if (!e.pinned) left--; }
+      else overflow[e.k] = all[e.k];
+    }
+    return { hot: hot, overflow: overflow };
   }
   function _standalonePending() {
     var arr = [];
@@ -463,9 +486,9 @@ window.CasinoCore = window.CasinoCore || {};
       if (self.backend === "idb" && self._store) {
         return self._store.getRoundSettlement(self.game, roundKey).catch(function () { return null; });
       }
-      var st = self._legacyEnsure();
       var skey = self.game + "|" + roundKey;
-      return (st.settlements && st.settlements[skey]) ? st.settlements[skey] : null;
+      var rec = self._settleGet(skey);
+      return (rec != null) ? rec : null;
     }).catch(function () { return null; });
   };
 
@@ -533,6 +556,23 @@ window.CasinoCore = window.CasinoCore || {};
     }).catch(function () { return false; });
   };
 
+  /* P2（R25）：legacy 结算幂等记录权威查询——热表 → 热独立键 → 归档独立键。
+     归档记录同样能识别已结算，旧结算重放不会重复入账。 */
+  Wallet.prototype._settleGet = function (skey) {
+    if (!skey) return null;
+    var st = this._legacyEnsure();
+    if (st.settlements && st.settlements[skey] != null) return st.settlements[skey];
+    try {
+      var h = localStorage.getItem(SKEY_P + encodeURIComponent(skey));
+      if (h != null) { var hv = JSON.parse(h); if (hv != null) return hv; }
+    } catch (e1) {}
+    try {
+      var a = localStorage.getItem(ARCKEY_P + encodeURIComponent(skey));
+      if (a != null) { var av = JSON.parse(a); if (av != null) return av; }
+    } catch (e2) {}
+    return null;
+  };
+
   /* P1（R12）：把 IDB settlements 合并进统一单键镜像（不覆盖更旧/更少）。
      P2（R14）：写入失败不再完全静默——记 _settleMirrorFail 计数并告警（长期容量治理见计划文档）。 */
   Wallet.prototype._mirrorSettlementsToState = function (ss) {
@@ -556,7 +596,8 @@ window.CasinoCore = window.CasinoCore || {};
       if (cur && cur.v === 2) {
         var merged = cur.settlements && typeof cur.settlements === "object" ? cur.settlements : {};
         for (var k2 in ss) merged[k2] = ss[k2];
-        cur.settlements = merged;
+        /* P2（R25）：单键只保留最近热表（避免全量 settlements 反复序列化膨胀配额） */
+        cur.settlements = _settleHotSplit(merged, SETTLE_HOT_MAX).hot;
         localStorage.setItem(STATE_KEY, JSON.stringify(cur));
       }
     } catch (e2) {}
@@ -968,7 +1009,7 @@ window.CasinoCore = window.CasinoCore || {};
           st.settlements = st.settlements || {};
           var key = rkLock, now = Date.now();
           var ttl = Math.max(1000, +ttlMs || 15000);
-          var cur = st.settlements[key];
+          var cur = self._settleGet(key);
           /* P1（R12）：done 永久有效——不论标签页/租约是否过期，都不能再认领 */
           if (cur && cur.type === "bonus_claim" && cur.done === true)
             return { ok: false, already: "settled", by: cur.tab };
@@ -1001,6 +1042,7 @@ window.CasinoCore = window.CasinoCore || {};
               self._mirrorSettlementsToState(o);
             } else {
               try { localStorage.removeItem(SKEY_P + encodeURIComponent(rk)); } catch (e2) {}
+              try { localStorage.removeItem(ARCKEY_P + encodeURIComponent(rk)); } catch (e2a) {}
               try {
                 var cur = JSON.parse(localStorage.getItem(STATE_KEY));
                 if (cur && cur.v === 2 && cur.settlements) {
@@ -1017,15 +1059,16 @@ window.CasinoCore = window.CasinoCore || {};
         self._sync();
         var st = self._legacyEnsure();
         st.settlements = st.settlements || {};
-        var key = "bonus|" + bonusId + ((idx === "" || idx == null) ? "" : "#" + idx), cur = st.settlements[key];
+        var key = "bonus|" + bonusId + ((idx === "" || idx == null) ? "" : "#" + idx), cur = self._settleGet(key);
         if (!cur || cur.tab !== self._tabId) return { ok: false, already: "not_owner" };
         if (mode === "done") {
           st.settlements[key] = { type: "bonus_claim", bonusId: bonusId, idx: idx,
                                   tab: self._tabId, t: cur.t, done: true };
         } else {
           delete st.settlements[key];
-          /* P2-C（R16）：release 必须删除独立键（否则 _legacyEnsure 会把旧认领合并回来） */
+          /* P2-C（R16）/R25：release 必须删除热独立键与归档键（否则 _legacyEnsure 会把旧认领合并回来） */
           try { localStorage.removeItem(SKEY_P + encodeURIComponent(key)); } catch (eR) {}
+          try { localStorage.removeItem(ARCKEY_P + encodeURIComponent(key)); } catch (eRa) {}
           try {
             var cs = JSON.parse(localStorage.getItem(STATE_KEY));
             if (cs && cs.v === 2 && cs.settlements && cs.settlements[key]) {
@@ -1349,6 +1392,7 @@ window.CasinoCore = window.CasinoCore || {};
     var _tj = _trimJournalSplit(st.journal, JCAP);
     var _trimJ = _tj.kept;
     this._lastColdAdded = 0;
+    this._lastSettleArchived = 0;
     /* P1（R17/R18）：事务式提交——先写独立键（settlement/pending/统计队列恢复证据），
        再写单键状态。任一步失败：按 undo 日志逆序恢复本次写入/删除的全部独立键与差分缓存，
        并逐键核对是否与提交前一致；绝不多删已有 PENDING 键，绝不留虚假完成记录。 */
@@ -1386,19 +1430,37 @@ window.CasinoCore = window.CasinoCore || {};
       selfC._qSynced = null;
     }
     try {
+      /* P2（R25）：结算幂等记录分层——热键/单键只保留最近 SETTLE_HOT_MAX 条，
+         超出部分迁入归档独立键（幂等证据永不删除，旧结算重放仍能识别已结算）。 */
+      var _hotSplit = _settleHotSplit(st.settlements || {}, SETTLE_HOT_MAX);
+      var _hotSS = _hotSplit.hot, _overSS = _hotSplit.overflow;
+      var _movedArch = 0;
       if (!this._ssSynced) this._ssSynced = {};
-      var _ss = st.settlements || {};
-      for (var _k in _ss) {
-        var _sv = JSON.stringify(_ss[_k]);
-        if (this._ssSynced[_k] !== _sv) {
+      for (var _k in _hotSS) {
+        var _sv = JSON.stringify(_hotSS[_k]);
+        if (this._ssSynced[_k] !== _sv || _raw(SKEY_P + encodeURIComponent(_k)) === null) {
           _put(SKEY_P + encodeURIComponent(_k), _sv);
         }
       }
-      /* P2（R21）：清理已不在集合中的独立键必须扫描实际存储键（而不是只看内存差分缓存）——
-         差分缓存可能在失败回滚后被清空，否则已删除的幂等记录/队列项会被旧独立键“复活”。 */
+      for (var _ok in _overSS) {
+        var _ov = JSON.stringify(_overSS[_ok]);
+        var _ak = ARCKEY_P + encodeURIComponent(_ok);
+        if (_raw(_ak) !== _ov) _put(_ak, _ov);
+        var _hk = SKEY_P + encodeURIComponent(_ok);
+        if (_raw(_hk) !== null) _del(_hk);
+        _movedArch++;
+      }
+      this._lastSettleArchived = _movedArch;
+      /* P2（R21/R25）：清理已不在热集合中的独立键必须扫描实际存储键（而不是只看内存差分缓存）——
+         差分缓存可能在失败回滚后被清空，否则已删除的幂等记录会被旧独立键“复活”；
+         真正被删除的键（如免费转认领 release）同时清掉归档键。 */
       _lsKeys(SKEY_P).forEach(function (k) {
         var _sid = decodeURIComponent(k.slice(SKEY_P.length));
-        if (!(_ss && (_sid in _ss))) _del(k);
+        if (!(_sid in _hotSS) && !(_sid in _overSS)) {
+          _del(k);
+          var _ak2 = ARCKEY_P + encodeURIComponent(_sid);
+          if (_raw(_ak2) !== null) _del(_ak2);
+        }
       });
       /* P2（R18）：待统计事件队列（独立键）纳入同一事务与 undo */
       if (!this._qSynced) this._qSynced = {};
@@ -1436,7 +1498,7 @@ window.CasinoCore = window.CasinoCore || {};
       return false;
     }
     try {
-      localStorage.setItem(STATE_KEY, JSON.stringify({ v: 2, credits: st.credits, card: st.card, journal: _trimJ, settlements: st.settlements || {}, jackpot: st.jackpot, jpepoch: Math.max(0, Math.floor(st.jpepoch || 0)),
+      localStorage.setItem(STATE_KEY, JSON.stringify({ v: 2, credits: st.credits, card: st.card, journal: _trimJ, settlements: _hotSS, jackpot: st.jackpot, jpepoch: Math.max(0, Math.floor(st.jpepoch || 0)),
         pending: (function () { var p = []; for (var i = 0; i < _trimJ.length; i++) { var t = _trimJ[i]; if (t && t.status === "PENDING") p.push(t); } return p; })() }));
     } catch (e) {
       _rollback.call(this);
@@ -1452,9 +1514,9 @@ window.CasinoCore = window.CasinoCore || {};
     }
     this._pendSynced = newPend;
     var newSS = {};
-    var _ss2 = st.settlements || {};
-    for (var _k2 in _ss2) newSS[_k2] = JSON.stringify(_ss2[_k2]);
+    for (var _k2 in _hotSS) newSS[_k2] = JSON.stringify(_hotSS[_k2]);
     this._ssSynced = newSS;
+    st.settlements = _hotSS;   /* 内存态同步裁剪，避免下一轮重复迁移与全量序列化 */
     var newQ = {};
     var _q2 = st.winEvents || {};
     for (var _qk2 in _q2) newQ[_qk2] = JSON.stringify(_q2[_qk2]);
@@ -1660,8 +1722,9 @@ window.CasinoCore = window.CasinoCore || {};
     var st = this._legacyEnsure();
     st.settlements = st.settlements || {};
     var skey = roundKey ? (this.game + "|" + roundKey) : null;
-    if (skey && st.settlements[skey] != null)    /* P1-1：同 roundKey no-op */
-      return { ok: false, already: "settled", balance: st.credits, closedIds: [], skey: skey, settlement: st.settlements[skey] };
+    var exC = skey ? this._settleGet(skey) : null;
+    if (exC != null)    /* P1-1/R25：同 roundKey no-op（含归档幂等记录） */
+      return { ok: false, already: "settled", balance: st.credits, closedIds: [], skey: skey, settlement: exC };
     if (!ids.length && !skey && totalReturn > 0)  /* 空 id 无 key：拒绝非零结算 */
       return { ok: false, already: "missing_round_key", balance: st.credits, closedIds: [] };
     var pending = [], wrong = false;
@@ -1715,8 +1778,9 @@ window.CasinoCore = window.CasinoCore || {};
     var st = this._legacyEnsure();
     st.settlements = st.settlements || {};
     var skey = this.game + "|" + settlementId;
-    if (settlementId && st.settlements[skey] != null)   /* 同 id no-op */
-      return { ok: false, already: "settled", balance: st.credits, skey: skey, settlement: st.settlements[skey] };
+    var exA = settlementId ? this._settleGet(skey) : null;
+    if (settlementId && exA != null)   /* 同 id no-op（含归档幂等记录） */
+      return { ok: false, already: "settled", balance: st.credits, skey: skey, settlement: exA };
     var after = st.credits + amount;
     if (after < 0) return { ok: false, already: "insufficient", balance: st.credits };
     var before = st.credits;
@@ -1784,18 +1848,19 @@ window.CasinoCore = window.CasinoCore || {};
     /* P1（R12/R13）：免费转结算须持有效认领令牌（claimTok）——过期/被接管即拒绝；
        无令牌 fail-closed：免费转结算键（无注金 id + roundKey）一律拒绝。 */
     if (roundKey && !id && opt.claimTok == null) {
-      var anyClaim = st.settlements["bonus|" + roundKey];
+      var anyClaim = this._settleGet("bonus|" + roundKey);
       return { ok: false,
                already: (anyClaim && anyClaim.type === "bonus_claim" && !anyClaim.done) ? "claim_lost" : "claim_required",
                balance: st.credits };
     }
     var ckey = (roundKey && opt.claimTok != null) ? ("bonus|" + roundKey) : null;
-    var ccur = ckey ? st.settlements[ckey] : null;
+    var ccur = ckey ? this._settleGet(ckey) : null;
     if (ckey && (!ccur || ccur.type !== "bonus_claim" || ccur.tok !== opt.claimTok ||
                  (opt.claimTab && ccur.tab !== opt.claimTab)))
       return { ok: false, already: "claim_lost", balance: st.credits };
-    if (skey && st.settlements[skey] != null) {
-      return { ok: false, already: "settled", balance: st.credits, settlement: st.settlements[skey] };
+    var exS = skey ? this._settleGet(skey) : null;
+    if (exS != null) {
+      return { ok: false, already: "settled", balance: st.credits, settlement: exS };
     }
     var e = id ? this._lookupAny(id) : null;
     if (id) {
@@ -1879,14 +1944,15 @@ window.CasinoCore = window.CasinoCore || {};
           self._lastColdAdded = 0;
           if (!self._commitLegacy()) {
             self._legacyDiscard();
-            return { ok: false, already: "persist_failed", logArchived: 0, txnsArchived: 0 };
+            return { ok: false, already: "persist_failed", logArchived: 0, txnsArchived: 0, settlementsArchived: 0 };
           }
-          return { ok: true, logArchived: self._lastColdAdded || 0, txnsArchived: 0 };
+          return { ok: true, logArchived: self._lastColdAdded || 0, txnsArchived: 0,
+                   settlementsArchived: self._lastSettleArchived || 0 };
         }).then(function (r) {
-          return (r === undefined) ? { ok: false, already: "lock_failed", logArchived: 0, txnsArchived: 0 } : r;
+          return (r === undefined) ? { ok: false, already: "lock_failed", logArchived: 0, txnsArchived: 0, settlementsArchived: 0 } : r;
         });
       }
-      return { ok: false, already: "idb_blocked", logArchived: 0, txnsArchived: 0 };
+      return { ok: false, already: "idb_blocked", logArchived: 0, txnsArchived: 0, settlementsArchived: 0 };
     });
   };
 
@@ -1916,6 +1982,42 @@ window.CasinoCore = window.CasinoCore || {};
       }
       return null;
     }).catch(function () { return null; });
+  };
+
+  /* P2（R25）：按任意 settlement 键查询幂等记录（热表 → 归档）——旧结算重放/审计用 */
+  Wallet.prototype.settlementByKey = function (skey) {
+    var self = this;
+    return this.ready.then(function () {
+      if (!skey) return null;
+      if (self.backend === "idb" && self._store && self._store.getSettlement) {
+        return self._store.getSettlement(skey).catch(function () { return null; });
+      }
+      if (self.backend === "blocked") return null;
+      return self._settleGet(skey);
+    }).catch(function () { return null; });
+  };
+
+  /* P2（R25）：归档 settlements 游标分页读取（IDB 反向游标；legacy 扫描归档键并截断） */
+  Wallet.prototype.listArchivedSettlements = function (limit) {
+    var self = this;
+    return this.ready.then(function () {
+      if (self.backend === "idb" && self._store && self._store.listArchivedSettlements) {
+        return self._store.listArchivedSettlements(limit).catch(function () { return []; });
+      }
+      if (self.backend === "blocked") return [];
+      var out = [];
+      _lsKeys(ARCKEY_P).forEach(function (k) {
+        try {
+          var skey = decodeURIComponent(k.slice(ARCKEY_P.length));
+          var rec = JSON.parse(localStorage.getItem(k));
+          if (rec && typeof rec === "object") out.push({ skey: skey, rec: rec });
+        } catch (e) {}
+      });
+      out.sort(function (a, b) { return (+(a.rec.t || 0)) - (+(b.rec.t || 0)); });
+      var lim = (limit && +limit > 0) ? Math.floor(+limit) : 0;
+      if (lim && out.length > lim) out = out.slice(-lim);
+      return out;
+    }).catch(function () { return []; });
   };
 
   /* P2（R24）：统计幂等事件精确回执（IDB winMarks 永久保存；legacy/无 IDB 时返回 false，
@@ -1959,9 +2061,11 @@ window.CasinoCore = window.CasinoCore || {};
       recentSettled: function () { return []; },
       listWinEvents: function () { return []; },
       ackWinEvent: function () { return false; },
-      archiveHistory: function () { return { ok: false, already: "idb_blocked", logArchived: 0, txnsArchived: 0 }; },
+      archiveHistory: function () { return { ok: false, already: "idb_blocked", logArchived: 0, txnsArchived: 0, settlementsArchived: 0 }; },
       listArchivedLog: function () { return []; },
       getArchivedTxn: function () { return null; },
+      settlementByKey: function () { return null; },
+      listArchivedSettlements: function () { return []; },
       refresh: function () { return { credits: this.balance(), card: this.cardBalance(), jackpot: null, jpepoch: 0 }; },
       bet: function () { return null; },
       stake: function () { return null; },

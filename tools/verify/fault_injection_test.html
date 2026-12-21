@@ -943,9 +943,11 @@ window.runFaultTests = async function () {
       if (w43._mirrorSettlementsToState((function () { var o = {}; o["slot|fi43-" + i43] = { total: i43, t: 1 }; return o; })())) okCount++;
     }
     var st43 = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
-    t("FI-43a 300 次增量镜像全部成功且键完整",
-      okCount === 300 && st43.settlements && Object.keys(st43.settlements).length >= 300,
-      JSON.stringify({ ok: okCount, keys: st43.settlements ? Object.keys(st43.settlements).length : 0 }));
+    var stand43 = 0;
+    for (var k43 in localStorage) if (k43.indexOf("slot_settle_") === 0) stand43++;
+    t("FI-43a 300 次增量镜像全部成功；单键热表有界(200)、独立键 300 条完整",
+      okCount === 300 && st43.settlements && Object.keys(st43.settlements).length === 200 && stand43 >= 300,
+      JSON.stringify({ ok: okCount, keys: st43.settlements ? Object.keys(st43.settlements).length : 0, stand: stand43 }));
     var origSet = Storage.prototype.setItem;
     Storage.prototype.setItem = function () { throw new DOMException("QuotaExceededError"); };
     var before43 = w43._settleMirrorFail || 0, res43;
@@ -1978,6 +1980,74 @@ window.runFaultTests = async function () {
       JSON.stringify({ r: r78b && { ok: r78b.ok, bal: r78b.balance }, againR: againR78b,
                        againS: againS78b, ghost: ghostS78, bal: balAfter78b,
                        byId: byId78b && byId78b.status }));
+  }
+
+  /* ================= FI-79（R25）：settlements 归档与旧结算重放 ================= */
+
+  /* FI-79a IDB：热 settlements 清空迁入 settlementsArchive；归档后旧结算重放仍识别已结算 */
+  await reset();
+  {
+    var w79a = new CC.Wallet("slot"); await w79a.ready;
+    await w79a.setTo(10000, "TOPUP");
+    for (var i79a = 0; i79a < 205; i79a++) await w79a.adjustOnce("fi79a-" + i79a, 1, "ADJ");
+    var tb79a = await w79a.bet(100);
+    await w79a.closeRoundTx([tb79a.id], 150, "fi79a-r");
+    var st79a = await CC.IdbStore.open();
+    var ar79a = await st79a.archiveHistory({ settleBefore: Date.now() + 100000 });
+    var hot79a = await st79a.listSettlements();
+    var arch79a = await w79a.listArchivedSettlements(50);
+    var allArch79a = await w79a.listArchivedSettlements(0);
+    var g79a = await w79a.roundSettlement("fi79a-0");
+    var gR79a = await w79a.roundSettlement("fi79a-r");
+    var rec79a = await w79a.settlementByKey("slot|fi79a-0");
+    var balBefore79a = await w79a.balance();
+    var repAdj79a = await w79a.adjustOnceTx("fi79a-0", 1, "ADJ");
+    var repCr79a = await w79a.closeRoundTx([], 150, "fi79a-r");
+    var balAfter79a = await w79a.balance();
+    t("FI-79a IDB settlements 归档：热表清空、冷表 206 条；旧结算重放 no-op 且可按 key 查询",
+      ar79a && ar79a.ok === true && ar79a.settlementsArchived === 206 &&
+      Object.keys(hot79a).length === 0 && arch79a.length === 50 && allArch79a.length === 206 &&
+      g79a && g79a.total === 1 && gR79a && gR79a.total === 150 && rec79a && rec79a.total === 1 &&
+      balBefore79a === 10255 && repAdj79a && repAdj79a.ok === false && repAdj79a.already === "settled" &&
+      repCr79a && repCr79a.ok === false && repCr79a.already === "settled" &&
+      balAfter79a === 10255,
+      JSON.stringify({ ar: ar79a, hot: Object.keys(hot79a).length, arch: allArch79a.length,
+                       g: g79a && g79a.total, rec: rec79a && rec79a.total,
+                       repAdj: repAdj79a, repCr: repCr79a && { ok: repCr79a.ok, already: repCr79a.already }, bal: balAfter79a }));
+  }
+
+  /* FI-79b legacy：单键热表有界 200，旧记录迁入归档独立键；旧结算重放 no-op */
+  await reset();
+  {
+    _setupLegacy78(10000);
+    var w79b = await _openLegacy78();
+    for (var i79b = 0; i79b < 205; i79b++) await w79b.adjustOnce("fi79b-" + i79b, 1, "ADJ");
+    var st79b = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    var hotCnt79b = 0, arcCnt79b = 0;
+    for (var k79b in localStorage) {
+      if (k79b.indexOf("slot_settle_") === 0) hotCnt79b++;
+      if (k79b.indexOf("slot_arcsettle_") === 0) arcCnt79b++;
+    }
+    var archList79b = await w79b.listArchivedSettlements(3);
+    var allArch79b = await w79b.listArchivedSettlements(0);
+    var g79b = await w79b.roundSettlement("fi79b-0");
+    var rec79b = await w79b.settlementByKey("slot|fi79b-0");
+    var balBefore79b = w79b.balance();
+    var rep79b = await w79b.adjustOnceTx("fi79b-0", 1, "ADJ");
+    var balAfter79b = w79b.balance();
+    var ar79b = await w79b.archiveHistory({});
+    t("FI-79b legacy settlements 分层：单键热表 200、归档键 5；旧结算重放 no-op 且可查询",
+      w79b.backend === "legacy" &&
+      st79b.settlements && Object.keys(st79b.settlements).length === 200 &&
+      hotCnt79b === 200 && arcCnt79b >= 5 &&
+      archList79b.length === 3 && allArch79b.length >= 5 &&
+      g79b && g79b.total === 1 && rec79b && rec79b.total === 1 &&
+      balBefore79b === 10205 && rep79b && rep79b.ok === false && rep79b.already === "settled" &&
+      balAfter79b === 10205 && ar79b && ar79b.ok === true,
+      JSON.stringify({ stateKeys: st79b.settlements ? Object.keys(st79b.settlements).length : 0,
+                       hot: hotCnt79b, arc: arcCnt79b, list: allArch79b.length,
+                       g: g79b && g79b.total, rep: rep79b && { ok: rep79b.ok, already: rep79b.already },
+                       bal: balAfter79b, ar: ar79b }));
   }
 
   unpatchAll();
