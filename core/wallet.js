@@ -55,9 +55,12 @@ window.CasinoCore = window.CasinoCore || {};
   var PKEY_P = "slot_pend_";
   /* P2（R18）：待统计事件队列独立键（legacy 后端；IDB 后端用 winEvents 表同事务写入） */
   var QKEY_P = "slot_winq_";
-  /* P2（R21）：容量分层——legacy 流水只裁剪已终结的历史条目；
-     所有 PENDING（在途资金恢复证据）永远保留、顺序不变。 */
-  function _trimJournal(journal, cap) {
+  /* P2（R22）：legacy 历史已结算流水冷表（独立键，与热状态分离；有界滚动保留） */
+  var COLD_KEY = "slot_wallet_cold";
+  var COLD_CAP = 500;
+  /* P2（R21/R22）：容量分层——legacy 流水只裁剪已终结的历史条目；
+     所有 PENDING（在途资金恢复证据）永远保留、顺序不变；被裁掉的历史进入冷表。 */
+  function _trimJournalSplit(journal, cap) {
     journal = Array.isArray(journal) ? journal : [];
     cap = Math.max(0, Math.floor(cap || JCAP));
     var keep = {}, settledLeft = cap;
@@ -66,9 +69,42 @@ window.CasinoCore = window.CasinoCore || {};
       if (t && t.status === "PENDING") { keep[i] = 1; continue; }
       if (settledLeft > 0) { keep[i] = 1; settledLeft--; }
     }
-    var out = [];
-    for (var j = 0; j < journal.length; j++) if (keep[j]) out.push(journal[j]);
-    return out;
+    var kept = [], dropped = [];
+    for (var j = 0; j < journal.length; j++) {
+      if (keep[j]) kept.push(journal[j]); else dropped.push(journal[j]);
+    }
+    return { kept: kept, dropped: dropped };
+  }
+  function _trimJournal(journal, cap) {
+    return _trimJournalSplit(journal, cap).kept;
+  }
+  function _coldLoad() {
+    try {
+      var o = JSON.parse(localStorage.getItem(COLD_KEY));
+      if (o && Array.isArray(o.entries)) return o;
+    } catch (e) {}
+    return { v: 1, entries: [] };
+  }
+  /* 归档失败（配额）不阻断资金提交；冷表只做尽力保留，有界滚动 */
+  function _coldAppend(dropped) {
+    if (!dropped || !dropped.length) return 0;
+    var o = _coldLoad();
+    var added = 0;
+    for (var i = 0; i < dropped.length; i++) {
+      var t = dropped[i];
+      if (!t) continue;
+      var c = {};
+      for (var k in t) c[k] = t[k];
+      c.archivedAt = Date.now();
+      o.entries.push(c);
+      added++;
+    }
+    if (o.entries.length > COLD_CAP) o.entries = o.entries.slice(-COLD_CAP);
+    try { localStorage.setItem(COLD_KEY, JSON.stringify(o)); return added; }
+    catch (e) {
+      if (typeof console !== "undefined" && console.warn) console.warn("[wallet] legacy 冷表写入失败（配额），历史流水未归档:", e && e.name);
+      return 0;
+    }
   }
   function _standaloneWinEvents() {
     var out = {};
@@ -394,6 +430,13 @@ window.CasinoCore = window.CasinoCore || {};
       else if (Array.isArray(res.refundedIds) && res.refundedIds.length) m.pendingOps = { remove: res.refundedIds };
       self._mirrorFrom(m);
       self._touchHb();
+      /* P2（R22）：每 100 次写操作触发一次历史归档维护（log 滚动 + 超过保留期的终态交易入冷表）；
+         不阻塞当前操作，失败忽略（下次重试）。 */
+      self._opsSinceArchive = (self._opsSinceArchive || 0) + 1;
+      if (self._opsSinceArchive >= 100 && self._store && self._store.archiveHistory) {
+        self._opsSinceArchive = 0;
+        try { self._store.archiveHistory({}).catch(function () {}); } catch (eArc) {}
+      }
       /* P2-D（R8）：广播统一携带奖池状态（广播只是刷新信号，IDB 是权威数据源） */
       notifyOthers(self.game, { credits: m.credits, card: (m.card != null) ? m.card : self.cardBalance(), seq: m.seq,
                                 jackpot: res.jackpot, jpepoch: res.jpepoch });
@@ -1301,9 +1344,11 @@ window.CasinoCore = window.CasinoCore || {};
      （页面初始化 / 其它实现直接读 slot_credits 等键仍工作）。 */
   Wallet.prototype._commitLegacy = function () {
     var st = this._legacyEnsure();
-    /* P2（R21）：容量分层——单键状态只保留「全部 PENDING + 最近 JCAP 条已终结流水」，
-       绝不按条数裁剪 PENDING；未确认统计事件只存独立键，不再重复写进单键 JSON。 */
-    var _trimJ = _trimJournal(st.journal, JCAP);
+    /* P2（R21/R22）：容量分层——单键状态只保留「全部 PENDING + 最近 JCAP 条已终结流水」，
+       绝不按条数裁剪 PENDING；被裁掉的已终结历史写入冷表，未确认统计事件只存独立键。 */
+    var _tj = _trimJournalSplit(st.journal, JCAP);
+    var _trimJ = _tj.kept;
+    this._lastColdAdded = 0;
     /* P1（R17/R18）：事务式提交——先写独立键（settlement/pending/统计队列恢复证据），
        再写单键状态。任一步失败：按 undo 日志逆序恢复本次写入/删除的全部独立键与差分缓存，
        并逐键核对是否与提交前一致；绝不多删已有 PENDING 键，绝不留虚假完成记录。 */
@@ -1417,6 +1462,8 @@ window.CasinoCore = window.CasinoCore || {};
     save(this.creditsKey, st.credits);
     save(this.cardKey, st.card);
     saveJournal(_trimJ);
+    /* P2（R22）：成功提交后再把裁掉的历史写入冷表（尽力而为，不反向影响资金提交） */
+    if (_tj.dropped && _tj.dropped.length) this._lastColdAdded = _coldAppend(_tj.dropped);
     return true;
   };
   /* 持久化失败：丢弃内存脏态（下次从存储重读旧值），与存储保持一致 */
@@ -1796,6 +1843,62 @@ window.CasinoCore = window.CasinoCore || {};
     return { ok: true, credits: cr, card: cd, amount: amt };
   };
 
+  /* P2（R22）：历史已结算流水归档冷表。
+     IDB：log 保留最近 logKeep 条，其余迁入 logArchive；终态交易早于 txnBefore 迁入 txnsArchive；
+          PENDING 与未确认统计事件永不归档。
+     legacy：每次提交自动把超出热窗口的已终结流水写入冷表；此接口可主动触发一次维护。 */
+  Wallet.prototype.archiveHistory = function (opts) {
+    var self = this;
+    return this.ready.then(function () {
+      if (self.backend === "idb" && self._store && self._store.archiveHistory) {
+        return self._store.archiveHistory(opts || {});
+      }
+      if (self.backend === "legacy") {
+        return self._locked(function () {
+          self._sync();
+          self._legacyEnsure();
+          self._lastColdAdded = 0;
+          if (!self._commitLegacy()) {
+            self._legacyDiscard();
+            return { ok: false, already: "persist_failed", logArchived: 0, txnsArchived: 0 };
+          }
+          return { ok: true, logArchived: self._lastColdAdded || 0, txnsArchived: 0 };
+        }).then(function (r) {
+          return (r === undefined) ? { ok: false, already: "lock_failed", logArchived: 0, txnsArchived: 0 } : r;
+        });
+      }
+      return { ok: false, already: "idb_blocked", logArchived: 0, txnsArchived: 0 };
+    });
+  };
+
+  Wallet.prototype.listArchivedLog = function (limit) {
+    var self = this;
+    return this.ready.then(function () {
+      if (self.backend === "idb" && self._store && self._store.listArchivedLog) {
+        return self._store.listArchivedLog(limit).catch(function () { return []; });
+      }
+      if (self.backend === "blocked") return [];
+      var entries = _coldLoad().entries || [];
+      if (limit && entries.length > limit) entries = entries.slice(-limit);
+      return entries;
+    }).catch(function () { return []; });
+  };
+
+  Wallet.prototype.getArchivedTxn = function (id) {
+    var self = this;
+    return this.ready.then(function () {
+      if (self.backend === "idb" && self._store && self._store.getArchivedTxn) {
+        return self._store.getArchivedTxn(id).catch(function () { return null; });
+      }
+      if (self.backend === "blocked") return null;
+      var entries = _coldLoad().entries || [];
+      for (var i = entries.length - 1; i >= 0; i--) {
+        if (entries[i] && entries[i].id === id) return entries[i];
+      }
+      return null;
+    }).catch(function () { return null; });
+  };
+
   /* P1（R20）：backend === "blocked"（IDB 升级被旧标签页阻塞）时所有资金/账本操作
      fail-closed，绝不落入 legacy 分支造成双后端并行。返回结构与正常失败语义一致。 */
   (function installBlockedGuards() {
@@ -1804,6 +1907,9 @@ window.CasinoCore = window.CasinoCore || {};
       recentSettled: function () { return []; },
       listWinEvents: function () { return []; },
       ackWinEvent: function () { return false; },
+      archiveHistory: function () { return { ok: false, already: "idb_blocked", logArchived: 0, txnsArchived: 0 }; },
+      listArchivedLog: function () { return []; },
+      getArchivedTxn: function () { return null; },
       refresh: function () { return { credits: this.balance(), card: this.cardBalance(), jackpot: null, jpepoch: 0 }; },
       bet: function () { return null; },
       stake: function () { return null; },

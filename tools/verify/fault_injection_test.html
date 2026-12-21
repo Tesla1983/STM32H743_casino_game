@@ -1803,6 +1803,92 @@ window.runFaultTests = async function () {
       JSON.stringify({ before: q75d.length, ack: ackOne75, after: q75e.length }));
   }
 
+  /* ================= FI-76（R22）：历史已结算流水归档冷表 ================= */
+
+  /* FI-76a legacy 冷表：热状态裁剪出的已终结流水进入独立冷表，PENDING 不归档且仍可恢复 */
+  await reset();
+  {
+    localStorage.clear();
+    var settled76 = [];
+    for (var i76 = 0; i76 < 260; i76++) {
+      settled76.push({ id: "s76-" + i76, game: "slot", type: "SETTLE", amount: 1, before: 10000, after: 10000,
+                       status: "SETTLED", t: 1000 + i76 });
+    }
+    var p76 = { id: "p76-pend", game: "slot", type: "BET", amount: 300, before: 10000, after: 9700, status: "PENDING", t: 1700000000300 };
+    localStorage.setItem("slot_wallet_state", JSON.stringify({
+      v: 2, credits: 10000, card: 0, journal: [p76].concat(settled76), settlements: {},
+      jackpot: JP_BASE, jpepoch: 1, pending: [p76] }));
+    localStorage.setItem("slot_credits", "10000");
+    localStorage.setItem("slot_pend_" + encodeURIComponent(p76.id), JSON.stringify(p76));
+    localStorage.setItem("slot_seed_done", "1");
+    var origOpen76 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w76 = new CC.Wallet("slot"); await w76.ready;
+    CC.IdbStore.open = origOpen76;
+    var r76 = await w76.adjustTx(50, "CAP");
+    var cold76 = await w76.listArchivedLog(1000);
+    var coldIds76 = cold76.map(function (x) { return x && x.id; });
+    var st76 = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    t("FI-76a legacy 冷表归档：裁掉的 60 条已终结流水入冷表，PENDING 不入冷表且仍在热状态",
+      r76 && r76.ok === true && cold76.length === 60 &&
+      coldIds76[0] === "s76-0" && coldIds76[59] === "s76-59" &&
+      coldIds76.indexOf("p76-pend") < 0 &&
+      (st76.journal || []).filter(function (t) { return t && t.status === "PENDING"; }).length === 1,
+      JSON.stringify({ r: r76, cold: cold76.length, first: coldIds76[0], last: coldIds76[59], hasPend: coldIds76.indexOf("p76-pend") >= 0 }));
+    var arc76 = await w76.getArchivedTxn("s76-0");
+    t("FI-76a2 legacy getArchivedTxn 可查询归档终态记录（s76-0 SETTLED）",
+      arc76 && arc76.id === "s76-0" && arc76.status === "SETTLED",
+      JSON.stringify(arc76 && { id: arc76.id, status: arc76.status }));
+  }
+
+  /* FI-76b IDB 冷表：log 保留最近 200，终态交易迁入 txnsArchive，PENDING/未确认事件保留，幂等不回退 */
+  await reset();
+  {
+    var w76b = new CC.Wallet("slot"); await w76b.ready;
+    await w76b.setTo(50000, "TOPUP");
+    var archivedId76 = null;
+    for (var j76 = 0; j76 < 205; j76++) {
+      var tj76 = await w76b.bet(10);
+      if (j76 === 0) archivedId76 = tj76.id;
+      await w76b.settleTx(tj76, 20);
+    }
+    var pend76 = await w76b.bet(100);
+    var evBefore76 = await w76b.listWinEvents(0);
+    var ar76 = await w76b.archiveHistory({ logKeep: 200, txnBefore: Date.now() + 100000 });
+    var st76b = await CC.IdbStore.open();
+    var hotTxns76 = await new Promise(function (res) {
+      var tx = st76b.db.transaction(["txns"], "readonly");
+      tx.objectStore("txns").getAll().onsuccess = function (e) { res(e.target.result || []); };
+    });
+    var hotLogCnt76 = await new Promise(function (res) {
+      var tx = st76b.db.transaction(["log"], "readonly");
+      tx.objectStore("log").count().onsuccess = function (e) { res(e.target.result || 0); };
+    });
+    var coldLog76 = await w76b.listArchivedLog(1000);
+    t("FI-76b IDB 归档：冷表 212 条 log、热表 200 条；终态交易全部迁出，PENDING 留在热表",
+      ar76 && ar76.ok === true && ar76.logArchived >= 0 && ar76.txnsArchived >= 0 &&
+      coldLog76.length === 212 && hotLogCnt76 === 200 &&
+      hotTxns76.length === 1 && hotTxns76[0].id === pend76.id && hotTxns76[0].status === "PENDING",
+      JSON.stringify({ ar: ar76, coldLog: coldLog76.length, hotLog: hotLogCnt76, hotTxns: hotTxns76.map(function (t) { return t.id + ":" + t.status; }) }));
+    var gArc76 = await w76b.byId(archivedId76);
+    var sArc76 = await w76b.settleTx(archivedId76, 999);
+    var rArc76 = await w76b.refundTx(archivedId76);
+    var cArc76 = await w76b.closeRoundTx([archivedId76], 500, "fi76-r");
+    t("FI-76b2 归档交易仍可查询（getTxn 回退冷表），重复 settle/refund/closeRound 返回终态而非 missing",
+      gArc76 && gArc76.id === archivedId76 && gArc76.status === "SETTLED" &&
+      sArc76 && sArc76.ok === false && sArc76.already === "settled" &&
+      rArc76 && rArc76.ok === false && rArc76.already === "settled" &&
+      cArc76 && cArc76.ok === false && cArc76.already === "settled",
+      JSON.stringify({ g: gArc76 && gArc76.status, s: sArc76, r: rArc76, c: cArc76 && { ok: cArc76.ok, already: cArc76.already } }));
+    var rfPend76 = await w76b.refundTx(pend76.id);
+    var evAfter76 = await w76b.listWinEvents(0);
+    t("FI-76b3 归档后 PENDING 仍可正常退款；未确认统计事件 205 条完整保留",
+      rfPend76 && rfPend76.ok === true && rfPend76.txnId === pend76.id &&
+      evBefore76.length === 205 && evAfter76.length === 205 &&
+      w76b.balance() === (50000 + 205 * 10),
+      JSON.stringify({ rf: rfPend76 && { ok: rfPend76.ok, bal: rfPend76.balance }, evBefore: evBefore76.length, evAfter: evAfter76.length, bal: w76b.balance() }));
+  }
+
   unpatchAll();
 
   var dom = document.getElementById("out");
