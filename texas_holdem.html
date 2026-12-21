@@ -1961,7 +1961,15 @@
       renderAll();
       return;
     }
-    credits = await wallet.setTo(START_CREDITS, "TOPUP");
+    /* P1（R19）：确认补给成功才继续统计破产/重置座位 */
+    var _tsT = null;
+    try { _tsT = await wallet.setToTx(START_CREDITS, "TOPUP"); } catch(eTt){}
+    if (!_tsT || _tsT.ok !== true) {
+      setHint("msg.settleFail", null, { warn:true, keep:true, kind:"unavailable" });
+      renderAll();
+      return;
+    }
+    credits = (_tsT.balance != null) ? _tsT.balance : wallet.balance();
     saveCredits();
     statBroke += 1; lsSet(LS.broke, statBroke);
     if (G && G.seats){ var hi = heroIdx(); if (hi >= 0 && G.seats[hi]) G.seats[hi].stack = credits; }

@@ -1027,7 +1027,7 @@
       "tag.plus":"+{n}","tag.minus":"−{n}","tag.push":"和",
       "msg.nobet":"请先下注（最低 {n}）","msg.noCredit":"积分不足","msg.srcDenied":"随机源为 strict 模式且已降级（离线快照/板子离线）——已禁止下注，请切换在线健康熵源","msg.srcDenied":"随机源为 strict 模式且已降级（离线快照/板子离线）——已禁止下注，请切换在线健康熵源",
       "msg.cantAdd":"积分不足，无法再加注","msg.max":"单注上限 {n}",
-      "msg.cleared":"已清空下注","msg.topup":"积分已补足到 {n}",
+      "msg.cleared":"已清空下注","msg.topup":"积分已补足到 {n}","msg.settleFail":"结算未确认（存储写入失败），本手已保留，请刷新后重试",
       "msg.win":"中奖 {n} 注 · 派彩 {p}","msg.lose":"本局未中奖",
       "msg.srcfail":"随机源不可用，本手未扣分 — 请确认 start_casino.py 已启动",
       "msg.switchOn":"在线源不可用 · 已切到离线源","msg.switchOff":"离线源不可用 · 已切到在线源",
@@ -1081,7 +1081,7 @@
       "tag.plus":"+{n}","tag.minus":"−{n}","tag.push":"Push",
       "msg.nobet":"Place a bet first (min {n})","msg.noCredit":"Not enough credits","msg.srcDenied":"Entropy source is strict-degraded (offline snapshot / board down) - betting disabled; switch to a healthy online source","msg.srcDenied":"Entropy source is strict-degraded (offline snapshot / board down) - betting disabled; switch to a healthy online source",
       "msg.cantAdd":"Not enough credits to raise","msg.max":"Table limit {n}",
-      "msg.cleared":"Bets cleared","msg.topup":"Credits restored to {n}",
+      "msg.cleared":"Bets cleared","msg.topup":"Credits restored to {n}","msg.settleFail":"Settlement not confirmed (storage write failed) - hand kept, please refresh and retry",
       "msg.win":"{n} bet(s) won · payout {p}","msg.lose":"No winning bet this round",
       "msg.srcfail":"RNG unavailable — this hand was not charged",
       "msg.switchOn":"Online RNG failed — switched to offline","msg.switchOff":"Offline RNG failed — switched to online",
@@ -1640,7 +1640,11 @@
     if (entropyStrictDenied()){ setHintKey("msg.srcDenied", null, true); return; }
     if (credits < MIN_BET && betSum() === 0){
       // 死锁保护：积分见底时补给一次（语义同其它两页的「重新开始」）
-      credits = await wallet.setTo(START_CREDITS, "TOPUP");
+      /* P1（R19）：确认补给成功才继续投掷 */
+      var _tsD = null;
+      try { _tsD = await wallet.setToTx(START_CREDITS, "TOPUP"); } catch(eTs){}
+      if (!_tsD || _tsD.ok !== true) { setHintKey("msg.settleFail", null, true); return; }
+      credits = (_tsD.balance != null) ? _tsD.balance : wallet.balance();
       lastWin = null;
       updateHUD();
       setHintKey("msg.topup", { n: fmt(START_CREDITS) });

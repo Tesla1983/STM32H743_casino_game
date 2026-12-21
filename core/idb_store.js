@@ -74,14 +74,33 @@ window.CasinoCore = window.CasinoCore || {};
       var req;
       try { req = indexedDB.open(DB_NAME, DB_VER); }
       catch (e) { reject(e); return; }
-      req.onupgradeneeded = function () {
+      req.onupgradeneeded = function (ev) {
         var db = req.result;
+        var oldVer = (ev && ev.oldVersion) || 0;
         if (!db.objectStoreNames.contains("accounts")) db.createObjectStore("accounts");
         if (!db.objectStoreNames.contains("txns")) db.createObjectStore("txns", { keyPath: "id" });
         if (!db.objectStoreNames.contains("log")) db.createObjectStore("log", { autoIncrement: true });
         if (!db.objectStoreNames.contains("rounds")) db.createObjectStore("rounds");
         if (!db.objectStoreNames.contains("settlements")) db.createObjectStore("settlements");
-        if (!db.objectStoreNames.contains("winEvents")) db.createObjectStore("winEvents", { keyPath: "id" });
+        if (!db.objectStoreNames.contains("winEvents")) {
+          var we = db.createObjectStore("winEvents", { keyPath: "id" });
+          /* P2（R19）：v3→v4 一次性历史回填——旧库已结算的 slot 注单补入待统计队列；
+             统计账本以交易 id 幂等去重，已统计过的重放不会重复累计。 */
+          try {
+            if (oldVer > 0 && oldVer < 4 && db.objectStoreNames.contains("txns") && req.transaction) {
+              req.transaction.objectStore("txns").openCursor().onsuccess = function (ce) {
+                var cur = ce.target.result;
+                if (!cur) return;
+                var t = cur.value;
+                if (t && t.game === "slot" && t.status === "SETTLED" &&
+                    typeof t.payout === "number" && t.payout > 0) {
+                  we.put({ id: t.id, game: "slot", amount: t.payout, t: t.closedAt || t.t || 0 });
+                }
+                cur.continue();
+              };
+            }
+          } catch (eMig) {}
+        }
       };
       req.onsuccess = function () { resolve(req.result); };
       req.onerror = function () { reject(req.error || new Error("idb open error")); };
@@ -178,8 +197,8 @@ window.CasinoCore = window.CasinoCore || {};
           acc.put(after, "credits");
           txns.put(t);
           log.add({ id: id, game: t.game, type: "SETTLE", amount: payout, before: bal, after: after, status: "SETTLED", t: now });
-          /* P2（R18）：正派彩同事务登记待统计事件（由对应游戏页消费并 ack） */
-          if (payout > 0) winEvents.put({ id: id, game: t.game, amount: payout, t: now });
+          /* P2（R18/R19）：待统计事件只服务老虎机统计——仅 slot 正派彩入队，其它游戏不产生永久积压 */
+          if (payout > 0 && t.game === "slot") winEvents.put({ id: id, game: t.game, amount: payout, t: now });
           result = { ok: true, balance: after, txnId: id };   /* P1（R14）：携 txnId 供降级镜像清 pending */
         };
       };
@@ -934,8 +953,8 @@ window.CasinoCore = window.CasinoCore || {};
               if (skey) settlements.put({ total: payout, t: now, jpPay: Math.floor(opt.jpPay || 0) }, skey);
               if (skey && opt.claimTok != null) markClaimDone();
               log.add({ id: id, game: t.game, type: "SETTLE", amount: payout, before: bal, after: after, status: "SETTLED", t: now, round: roundKey || null });
-              /* P2（R18）：付费注单正派彩同事务登记待统计事件（免费转由 pending 路径处理） */
-              if (payout > 0) winEvents.put({ id: id, game: t.game, amount: payout, t: now });
+              /* P2（R18/R19）：付费注单正派彩同事务登记待统计事件（仅老虎机；免费转由 pending 路径处理） */
+              if (payout > 0 && t.game === "slot") winEvents.put({ id: id, game: t.game, amount: payout, t: now });
               result = { ok: true, balance: after, jackpot: jp1, jpepoch: (opt.jpPay > 0) ? ep0 + 1 : ep0,   /* P1/R9：返回实际世代 */
                          skey: skey, settlement: skey ? { total: payout, t: now, jpPay: Math.floor(opt.jpPay || 0) } : undefined,
                          txnId: id };

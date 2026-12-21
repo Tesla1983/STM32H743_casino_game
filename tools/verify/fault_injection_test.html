@@ -1285,14 +1285,15 @@ window.runFaultTests = async function () {
       if (String(k) === "slot_wallet_state") throw new DOMException("QuotaExceededError");
       return origSet60.apply(this, arguments);
     };
-    var r60 = await w60.adjust(123, "FI60");
+    var r60 = null, e60 = null;
+    try { r60 = await w60.adjust(123, "FI60"); } catch (e) { e60 = e; }
     Storage.prototype.setItem = origSet60;
     var after60 = localStorage.getItem(pkey60);
     var st60 = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
-    t("FI-60 STATE_KEY 写失败 → 已有 PENDING 独立键回滚后仍存在且内容一致、余额不变",
-      r60 === 10000 && after60 !== null && after60 === before60 && w60.balance() === 10000 &&
+    t("FI-60 STATE_KEY 写失败 → adjust reject(persist_failed)、已有 PENDING 独立键回滚后仍存在且内容一致、余额不变",
+      !!e60 && /persist_failed/.test(String(e60.message)) && after60 !== null && after60 === before60 && w60.balance() === 10000 &&
       st60.credits === 10000 && w60._mirrorDegraded === true,
-      JSON.stringify({ r: r60, kept: after60 !== null, same: after60 === before60, bal: w60.balance() }));
+      JSON.stringify({ err: e60 && e60.message, kept: after60 !== null, same: after60 === before60, bal: w60.balance() }));
   }
 
   /* FI-61 本次提交删除 PENDING 独立键，STATE_KEY 写失败 → 删除必须被 undo 撤销 */
@@ -1427,6 +1428,201 @@ window.runFaultTests = async function () {
       ackOk63 === true && !q63l2.some(function (x) { return x && x.id === t63l.id; }) &&
       !q63l3.some(function (x) { return x && x.id === t63l.id; }),
       JSON.stringify({ ev: ev63l, ack: ackOk63, after: q63l3.length }));
+  }
+
+
+  /* ================= FI-67/68/69/71（R19）：slotBet/slotRefund 契约 / adjust·setTo 失败语义 / 队列限游戏 ================= */
+
+  /* FI-67 legacy slotBet 失败必须是 null（不是 {ok:false} 真值对象） */
+  await reset();
+  {
+    localStorage.clear();
+    localStorage.setItem("slot_wallet_state", JSON.stringify({
+      v: 2, credits: 10000, card: 0, journal: [], settlements: {}, jackpot: JP_BASE, jpepoch: 1 }));
+    localStorage.setItem("slot_credits", "10000");
+    localStorage.setItem("slot_seed_done", "1");
+    var origOpen67 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w67 = new CC.Wallet("slot"); await w67.ready;
+    CC.IdbStore.open = origOpen67;
+    var b67a = await w67.slotBet(20000, BETOPT);
+    var pend67a = Object.keys(localStorage).filter(function (k) { return k.indexOf("slot_pend_") === 0; });
+    var st67a = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    t("FI-67a legacy 余额不足 slotBet 返回 null，余额/流水不变、无 PENDING",
+      b67a === null && w67.balance() === 10000 && pend67a.length === 0 && (st67a.journal || []).length === 0,
+      JSON.stringify({ r: b67a, bal: w67.balance(), pend: pend67a.length }));
+    var origSet67 = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k) === "slot_wallet_state") throw new DOMException("QuotaExceededError");
+      return origSet67.apply(this, arguments);
+    };
+    var b67b = await w67.slotBet(100, BETOPT);
+    Storage.prototype.setItem = origSet67;
+    var pend67b = Object.keys(localStorage).filter(function (k) { return k.indexOf("slot_pend_") === 0; });
+    t("FI-67b legacy STATE_KEY 写失败 slotBet 返回 null，余额不变、无残留 PENDING、标记降级",
+      b67b === null && w67.balance() === 10000 && pend67b.length === 0 && w67._mirrorDegraded === true,
+      JSON.stringify({ r: b67b, bal: w67.balance(), deg: w67._mirrorDegraded, pend: pend67b.length }));
+  }
+
+  /* FI-68 legacy slotRefund 失败返回 null，不能把失败对象当退款成功 */
+  await reset();
+  {
+    localStorage.clear();
+    localStorage.setItem("slot_wallet_state", JSON.stringify({
+      v: 2, credits: 10000, card: 0, journal: [], settlements: {}, jackpot: JP_BASE, jpepoch: 1 }));
+    localStorage.setItem("slot_credits", "10000");
+    localStorage.setItem("slot_seed_done", "1");
+    var origOpen68 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w68 = new CC.Wallet("slot"); await w68.ready;
+    CC.IdbStore.open = origOpen68;
+    var sb68 = await w68.slotBet(1000, BETOPT);
+    var pkey68 = "slot_pend_" + encodeURIComponent(sb68.txn.id);
+    /* 68a：独立键删除失败（removeItem 抛配额异常）→ 提交回滚、返回 null */
+    var origRem68 = Storage.prototype.removeItem;
+    Storage.prototype.removeItem = function (k) {
+      if (String(k).indexOf("slot_pend_") === 0) throw new DOMException("QuotaExceededError");
+      return origRem68.apply(this, arguments);
+    };
+    var rf68a = await w68.slotRefund(sb68.txn.id);
+    Storage.prototype.removeItem = origRem68;
+    t("FI-68a legacy 独立键删除失败 → slotRefund 返回 null、余额 9000、PENDING 键仍在",
+      sb68 && sb68.ok === true && rf68a === null && w68.balance() === 9000 &&
+      localStorage.getItem(pkey68) !== null,
+      JSON.stringify({ sb: sb68 && sb68.ok, rf: rf68a, bal: w68.balance(), pend: localStorage.getItem(pkey68) !== null }));
+  }
+  await reset();
+  {
+    localStorage.clear();
+    localStorage.setItem("slot_wallet_state", JSON.stringify({
+      v: 2, credits: 10000, card: 0, journal: [], settlements: {}, jackpot: JP_BASE, jpepoch: 1 }));
+    localStorage.setItem("slot_credits", "10000");
+    localStorage.setItem("slot_seed_done", "1");
+    var origOpen68b = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w68b = new CC.Wallet("slot"); await w68b.ready;
+    CC.IdbStore.open = origOpen68b;
+    var sb68b = await w68b.slotBet(1000, BETOPT);
+    var pkey68b = "slot_pend_" + encodeURIComponent(sb68b.txn.id);
+    var origSet68 = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k) === "slot_wallet_state") throw new DOMException("QuotaExceededError");
+      return origSet68.apply(this, arguments);
+    };
+    var rf68b = await w68b.slotRefund(sb68b.txn.id);
+    Storage.prototype.setItem = origSet68;
+    t("FI-68b legacy STATE_KEY 写失败 → slotRefund 返回 null、余额 9000、PENDING 键仍在",
+      rf68b === null && w68b.balance() === 9000 && localStorage.getItem(pkey68b) !== null,
+      JSON.stringify({ rf: rf68b, bal: w68b.balance(), pend: localStorage.getItem(pkey68b) !== null }));
+    var origOpen68c = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w68c = new CC.Wallet("slot"); await w68c.ready;
+    CC.IdbStore.open = origOpen68c;
+    var rf68c = await w68c.slotRefund(sb68b.txn.id);
+    t("FI-68c 解除故障后重试 slotRefund 成功（余额 10000、奖池回滚、PENDING 键删除）",
+      rf68c && rf68c.ok === true && rf68c.balance === 10000 && rf68c.jackpot === JP_BASE &&
+      w68c.balance() === 10000 && localStorage.getItem(pkey68b) === null,
+      JSON.stringify({ rf: rf68c && { ok: rf68c.ok, bal: rf68c.balance, jp: rf68c.jackpot }, bal: w68c.balance() }));
+  }
+
+  /* FI-69 adjust/setTo 结果接口 + 锁失败/持久化失败 reject；recoverTx 区分未执行 */
+  await reset();
+  {
+    localStorage.clear();
+    localStorage.setItem("slot_wallet_state", JSON.stringify({
+      v: 2, credits: 10000, card: 0, journal: [], settlements: {}, jackpot: JP_BASE, jpepoch: 1 }));
+    localStorage.setItem("slot_credits", "10000");
+    localStorage.setItem("slot_seed_done", "1");
+    var origOpen69 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w69 = new CC.Wallet("slot"); await w69.ready;
+    CC.IdbStore.open = origOpen69;
+    var a69 = await w69.adjustTx(500, "FI69");
+    var s69 = await w69.setToTx(20000, "FI69");
+    t("FI-69a adjustTx/setToTx 成功返回 {ok:true,balance}",
+      a69 && a69.ok === true && a69.balance === 10500 &&
+      s69 && s69.ok === true && s69.balance === 20000 && w69.balance() === 20000,
+      JSON.stringify({ a: a69, s: s69 }));
+    var origSet69 = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k) === "slot_wallet_state") throw new DOMException("QuotaExceededError");
+      return origSet69.apply(this, arguments);
+    };
+    var at69 = await w69.adjustTx(-100, "FI69");
+    var eAdj69 = null, eSet69 = null;
+    try { await w69.adjust(-100, "FI69"); } catch (e) { eAdj69 = e; }
+    try { await w69.setTo(5000, "FI69"); } catch (e) { eSet69 = e; }
+    var st69 = await w69.setToTx(5000, "FI69");
+    Storage.prototype.setItem = origSet69;
+    t("FI-69b 持久化失败：adjustTx/setToTx 返回 ok:false/persist_failed；adjust/setTo reject；余额不变",
+      at69 && at69.ok === false && at69.already === "persist_failed" &&
+      !!eAdj69 && /persist_failed/.test(eAdj69.message) &&
+      !!eSet69 && /persist_failed/.test(eSet69.message) &&
+      st69 && st69.ok === false && st69.already === "persist_failed" && w69.balance() === 20000,
+      JSON.stringify({ at: at69, eAdj: eAdj69 && eAdj69.message, eSet: eSet69 && eSet69.message, st: st69, bal: w69.balance() }));
+    /* 69c：无 Web Locks → 全部 fail-closed（不再返回旧余额或 0 伪装成功） */
+    var _lv69 = navigator.locks, _shim69 = true;
+    try { Object.defineProperty(navigator, "locks", { value: undefined, configurable: true }); } catch (e) { _shim69 = false; }
+    var at69c = null, rc69c = null, eAdj69c = null, eSet69c = null, eRec69c = null;
+    if (_shim69) {
+      at69c = await w69.adjustTx(100, "FI69");
+      var st69c = await w69.setToTx(100, "FI69");
+      rc69c = await w69.recoverTx({ game: "slot", minAgeMs: 0 });
+      try { await w69.adjust(100, "FI69"); } catch (e) { eAdj69c = e; }
+      try { await w69.setTo(100, "FI69"); } catch (e) { eSet69c = e; }
+      try { await w69.recover({ game: "slot", minAgeMs: 0 }); } catch (e) { eRec69c = e; }
+      try { Object.defineProperty(navigator, "locks", { value: _lv69, configurable: true }); } catch (e) {}
+      t("FI-69c 无 Web Locks：adjust/setTo/recover 均 fail-closed（结果对象 lock_failed，旧接口 reject）",
+        at69c && at69c.ok === false && at69c.already === "lock_failed" &&
+        st69c && st69c.ok === false && st69c.already === "lock_failed" &&
+        rc69c && rc69c.ok === false && rc69c.already === "lock_failed" && rc69c.count === 0 &&
+        !!eAdj69c && /lock_failed/.test(eAdj69c.message) &&
+        !!eSet69c && /lock_failed/.test(eSet69c.message) &&
+        !!eRec69c && /lock_failed/.test(eRec69c.message) && w69.balance() === 20000,
+        JSON.stringify({ at: at69c, rc: rc69c, eAdj: eAdj69c && eAdj69c.message, eRec: eRec69c && eRec69c.message }));
+    } else {
+      t("FI-69c 无 Web Locks shim 不可用", false, "no-locks-shim-unavailable");
+    }
+  }
+
+  /* FI-71 待统计事件队列只服务 slot：其它游戏结算不产生永久积压 */
+  await reset();
+  {
+    var w71d = new CC.Wallet("dice"); await w71d.ready;
+    await w71d.setTo(50000, "TOPUP");
+    var td71 = await w71d.bet(100);
+    await w71d.settle(td71, 200);
+    var w71s = new CC.Wallet("slot"); await w71s.ready;
+    await w71s.setTo(50000, "TOPUP");
+    var ts71 = await w71s.bet(100);
+    await w71s.settle(ts71, 200);
+    var st71 = await CC.IdbStore.open();
+    var all71 = await new Promise(function (res) {
+      var tx = st71.db.transaction(["winEvents"], "readonly");
+      tx.objectStore("winEvents").getAll().onsuccess = function (e) { res(e.target.result || []); };
+    });
+    t("FI-71a IDB：dice 结算不入 winEvents，仅 slot 入队（1 条）",
+      all71.length === 1 && all71[0].id === ts71.id && all71[0].game === "slot",
+      JSON.stringify(all71));
+  }
+  await reset();
+  {
+    localStorage.clear();
+    localStorage.setItem("slot_wallet_state", JSON.stringify({
+      v: 2, credits: 10000, card: 0, journal: [], settlements: {}, jackpot: JP_BASE, jpepoch: 1 }));
+    localStorage.setItem("slot_credits", "10000");
+    localStorage.setItem("slot_seed_done", "1");
+    var origOpen71 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w71l = new CC.Wallet("dice"); await w71l.ready;
+    CC.IdbStore.open = origOpen71;
+    var tl71 = await w71l.bet(100);
+    var sl71 = await w71l.settleTx(tl71, 200);
+    var qkeys71 = Object.keys(localStorage).filter(function (k) { return k.indexOf("slot_winq_") === 0; });
+    var ql71 = await w71l.listWinEvents(0);
+    t("FI-71b legacy：dice 结算不写 slot_winq_* 独立键",
+      sl71 && sl71.ok === true && qkeys71.length === 0 && ql71.length === 0,
+      JSON.stringify({ qkeys: qkeys71, q: ql71.length }));
   }
 
   unpatchAll();

@@ -3783,15 +3783,19 @@
          返回体给出权威余额与实际注入量 jpAdded：故障 A（下注后崩溃）不再让池子
          白吃幽灵投注——账本要么同时落"扣款+累积"，要么都不落。 */
       var _bt = await wallet.slotBet(wager, { jpBase: JACKPOT_BASE, jpMax: JACKPOT_MAX, rate: JACKPOT_RATE });
-      if (!_bt){
+      /* P1（R19）：双后端统一契约——必须明确 ok===true 且带 txn.id 才允许继续旋转；
+         余额不足/持久化失败/锁失败一律不得开局（避免无真实扣款却运行游戏局） */
+      if (!_bt || _bt.ok !== true || !_bt.txn || !_bt.txn.id){
         shakeSpin();
-        showNotEnoughDialog(betVal(), credits);
+        credits = wallet.balance();
+        updateHUD();
+        if (credits < betVal()) showNotEnoughDialog(betVal(), credits);
         return;
       }
       if (myOp !== _opSeq){
         /* P1（R13）：本注提交后已被更晚操作取代——已扣款必须原路退回（含奖池回滚），不启动旋转 */
         var _rbc = await wallet.slotRefund(_bt.txn.id).catch(function(){ return null; });
-        if (_rbc){ credits = _rbc.balance; if (typeof _rbc.jackpot === "number"){ jackpot = _rbc.jackpot; renderJackpot(true); } }
+        if (_rbc && _rbc.ok === true){ credits = _rbc.balance; if (typeof _rbc.jackpot === "number"){ jackpot = _rbc.jackpot; renderJackpot(true); } }
         return;
       }
       spinTx = _bt.txn;
@@ -3836,14 +3840,19 @@
       // 本局作废：积分与「注入奖金池」必须成对回滚。P1-3（R5）下二者同处一个账本
       // 事务（slotRefund）——退注与奖池扣减一起提交，随机源掉线也不再让池子白吃本局 1.5%。
       if (!isFree){
-        var _rf = spinTx ? await wallet.slotRefund(spinTx.id) : null;
-        if (_rf){
-          credits = _rf.balance;
+        /* P1（R19）：退款必须明确 ok===true 才算完成；失败对象/空值进入兜底，绝不把失败当成功 */
+        var _rf = null;
+        try { _rf = spinTx ? await wallet.slotRefund(spinTx.id) : null; } catch(eSf){ _rf = null; }
+        if (_rf && _rf.ok === true){
+          credits = (_rf.balance != null) ? _rf.balance : wallet.balance();
           if (typeof _rf.jackpot === "number"){ jackpot = _rf.jackpot; renderJackpot(true); }
         } else {
-          try { credits = (spinTx ? await wallet.refundById(spinTx.id) : credits + wager); }  // legacy 兜底
-          catch(eRf){ credits = wallet.balance(); }   /* P1（R18）：退款持久化失败保留 PENDING 待恢复 */
-          revertJackpot(jpAdded);    // 兜底路径：视图镜像回滚（真正回滚已在账本内）
+          var _fbOk = !spinTx;
+          if (spinTx){
+            try { credits = await wallet.refundById(spinTx.id); _fbOk = true; }  // legacy 兜底
+            catch(eRf){ credits = wallet.balance(); }   /* P1（R18）：退款持久化失败保留 PENDING 待恢复 */
+          } else credits = credits + wager;
+          if (_fbOk) revertJackpot(jpAdded);    // 兜底路径：视图镜像回滚（真正回滚已在账本内）
         }
         statLost = Math.max(0, statLost - wager);   // 累计输分同步回滚，否则掉线会白记一次输
         lsSave(LS_LOST, statLost);

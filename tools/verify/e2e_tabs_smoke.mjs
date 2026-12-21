@@ -752,6 +752,33 @@ try {
     fi65 && fi65.ok === true && fi65.r === false && fi65.won === 100 && fi65.has === false,
     JSON.stringify(fi65));
 
+  /* FI-67c（R19）：页面收到 slotBet 失败对象（旧 legacy 形状）不得启动旋转/记中奖统计 */
+  log("FI-67c");
+  const fi67c = await page.evaluate(`(async function(){
+    var WP = CasinoCore.Wallet.prototype;
+    var orig = WP.slotBet;
+    var before = {
+      credits: localStorage.getItem("slot_credits"),
+      won: localStorage.getItem("slot_won"),
+      led: localStorage.getItem("slot_winledger")
+    };
+    WP.slotBet = function(){ return Promise.resolve({ ok:false, already:"persist_failed", balance: 0 }); };
+    try {
+      var btn = document.getElementById("spinBtn");
+      var wasDisabled = btn.disabled;
+      btn.click();
+      await new Promise(function(r){ setTimeout(r, 350); });
+      return { wasDisabled: wasDisabled, disabledAfter: btn.disabled,
+               creditsBefore: before.credits, creditsAfter: localStorage.getItem("slot_credits"),
+               wonBefore: before.won, wonAfter: localStorage.getItem("slot_won"),
+               ledBefore: before.led, ledAfter: localStorage.getItem("slot_winledger") };
+    } finally { WP.slotBet = orig; }
+  })()`);
+  t("FI-67c slotBet 返回失败对象时不启动旋转、余额/中奖统计不变",
+    fi67c && fi67c.wasDisabled === false && fi67c.disabledAfter === false &&
+    fi67c.creditsAfter === fi67c.creditsBefore && fi67c.wonAfter === fi67c.wonBefore &&
+    fi67c.ledAfter === fi67c.ledBefore, JSON.stringify(fi67c));
+
   /* FI-66（R18）：两个真实页面并发执行 legacy 资金操作 → Web Locks 互斥，余额/流水守恒 */
   log("FI-66");
   await navWait(HARNESS, "/tools/verify/e2e_harness.html");
@@ -804,6 +831,97 @@ try {
   await fetch(`http://127.0.0.1:${DBG}/json/close/${t66.id}`).catch(() => {});
   try { tabB66.ws.close(); } catch {}
   await sleep(300);
+
+  /* FI-70（R19）：两个页面 legacy 初始化——旧页缓存 _st 后另一页下注，再 ensureJackpot 不得覆盖新状态 */
+  log("FI-70");
+  await navWait(HARNESS, "/tools/verify/e2e_harness.html");
+  await page.evaluate(`(function(){
+    Object.keys(localStorage).forEach(function(k){ localStorage.removeItem(k); });
+    localStorage.setItem("slot_wallet_state", JSON.stringify({
+      v: 2, credits: 10000, card: 0, journal: [], settlements: {}, jpepoch: 1 }));
+    localStorage.setItem("slot_credits", "10000");
+    localStorage.setItem("slot_seed_done", "1");
+    localStorage.removeItem("slot_jackpot");
+    localStorage.removeItem("slot_jp_epoch");
+    return true;
+  })()`);
+  const t70 = await fetch(`http://127.0.0.1:${DBG}/json/new?${encodeURIComponent(HARNESS)}`, { method: "PUT" }).then(r => r.json());
+  const tabB70 = makeConn(t70.webSocketDebuggerUrl);
+  await tabB70.ready;
+  conns.push(tabB70);
+  await tabB70.send("Runtime.enable");
+  await tabB70.send("Page.enable");
+  await sleep(1400);
+  const mkLegacy70 = `(async function(){
+    var o = CasinoCore.IdbStore.open;
+    CasinoCore.IdbStore.open = function(){ return Promise.reject(new Error("IDB down for FI-70")); };
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    CasinoCore.IdbStore.open = o;
+    window.__wl70 = w;
+    w._legacyEnsure();              /* 模拟旧页面已缓存 _st（credits=10000, jackpot 缺失） */
+    return w.backend;
+  })()`;
+  const bA70 = await page.evaluate(mkLegacy70);
+  const bB70 = await tabB70.evaluate(mkLegacy70);
+  const sb70 = await tabB70.evaluate(`window.__wl70.slotBet(100, { jpBase:1250000, jpMax:9999999, rate:0.015 })`);
+  const jp70 = await page.evaluate(`window.__wl70.ensureJackpot(1250000)`);
+  const st70 = await page.evaluate(`(function(){
+    var st = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    var pend = (st.journal || []).filter(function(t){ return t && t.type === "BET" && t.status === "PENDING"; });
+    return { credits: st.credits, jackpot: st.jackpot, jep: st.jpepoch, pend: pend.length,
+             bal: window.__wl70.balance(), pendKeys: Object.keys(localStorage).filter(function(k){ return k.indexOf("slot_pend_") === 0; }).length };
+  })()`);
+  t("FI-70 旧页 ensureJackpot 锁内重读：不覆盖另一页下注（余额 9900、奖池 1250001、1 条 PENDING）",
+    bA70 === "legacy" && bB70 === "legacy" && sb70 && sb70.ok === true &&
+    jp70 === 1250001 && st70 && st70.credits === 9900 && st70.jackpot === 1250001 &&
+    st70.pend === 1 && st70.bal === 9900 && st70.pendKeys === 1,
+    JSON.stringify({ bA: bA70, bB: bB70, jp: jp70, sb: sb70 && sb70.ok, st: st70 }));
+  await fetch(`http://127.0.0.1:${DBG}/json/close/${t70.id}`).catch(() => {});
+  try { tabB70.ws.close(); } catch {}
+  await sleep(300);
+
+  /* FI-72（R19）：v3→v4 升级回填 slot 已结算注单；已统计过的不重复累计 */
+  log("FI-72");
+  await navWait(HARNESS, "/tools/verify/e2e_harness.html");
+  const r72pre = await page.evaluate(`(async function(){
+    await CasinoCore.IdbStore._resetForTest();
+    Object.keys(localStorage).forEach(function(k){ localStorage.removeItem(k); });
+    localStorage.setItem("slot_seed_done", "1");
+    localStorage.setItem("slot_credits", "50000");
+    localStorage.setItem("slot_jackpot", "1250000");
+    localStorage.setItem("slot_winledger", JSON.stringify({ won: 300, maxwin: 300, marks: { "v3evt1": 300 } }));
+    await new Promise(function(res, rej){
+      var del = indexedDB.deleteDatabase("casino_wallet");
+      del.onsuccess = function(){
+        var req = indexedDB.open("casino_wallet", 3);
+        req.onupgradeneeded = function(){
+          var db = req.result;
+          db.createObjectStore("accounts");
+          db.createObjectStore("txns", { keyPath: "id" });
+          db.createObjectStore("log", { autoIncrement: true });
+          db.createObjectStore("rounds");
+          db.createObjectStore("settlements");
+          var tx = req.transaction;
+          tx.objectStore("accounts").put(50000, "credits");
+          tx.objectStore("accounts").put(1, "seq");
+          tx.objectStore("txns").put({ id:"v3evt1", game:"slot", type:"BET", amount:100, status:"SETTLED", payout:300, t:1000, closedAt:1000 });
+          tx.objectStore("txns").put({ id:"v3evt2", game:"slot", type:"BET", amount:100, status:"SETTLED", payout:500, t:2000, closedAt:2000 });
+          tx.objectStore("txns").put({ id:"v3dice", game:"dice", type:"BET", amount:100, status:"SETTLED", payout:700, t:3000, closedAt:3000 });
+        };
+        req.onsuccess = function(){ req.result.close(); res(true); };
+        req.onerror = function(){ rej(req.error); };
+      };
+      del.onerror = function(){ rej(del.error); };
+    });
+    return true;
+  })()`);
+  await navWait(SLOT, "/slot_machine.html");
+  await sleep(2200);
+  s = await readState();
+  const q72 = await page.evaluate(`(async function(){ var w = new CasinoCore.Wallet("slot"); await w.ready; var q = await w.listWinEvents(0); return q.length; })()`);
+  t("FI-72 v3→v4 升级回填：仅补计未统计的 v3evt2（won 300+500=800），已统计 v3evt1 不重复，dice 不入队",
+    r72pre === true && s.won === 800 && s.maxwin === 500 && q72 === 0,
+    JSON.stringify({ won: s.won, maxwin: s.maxwin, q: q72 }));
 
   /* FI-24：__jackpot.payout 认领失败（epoch_stale）时不得通过 adjust 派发整池 */
   log("FI-24");

@@ -2659,7 +2659,16 @@
       }
       credits = (_rfU.balance != null) ? _rfU.balance : wallet.balance();
     }
-    else credits = await wallet.adjust(d, "UNDO_BET");     /* 旧态兜底：无流水记录时走账本调整 */
+    else {
+      /* P1（R19）：旧态兜底调整同样确认成功才减注 */
+      var _adjU = null;
+      try { _adjU = await wallet.adjustTx(d, "UNDO_BET"); } catch(eAu){}
+      if (!_adjU || _adjU.ok !== true) {
+        credits = wallet.balance(); updateHUD();
+        setHintKey("msg.settleFail", null, true); return;
+      }
+      credits = (_adjU.balance != null) ? _adjU.balance : wallet.balance();
+    }
     bet.main -= d;
     playSfx("chip");
     updateHUD();
@@ -3538,7 +3547,11 @@
     });
     if (no) no.addEventListener("click", function(){ if (mask) mask.classList.remove("show"); });
     if (ok) ok.addEventListener("click", async function(){
-      credits = await wallet.setTo(START_CREDITS, "START");
+      /* P1（R19）：确认重置成功才清零统计与牌桌状态，持久化失败不继续 */
+      var _rsR = null;
+      try { _rsR = await wallet.setToTx(START_CREDITS, "START"); } catch(eRs){}
+      if (!_rsR || _rsR.ok !== true) { setHintKey("msg.settleFail", null, true); return; }
+      credits = (_rsR.balance != null) ? _rsR.balance : wallet.balance();
       statWon = 0; statLost = 0; statMaxWin = 0; statHands = 0; statPeak = 0;
       saveStats();
       if (mask) mask.classList.remove("show");
