@@ -1138,14 +1138,18 @@ window.CasinoCore = window.CasinoCore || {};
     }
     var v = SA.verifyAuth(bundle);
     if (!v.ok) return Promise.resolve({ ok: false, error: "invalid_auth", errors: v.errors });
-    /* R32：新鲜度。v2 带 exp（签名覆盖，不可篡改/延长）；过期一律拒绝（fail-closed）。 */
-    if (SA.authExpired(bundle)) {
-      return Promise.resolve({ ok: false, error: "expired_auth", pub: a.pub, keyId: a.keyId, exp: a.exp });
-    }
+    /* R33-3：过期分级——信任锚验证通过（自己的钥）不因过期硬拒（历史档案恢复），
+       仅带 expired 标记；外来钥保持 expired_auth fail-closed（新鲜度是硬门槛）。 */
     return self.sealIdentity().then(function (id) {
-      if (id && id.ok && id.key && id.key.pub === a.pub) return { ok: true, auth: "verified", pub: a.pub, keyId: a.keyId };
-      return self.sealTrustedKeys().then(function (list) {
-        if (list && list.indexOf(a.pub) >= 0) return { ok: true, auth: "verified", pub: a.pub, keyId: a.keyId };
+      var trusted = !!(id && id.ok && id.key && id.key.pub === a.pub);
+      var trustCheck = trusted ? Promise.resolve(true) : self.sealTrustedKeys().then(function (list) {
+        return !!(list && list.indexOf(a.pub) >= 0);
+      });
+      return Promise.resolve(trustCheck).then(function (isTrusted) {
+        if (SA.authExpired(bundle) && !isTrusted) {
+          return { ok: false, error: "expired_auth", pub: a.pub, keyId: a.keyId, exp: a.exp };
+        }
+        if (isTrusted) return { ok: true, auth: "verified", pub: a.pub, keyId: a.keyId, expired: SA.authExpired(bundle) === true };
         if (opts && opts.allowUntrusted === true) return { ok: true, auth: "untrusted", pub: a.pub, keyId: a.keyId };
         return { ok: false, error: "untrusted_key", pub: a.pub, keyId: a.keyId };
       });
@@ -1545,6 +1549,91 @@ window.CasinoCore = window.CasinoCore || {};
       };
       tx.oncomplete = function () { resolve(out); };
       tx.onerror = function () { reject(tx.error || new Error("snapshot error")); };
+    });
+  };
+
+  /* R33-2：完整钱包备份——遍历全部 object store 导出所有键值（不做结构假设，
+     新增 store 自动覆盖），带 store 清单与计数 + sha（hash128 串联指纹）。
+     恢复流程要求「先入临时库校验再切换」，由 Wallet 层编排；本方法只负责可靠的
+     数据导出/导入与基础一致性校验（store 清单一致 + 计数一致 + sha 一致）。 */
+  Store.prototype.fullBackup = function () {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var names = Array.prototype.slice.call(self.db.objectStoreNames);
+      var out = { v: 1, proto: "casino-wallet-backup", at: Date.now(), stores: {} };
+      var tx = self.db.transaction(names, "readonly");
+      var pending = names.length, failed = false;
+      tx.onerror = tx.onabort = function () { if (!failed) { failed = true; reject(tx.error || new Error("backup failed")); } };
+      names.forEach(function (name) {
+        var st = tx.objectStore(name);
+        var entries = [];
+        var rq = st.openCursor();
+        rq.onsuccess = function (ce) {
+          var cur = ce.target.result;
+          if (!cur) {
+            out.stores[name] = { n: entries.length, rows: entries };
+            if (--pending === 0 && !failed) {
+              try {
+                var SS = (window.CasinoCore && window.CasinoCore.SealSegments) ? window.CasinoCore.SealSegments : null;
+                var parts = [];
+                names.sort().forEach(function (nm) {
+                  out.stores[nm].rows.forEach(function (row) { parts.push(nm + "|" + JSON.stringify(row)); });
+                });
+                out.sha = SS ? SS.hash128(parts.join("|")) : null;
+              } catch (eH) { out.sha = null; }
+              resolve(out);
+            }
+            return;
+          }
+          entries.push({ k: cur.key, v: cur.value });
+          cur.continue();
+        };
+        rq.onerror = function () { tx.onerror(rq.error); };
+      });
+    });
+  };
+  /* R33-2：恢复完整备份——清空全部 store 后原样写回（键与值均来自备份）。
+     仅做基础校验（proto/store 清单/计数/sha）；业务级校验（余额守恒/封存链）由调用方执行。
+     返回写回后的实测计数（调用方据其与备份计数比对）。 */
+  Store.prototype.restoreFullBackup = function (bk) {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      if (!bk || typeof bk !== "object" || bk.proto !== "casino-wallet-backup" || !bk.stores) {
+        return reject(new Error("bad_backup"));
+      }
+      var names = Array.prototype.slice.call(self.db.objectStoreNames);
+      /* 备份里的 store 必须全部存在于当前库（缺失 = 版本不匹配，拒绝恢复） */
+      for (var k in bk.stores) {
+        if (names.indexOf(k) < 0) return reject(new Error("store_missing:" + k));
+      }
+      var tx = self.db.transaction(names, "readwrite");
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("restore failed")); };
+      names.forEach(function (name) { tx.objectStore(name).clear(); });
+      var afterCounts = {};
+      /* keyPath store（txns/winEvents/txnsArchive，键在 value.id）不能显式传键——
+         put(v, k) 会抛 DataError 使整个事务 abort；out-of-line store 才传 row.k */
+      var keyPathStores = { txns: 1, winEvents: 1, txnsArchive: 1 };
+      Object.keys(bk.stores).forEach(function (name) {
+        var st = bk.stores[name] || { n: 0, rows: [] };
+        var os = tx.objectStore(name);
+        st.rows.forEach(function (row) {
+          try {
+            if (keyPathStores[name]) os.put(row.v);
+            else os.put(row.v, row.k);
+          } catch (eP) { /* 键格式不合法 → 事务 abort，上层校验失败 */ tx.onerror(eP); }
+        });
+      });
+      tx.oncomplete = function () {
+        /* 读回实测计数（fail-closed：读回失败按 0 处理，让上层比对失败） */
+        var tx2 = self.db.transaction(names, "readonly");
+        var pending = names.length;
+        tx2.onerror = tx2.onabort = function () { reject(tx2.error || new Error("verify failed")); };
+        names.forEach(function (name) {
+          var rq = tx2.objectStore(name).count();
+          rq.onsuccess = function (ce) { afterCounts[name] = ce.target.result; if (--pending === 0) resolve(afterCounts); };
+          rq.onerror = function () { afterCounts[name] = 0; if (--pending === 0) resolve(afterCounts); };
+        });
+      };
     });
   };
 

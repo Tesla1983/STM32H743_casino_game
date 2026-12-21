@@ -8,7 +8,10 @@
  *     那套是给带屏界面的固件用的，最小固件只需要 FLASH + DTCM。
  *
  * 本脚本刻意**只保留两段**：
- *   FLASH 2 MB（.isr_vector/.text/.rodata + .data 的加载镜像）
+ *   FLASH 应用区 896 KB（0x0800_0000 – 0x080D_FFFF：.isr_vector/.text/.rodata +
+ *   .data 的加载镜像）——R33：0x080E_0000 起的 bank1 末扇区（SNB=7，128 KB）是
+ *   签名器密钥存储保留区（RNG_SIGNER 密钥记录烧写处），明确从应用区排除，
+ *   防止将来扩大固件预算时误覆盖密钥扇区。
  *   DTCM 128 KB（.data/.bss/栈/堆）—— 0x2000_0000 起，是 H7 唯一可当普通 RAM 用的
  *   低地址段；0x2002_0000 之后是保留区，铺过去就 HardFault（RM0433 §2.3）。
  *
@@ -20,9 +23,15 @@ ENTRY(Reset_Handler)
 
 MEMORY
 {
-  FLASH (rx)  : ORIGIN = 0x08000000, LENGTH = 2048K
+  /* 应用区止于 0x080E0000 前（密钥扇区 0x080E0000–0x080FFFFF 保留，不在链接映射内） */
+  FLASH (rx)  : ORIGIN = 0x08000000, LENGTH = 896K
   DTCM  (rwx) : ORIGIN = 0x20000000, LENGTH = 128K
 }
+
+/* 签名器密钥扇区（仅供 signer_service.c 运行期寻址；固件映像绝不占用） */
+__KEY_SECTOR_START__ = 0x080E0000;
+__KEY_SECTOR_END__   = 0x08100000;
+ASSERT(__KEY_SECTOR_END__ <= ORIGIN(FLASH) + 2048K, "key sector out of chip range")
 
 /* Cortex-M 满递减栈：栈顶 = DTCM 末端 */
 _estack = ORIGIN(DTCM) + LENGTH(DTCM);

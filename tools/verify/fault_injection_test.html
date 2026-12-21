@@ -3830,6 +3830,116 @@ window.runFaultTests = async function () {
                        f: impFresh87 && (impFresh87.auth || impFresh87.error) }));
   }
 
+  /* FI-87b（R33-3）：过期分级——信任锚验证通过（自己的钥）签的过期包不硬拒（历史档案恢复）；
+   * 外来钥过期包仍 expired_auth fail-closed（allowUntrusted 不放宽）。 */
+  await reset();
+  {
+    _setupLegacy78(50000);
+    var w87b = await _openLegacy78();
+    var id87b = await w87b.sealIdentity();
+    /* 过期注入：自己的包用 sealSignBundle（exp=now+2000），随后 Date.now 前移 1 小时 */
+    var origNow87b = Date.now;
+    var own87b = await w87b.sealSignBundle(_clone86(_forge86("87b-unsigned", null)), { expMs: 2000 });
+    var attack87b = SA86.signBundle(_clone86(_forge86("87b-unsigned2", null)), _ATTACK_SEED86,
+                                    { t: Date.now(), exp: Date.now() + 2000 }).bundle;
+    Date.now = function () { return origNow87b.call(Date) + 3600000; };   /* 两包均过期 */
+    var impOwn87b, impAtk87b, impAtkU87b, vrOwn87b, ownBundle87b;
+    try {
+      ownBundle87b = (own87b && own87b.ok === true) ? (own87b.bundle || own87b) : null;
+      impOwn87b = ownBundle87b ? await w87b.importSealBundle(ownBundle87b) : null;
+      impAtk87b = await w87b.importSealBundle(attack87b);
+      impAtkU87b = await w87b.importSealBundle(attack87b, { allowUntrusted: true });
+      vrOwn87b = ownBundle87b ? await w87b.verifySealBundle(ownBundle87b) : null;
+    } finally { Date.now = origNow87b; }
+    t("FI-87b 过期分级：信任锚钥过期包 verified 导入成功；外来钥过期包 expired_auth（allowUntrusted 不放宽）",
+      id87b && id87b.ok === true && ownBundle87b &&
+      impOwn87b && impOwn87b.ok === true && impOwn87b.auth === "verified" &&
+      vrOwn87b && vrOwn87b.ok === true && vrOwn87b.authExpired === true &&
+      impAtk87b && impAtk87b.ok === false && impAtk87b.error === "expired_auth" &&
+      impAtkU87b && impAtkU87b.ok === false && impAtkU87b.error === "expired_auth",
+      JSON.stringify({ own: impOwn87b && { ok: impOwn87b.ok, a: impOwn87b.auth },
+                       ve: vrOwn87b && vrOwn87b.authExpired,
+                       atk: impAtk87b && impAtk87b.error, atku: impAtkU87b && impAtkU87b.error }));
+  }
+
+  /* FI-88（R33-1）：Root Marker 写入失败 → _sealManSave 必须失败并回滚 →
+   * offloadSealSegments 拒绝外置，原始分块保留（绝不在「索引证据没写上」时删数据）。
+   * 注入方式：拦截 setItem，仅对 slot_sealroot_* 键抛 QuotaExceededError。 */
+  await reset();
+  {
+    _setupLegacy78(50000);
+    var w88 = await _openLegacy78();
+    var tx88 = await w88.bet(100);
+    await w88.settleTx(tx88, 150);
+    await _pushOutOfHot78(tx88.id);
+    await w88.archiveHistory({ coldCap: 3, txnSealChunkMax: 5 });
+    var exp88 = await w88.exportSealBundle("txn", {});
+    if (!(exp88 && exp88.ok === true)) throw new Error("FI-88 export failed");
+    var origSet88 = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k).indexOf("slot_sealroot_") === 0) throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      return origSet88.call(this, k, v);
+    };
+    var off88 = null, err88 = null;
+    try { off88 = await w88.offloadSealSegments("txn", exp88.bundle); }
+    catch (e88) { err88 = e88; }
+    finally { Storage.prototype.setItem = origSet88; }
+    /* 原始分块必须保留：重导入同一包应全部跳过（本地数据完好） */
+    var imp88 = await w88.importSealBundle(exp88.bundle);
+    var root88 = null;
+    try { root88 = JSON.parse(localStorage.getItem("slot_sealroot_txn")); } catch (eP88) {}
+    t("FI-88 Root Marker 写失败：外置失败（manifest_write_failed）、原始分块保留、重导入 skip、root marker 未写坏",
+      off88 && off88.ok === false && off88.error === "manifest_write_failed" &&
+      imp88 && imp88.ok === true && imp88.skipped === exp88.bundle.segments.length &&
+      (!root88 || root88.kind === "txn") &&
+      !err88,
+      JSON.stringify({ off: off88, imp: imp88 && { ok: imp88.ok, skip: imp88.skipped },
+                       root: root88, err: err88 && String(err88) }));
+  }
+
+  /* FI-89（R33-2）：legacy 全键备份/恢复——slot_* 全键导出、覆盖恢复后读回一致；
+   * 坏备份 fail-closed；恢复写失败回滚（slot_sealauth_key 注入写失败）。 */
+  await reset();
+  {
+    _setupLegacy78(50000);
+    var w89 = await _openLegacy78();
+    var tx89 = await w89.bet(100);
+    await w89.settleTx(tx89, 150);
+    var bk89 = await w89.exportWalletBackup();
+    t("FI-89a legacy 全键备份：proto/__local__ 行数>0/sha 存在",
+      bk89 && bk89.ok === true && bk89.backend === "legacy" &&
+      bk89.backup && bk89.backup.proto === "casino-wallet-backup" &&
+      bk89.backup.stores.__local__ && bk89.backup.stores.__local__.n > 0 &&
+      typeof bk89.backup.sha === "string" && bk89.backup.sha.length > 0,
+      JSON.stringify(bk89 && { b: bk89.backend, n: bk89.backup.stores.__local__.n }));
+    var bal89 = await w89.balance();
+    /* 改动余额后恢复备份 → 余额回到备份时点 */
+    await w89.bet(777);
+    var rs89 = await w89.importWalletBackup(bk89.backup);
+    var bal89r = await w89.balance();
+    t("FI-89b legacy 覆盖恢复：余额回到备份时点（写回+读回一致）",
+      rs89 && rs89.ok === true && rs89.restored === true && rs89.backend === "legacy" &&
+      bal89r === bal89,
+      JSON.stringify({ ok: rs89 && rs89.ok, b: bal89, r: bal89r }));
+    var bad89 = await w89.importWalletBackup({ proto: "nope" });
+    t("FI-89c legacy 坏备份 → bad_backup fail-closed",
+      bad89 && bad89.ok === false && bad89.error === "bad_backup", JSON.stringify(bad89 && bad89.error));
+    /* 恢复写失败注入：拦 slot_wallet_state（备份必含）写入 → 回滚、余额可查 */
+    var origSet89 = Storage.prototype.setItem, threw89 = false;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k) === "slot_wallet_state") throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      return origSet89.call(this, k, v);
+    };
+    var rs89f = null;
+    try { rs89f = await w89.importWalletBackup(bk89.backup); }
+    catch (e89) { threw89 = true; }
+    finally { Storage.prototype.setItem = origSet89; }
+    var bal89f = await w89.balance();
+    t("FI-89d legacy 恢复写失败：拒绝且余额可查（回滚不留半写）",
+      (rs89f ? rs89f.ok === false : true) && !threw89 && bal89f === bal89,
+      JSON.stringify({ rs: rs89f && rs89f.ok, threw: threw89, bal: bal89f }));
+  }
+
   unpatchAll();
 
   var dom = document.getElementById("out");

@@ -532,12 +532,13 @@ window.runIdbTests = async function () {
 
   /* ---------- R32：身份 API 断言（IDB 后端） ---------- */
   var SAS = CC.SealAuth, SSS = CC.SealSegments;
-  function mkBundle32(tag) {
+  function mkBundle32(tag, seq) {
+    var sq = seq || 1;
     var man = SSS.newManifest("txn", 3);
     var recs = {};
     for (var i = 0; i < 3; i++) recs[SSS.hash128(tag + "-" + i)] = { status: "SETTLED", amount: i + 1, t: 100 + i };
-    SSS.freezeSegment(man, 1, recs, { createdAt: 1, frozenAt: 2 });
-    return SSS.makeBundle(man, [{ seq: 1, records: recs, createdAt: 1, frozenAt: 2 }]);
+    SSS.freezeSegment(man, sq, recs, { createdAt: 1, frozenAt: 2 });
+    return SSS.makeBundle(man, [{ seq: sq, records: recs, createdAt: 1, frozenAt: 2 }]);
   }
   var id1 = await w.sealIdentity();
   t("R32-id1 sealIdentity 生成设备密钥并返回 pub/keyId", id1 && id1.ok === true &&
@@ -596,10 +597,28 @@ window.runIdbTests = async function () {
   t("R32-id12 固定后导入 → auth=verified/authPub 正确", impN2 && impN2.ok === true &&
     impN2.auth === "verified" && impN2.authPub === pubN32,
     JSON.stringify(impN2 && { a: impN2.auth, p: impN2.authPub === pubN32 }));
-  var sgE2 = SAS.signBundle(mkBundle32("r32e2"), seedN32, { t: now32 - 7200000, exp: now32 - 3600000 });
+  var sgE2 = await (function () {
+    /* 动态取台账 nextSeq 与链头，构造续链的合法过期包（R33-3：信任锚钥过期不硬拒） */
+    return new Promise(function (res) {
+      var man33 = null;
+      var txr33 = w._store.db.transaction(["sealManifest"], "readonly");
+      txr33.objectStore("sealManifest").get("txn").onsuccess = function (e) { man33 = e.target.result; };
+      txr33.oncomplete = function () {
+        var sq = (man33 && +man33.nextSeq) || 1;
+        var recs = {};
+        for (var i = 0; i < 3; i++) recs[SSS.hash128("r32e2-" + i)] = { status: "SETTLED", amount: i + 1, t: 100 + i };
+        /* 续链：基于现有 manifest 冻结新段（prevChain 自动接当前 headChain） */
+        var man2 = JSON.parse(JSON.stringify(man33 || SSS.newManifest("txn", 3)));
+        SSS.freezeSegment(man2, sq, recs, { frozenAt: 2 });
+        var b = SSS.makeBundle(man2, [{ seq: sq, records: recs, createdAt: 1, frozenAt: 2 }]);
+        res(SAS.signBundle(b, seedN32, { t: now32 - 7200000, exp: now32 - 3600000 }));
+      };
+    });
+  })();
   var impE2 = await w.importSealBundle(sgE2.bundle);
-  t("R32-id13 已固定公钥的过期包仍 expired_auth（信任不放宽新鲜度）", impE2 && impE2.ok === false &&
-    impE2.error === "expired_auth", JSON.stringify(impE2 && { e: impE2.error }));
+  /* R33-3：过期分级——已固定（信任锚）公钥的过期包不再硬拒，verified 导入（带 expired 标记） */
+  t("R32-id13 已固定公钥的过期包 verified 导入（R33-3 分级：信任不因时间失效）", impE2 && impE2.ok === true &&
+    impE2.auth === "verified", JSON.stringify(impE2 && { ok: impE2.ok, a: impE2.auth, e: impE2.expired, err: impE2.error }));
 
   /* 损坏密钥记录 fail-closed；清除后可重新生成 */
   await new Promise(function (res) {
@@ -625,6 +644,61 @@ window.runIdbTests = async function () {
   var tkF32 = await w.sealTrustedKeys();
   t("R32-id17 信任锚不受密钥重生成影响", tkF32 && tkF32.ok === true &&
     (tkF32.keys || []).indexOf(pubN32) >= 0, JSON.stringify(tkF32 && tkF32.keys));
+
+  /* ===== R33-2：完整钱包备份与恢复 ===== */
+  /* 有余额、交易、结算、归档的真实钱包 → 导出全量备份 */
+  var w33 = w;
+  var bet33 = await w33.bet(50);
+  await w33.settleTx(bet33, 80);
+  var bet33b = await w33.bet(30);
+  await w33.settleTx(bet33b, 0);
+  var balB33 = await w33.balance();
+  await w33.archiveHistory({ coldCap: 2, txnSealChunkMax: 5 });
+  var exp33 = await w33.exportSealBundle("txn", {});
+  var off33 = await w33.offloadSealSegments("txn", exp33.bundle);
+  var bk33 = await w33.exportWalletBackup();
+  t("R33-b1 exportWalletBackup：idb 全库导出（proto/store 清单/sha 存在）",
+    bk33 && bk33.ok === true && bk33.backend === "idb" &&
+    bk33.backup && bk33.backup.proto === "casino-wallet-backup" &&
+    bk33.backup.stores && Object.keys(bk33.backup.stores).length >= 10 &&
+    typeof bk33.backup.sha === "string" && bk33.backup.sha.length > 0,
+    JSON.stringify(bk33 && { b: bk33.backend, n: Object.keys(bk33.backup.stores).length, sha: bk33.backup.sha }));
+  var txCount33 = bk33.backup.stores.txns ? bk33.backup.stores.txns.n : -1;
+  var setCount33 = bk33.backup.stores.settlements ? bk33.backup.stores.settlements.n : -1;
+  var sealSeg33 = bk33.backup.stores.sealSegments ? bk33.backup.stores.sealSegments.n : -1;
+  var sealMan33 = bk33.backup.stores.sealManifest ? bk33.backup.stores.sealManifest.n : -1;
+  /* 该页前面用例共用钱包：计数不写死绝对值，只断言「非空 + 外置索引（段头/台账）已入备份」 */
+  t("R33-b2 备份覆盖热表/幂等回执/封存索引（txns>0、settlements>0、sealSegments/sealManifest>0）",
+    txCount33 > 0 && setCount33 > 0 && sealSeg33 > 0 && sealMan33 > 0 && off33 && off33.ok === true,
+    JSON.stringify({ tx: txCount33, set: setCount33, seg: sealSeg33, man: sealMan33, off: off33 && off33.ok }));
+  var bal33 = await w33.balance();
+  t("R33-b3 外置后余额守恒（credits 不因封存操作变化）",
+    bal33 === balB33, JSON.stringify({ b: balB33, a: bal33 }));
+  /* 恢复到同一钱包（覆盖式）：全部 store 计数一致 + 余额一致 */
+  var rs33 = await w33.importWalletBackup(bk33.backup);
+  var balR33 = await w33.balance();
+  var idR33 = await w33.sealIdentity();
+  t("R33-b4 importWalletBackup：全 store 计数一致、恢复后余额一致、身份密钥随备份恢复",
+    rs33 && rs33.ok === true && rs33.restored === true && rs33.backend === "idb" &&
+    balR33 === balB33 && idR33 && idR33.ok === true && idR33.pub === id3.pub,
+    JSON.stringify(rs33 && { ok: rs33.ok, err: rs33.error, det: rs33.detail, bal: balR33,
+                             idOk: idR33 && idR33.ok, idErr: idR33 && idR33.error,
+                             idSame: !!(idR33 && idR33.pub === id3.pub) }));
+  /* 备份损坏 → fail-closed */
+  var bad33 = await w33.importWalletBackup({ proto: "wrong" });
+  t("R33-b5 坏备份 → bad_backup fail-closed（不改动现有库）",
+    bad33 && bad33.ok === false && bad33.error === "bad_backup", JSON.stringify(bad33 && bad33.error));
+  /* 备份含未知 store（版本不匹配）→ 拒绝 */
+  var bkBad33 = JSON.parse(JSON.stringify(bk33.backup));
+  bkBad33.stores.__future_store__ = { n: 1, rows: [{ k: "x", v: 1 }] };
+  var bad233 = await w33.importWalletBackup(bkBad33);
+  t("R33-b6 含未知 store 的备份 → store_missing 拒绝（版本门禁）",
+    bad233 && bad233.ok === false && bad233.error === "store_missing:__future_store__",
+    JSON.stringify(bad233 && bad233.error));
+  /* 恢复失败后钱包仍可用（余额查询正常） */
+  var balAfter33 = await w33.balance();
+  t("R33-b7 恢复失败路径不影响钱包可用性",
+    balAfter33 === balB33, JSON.stringify({ b: balAfter33 }));
 
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");

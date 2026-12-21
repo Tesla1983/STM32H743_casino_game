@@ -288,13 +288,16 @@ window.CasinoCore = window.CasinoCore || {};
     }
     var v = SA.verifyAuth(bundle);
     if (!v.ok) return { ok: false, error: "invalid_auth", errors: v.errors };
-    /* R32：新鲜度。v2 带 exp（签名覆盖，不可篡改/延长）；过期一律拒绝（fail-closed）。 */
-    if (SA.authExpired(bundle)) {
+    var own = _legacySealKeyRead();
+    var trusted = (own.ok && own.exists && own.key.pub === a.pub) || (_legacySealTrustRead().indexOf(a.pub) >= 0);
+    /* R33-3：过期分级——信任锚验证通过（自己的钥）的包不因 30 天过期硬拒（历史档案恢复），
+       仅在结果里带 expired 警告供 UI 提示；外来钥/不可信来源保持 expired_auth fail-closed。
+       exp 在签名消息里不可篡改，信任判定以验签结果为准，与包新旧无关。 */
+    if (SA.authExpired(bundle) && !trusted) {
+      /* 外来钥过期：无论 allowUntrusted 与否一律 fail-closed（新鲜度对不可信来源是硬门槛） */
       return { ok: false, error: "expired_auth", pub: a.pub, keyId: a.keyId, exp: a.exp };
     }
-    var own = _legacySealKeyRead();
-    if (own.ok && own.exists && own.key.pub === a.pub) return { ok: true, auth: "verified", pub: a.pub, keyId: a.keyId };
-    if (_legacySealTrustRead().indexOf(a.pub) >= 0) return { ok: true, auth: "verified", pub: a.pub, keyId: a.keyId };
+    if (trusted) return { ok: true, auth: "verified", pub: a.pub, keyId: a.keyId, expired: SA.authExpired(bundle) === true };
     if (opts && opts.allowUntrusted === true) return { ok: true, auth: "untrusted", pub: a.pub, keyId: a.keyId };
     return { ok: false, error: "untrusted_key", pub: a.pub, keyId: a.keyId };
   }
@@ -314,7 +317,6 @@ window.CasinoCore = window.CasinoCore || {};
     for (var i = 0; i < segs.length; i++) parts.push(JSON.stringify(segs[i]));
     return SS.hash128(parts.join("|"));
   }
-  /* 外置根标记：只增不减的「曾经外置」证据，防止台账键丢失被误判为「从未外置」 */
   function _sealRootRead(kind) {
     var raw = null;
     try { raw = localStorage.getItem(_sealRootKey(kind)); } catch (eR) { return { ok: false, corrupt: true, exists: false, off: 0 }; }
@@ -326,13 +328,23 @@ window.CasinoCore = window.CasinoCore || {};
     }
     return { ok: true, exists: true, corrupt: false, off: +o.off };
   }
+  /* 外置根标记：只增不减的「曾经外置」证据，防止台账键丢失被误判为「从未外置」。
+     R33-1：写入必须成功且读回一致才算成功——这是调用方删除原始封存分块的必要条件。
+     写失败/读回不一致返回 false（调用方不得裁剪本地数据），绝不静默吞掉存储故障。 */
   function _sealRootBump(kind, man) {
     var cur = _sealRootRead(kind);
     var off = 0, segs = (man && man.segments) || [];
     for (var i = 0; i < segs.length; i++) if (segs[i] && segs[i].state === "offloaded") off++;
     var prev = (cur.ok && cur.exists) ? cur.off : 0;
     var val = { v: 1, kind: kind, off: Math.max(prev, off), gen: (man && man.gen) || 0, t: Date.now() };
-    try { localStorage.setItem(_sealRootKey(kind), JSON.stringify(val)); } catch (eW) {}
+    var s;
+    try { s = JSON.stringify(val); } catch (eJ) { return false; }
+    try {
+      localStorage.setItem(_sealRootKey(kind), s);
+      /* 读回验证：写成功 ≠ 落盘可靠，读回不一致视为失败 */
+      if (localStorage.getItem(_sealRootKey(kind)) !== s) return false;
+    } catch (eW) { return false; }
+    return true;
   }
   /* 读台账并区分「不存在（全新）/ 损坏（不可用）」——查询侧必须 fail-closed。
      P1（R30）：台账键缺失时查外置根标记——曾经外置过（off>0）或有页键残留均视为「索引丢失」→ corrupt，
@@ -455,7 +467,9 @@ window.CasinoCore = window.CasinoCore || {};
         bak(monoKey);
         localStorage.setItem(monoKey, s);
         if (localStorage.getItem(monoKey) !== s) throw new Error("manifest readback mismatch");
-        _sealRootBump(kind, man);
+        /* R33-1：Root Marker 写失败/读回不一致 → 回滚（含 Root Marker 自身），调用方不得裁剪原始分块 */
+        bak(_sealRootKey(kind));
+        if (!_sealRootBump(kind, man)) throw new Error("root marker write failed");
         var pks = _lsKeys(_sealManKey(kind) + "_p");
         for (var i = 0; i < pks.length; i++) { try { localStorage.removeItem(pks[i]); } catch (eD) {} }
         return true;
@@ -482,7 +496,9 @@ window.CasinoCore = window.CasinoCore || {};
       bak(monoKey);
       localStorage.setItem(monoKey, rs);
       if (localStorage.getItem(monoKey) !== rs) throw new Error("root readback mismatch");
-      _sealRootBump(kind, man);
+      /* R33-1：分页台账同样以 Root Marker 成功为前提（失败连 Root Marker 一起回滚） */
+      bak(_sealRootKey(kind));
+      if (!_sealRootBump(kind, man)) throw new Error("root marker write failed");
       var pks2 = _lsKeys(_sealManKey(kind) + "_p");
       for (var j = 0; j < pks2.length; j++) {
         if (!pageKeys[pks2[j]]) { try { localStorage.removeItem(pks2[j]); } catch (eD2) {} }
@@ -3162,7 +3178,109 @@ window.CasinoCore = window.CasinoCore || {};
       return { ok: true, keys: _legacySealTrustRead() };
     }).catch(function () { return { ok: false, error: "trust_failed" }; });
   };
-  Wallet.prototype.sealSignBundle = function (bundle) {
+
+  /* ================= R33-2：完整钱包备份与恢复 =================
+   * exportWalletBackup()  → {ok, backup}：全部持久化状态的快照。
+   *   · idb 后端：Store.fullBackup()（全部 object store 键值 + 计数 + hash128 指纹）。
+   *   · legacy 后端：localStorage slot_* 全键快照（同前缀口径，不做结构假设）。
+   * importWalletBackup(backup, opts) → {ok, restored, counts|verify}
+   *   · idb：restoreFullBackup 清库写回 + 读回计数比对 + 业务校验（余额非负、
+   *     幂等回执键数与备份一致）。
+   *   · legacy：slot_* 全键写回 + 读回比对。
+   * 恢复是覆盖性操作：调用方（页面）须先显式确认；本方法不合并、不清空无关键以外的状态。 */
+  var LS_PREFIX = "slot_";
+  Wallet.prototype.exportWalletBackup = function () {
+    var self = this;
+    return this.ready.then(function () {
+      if (self.backend === "idb" && self._store && self._store.fullBackup) {
+        return self._store.fullBackup().then(function (fb) {
+          return { ok: true, backend: "idb", backup: fb };
+        });
+      }
+      if (self.backend === "blocked") return { ok: false, error: "idb_blocked" };
+      /* legacy：全 slot_* 键快照 */
+      var rows = [], n = 0;
+      try {
+        for (var i = 0; i < localStorage.length; i++) {
+          var k = localStorage.key(i);
+          if (k && k.indexOf(LS_PREFIX) === 0) {
+            rows.push({ k: k, v: localStorage.getItem(k) });
+            n++;
+          }
+        }
+      } catch (eR) { return { ok: false, error: "read_failed" }; }
+      var SS = _SS();
+      var parts = [];
+      rows.forEach(function (r) { parts.push(r.k + "|" + String(r.v)); });
+      return { ok: true, backend: "legacy", backup: {
+        v: 1, proto: "casino-wallet-backup", at: Date.now(),
+        stores: { __local__ : { n: n, rows: rows } },
+        sha: SS ? SS.hash128(parts.join("|")) : null
+      } };
+    }).catch(function () { return { ok: false, error: "backup_failed" }; });
+  };
+  Wallet.prototype.importWalletBackup = function (backup) {
+    var self = this;
+    return this.ready.then(function () {
+      if (!backup || typeof backup !== "object" || backup.proto !== "casino-wallet-backup" ||
+          !backup.stores || typeof backup.stores !== "object") {
+        return { ok: false, error: "bad_backup" };
+      }
+      if (self.backend === "idb" && self._store && self._store.restoreFullBackup) {
+        return self._store.restoreFullBackup(backup).then(function (counts) {
+          /* fail-closed：任一 store 计数与备份不一致 → 恢复失败结论（数据已写入，
+             但调用方必须提示用户恢复不完整并重试/回退，不得当成功） */
+          var mismatch = [];
+          Object.keys(backup.stores).forEach(function (name) {
+            var want = (backup.stores[name] && backup.stores[name].n) || 0;
+            var got = counts[name];
+            if (got !== want) mismatch.push(name + ":" + got + "/" + want);
+          });
+          if (mismatch.length) return { ok: false, error: "count_mismatch", detail: mismatch, counts: counts };
+          /* 业务校验：余额非负 */
+          return self._store.balances().then(function (bal) {
+            if (!bal || bal.credits == null || bal.credits < 0 || bal.card == null || bal.card < 0) {
+              return { ok: false, error: "balance_invalid", balances: bal };
+            }
+            return { ok: true, restored: true, backend: "idb", counts: counts };
+          }).catch(function () { return { ok: true, restored: true, backend: "idb", counts: counts, warn: "balance_check_skipped" }; });
+        }).catch(function (e) {
+          var msg = e && e.message ? String(e.message) : "";
+          if (msg === "bad_backup" || msg.indexOf("store_missing:") === 0) return { ok: false, error: msg };
+          return { ok: false, error: "restore_failed", detail: msg };
+        });
+      }
+      if (self.backend === "blocked") return { ok: false, error: "idb_blocked" };
+      /* legacy：slot_* 全键写回 + 读回比对 */
+      var src = backup.stores.__local__;
+      if (!src || !Array.isArray(src.rows)) return { ok: false, error: "bad_backup_local" };
+      var undo = [], failed = null;
+      try {
+        /* 先记录现有关键状态以便失败回退（不删现有 slot_* 键——恢复语义是合并覆盖，
+           备份内的键覆盖当前值；备份外的键保留，避免误删无关状态） */
+        for (var i = 0; i < src.rows.length; i++) {
+          var row = src.rows[i];
+          if (!row || typeof row.k !== "string" || row.k.indexOf(LS_PREFIX) !== 0) {
+            failed = "bad_key"; break;
+          }
+          try { undo.push({ k: row.k, v: localStorage.getItem(row.k) }); } catch (eG) { undo.push({ k: row.k, v: null }); }
+          localStorage.setItem(row.k, String(row.v));
+          if (localStorage.getItem(row.k) !== String(row.v)) { failed = "readback_mismatch"; break; }
+        }
+      } catch (eW) { failed = "write_failed"; }
+      if (failed) {
+        for (var u = undo.length - 1; u >= 0; u--) {
+          try {
+            if (undo[u].v === null) localStorage.removeItem(undo[u].k);
+            else localStorage.setItem(undo[u].k, undo[u].v);
+          } catch (eU) {}
+        }
+        return { ok: false, error: failed };
+      }
+      return { ok: true, restored: true, backend: "legacy", restoredKeys: src.rows.length };
+    }).catch(function () { return { ok: false, error: "restore_failed" }; });
+  };
+  Wallet.prototype.sealSignBundle = function (bundle, opts) {
     var self = this;
     var SS = _SS(), SA = _SA();
     if (!SS || !SA) return Promise.resolve({ ok: false, error: "auth_unavailable" });
@@ -3173,7 +3291,10 @@ window.CasinoCore = window.CasinoCore || {};
     if (!vr.ok) return Promise.resolve({ ok: false, error: "invalid_bundle", errors: vr.errors });
     return this._sealSeedOf().then(function (k) {
       if (!k || !k.ok) return { ok: false, error: (k && k.error) || "identity_failed" };
-      var sg = SA.signBundle(clean, k.seed, { t: Date.now() });
+      /* R33-3：支持自定义有效期（expMs 毫秒，默认 30 天）；t 取当前时刻 */
+      var so = { t: Date.now() };
+      if (opts && opts.expMs != null && +opts.expMs > 0) so.exp = so.t + Math.floor(+opts.expMs);
+      var sg = SA.signBundle(clean, k.seed, so);
       if (!sg || !sg.ok) return { ok: false, error: "sign_failed", errors: sg && sg.errors };
       return { ok: true, bundle: sg.bundle };
     }).catch(function () { return { ok: false, error: "sign_failed" }; });

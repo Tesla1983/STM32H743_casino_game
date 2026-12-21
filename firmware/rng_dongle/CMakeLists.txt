@@ -62,8 +62,10 @@ if(RNG_FAULT_INJECTION)
 endif()
 
 # R32-3：H743 段包签名器（Ed25519 密钥存储 + $?PUB/$?SIG 命令，私钥不出设备）。
-# 生产默认 ON；密钥烧写在 bank1 末扇区（SNB=7，0x080E0000），损坏 fail-closed。
-option(RNG_SIGNER "编译进 H743 段包签名器（密钥存储 + $?PUB/$?SIG）" ON)
+# R33：业务导出目前仍是 JS 软签，签名器未接入业务链路——默认 OFF，避免未使用的
+# 签名器在首次启动时额外执行密钥 Flash 擦写与生成；未来接入硬件身份认证时再启用
+# （-DRNG_SIGNER=ON）。密钥烧写在 bank1 末扇区（SNB=7，0x080E0000），损坏 fail-closed。
+option(RNG_SIGNER "编译进 H743 段包签名器（密钥存储 + $?PUB/$?SIG）" OFF)
 if(RNG_SIGNER)
     add_compile_definitions(RNG_SIGNER=1)
     list(APPEND DONGLE_EXTRA_SOURCES
