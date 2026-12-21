@@ -176,7 +176,7 @@ window.CasinoCore = window.CasinoCore || {};
           acc.put(after, "credits");
           txns.put(t);
           log.add({ id: id, game: t.game, type: "SETTLE", amount: payout, before: bal, after: after, status: "SETTLED", t: now });
-          result = { ok: true, balance: after };
+          result = { ok: true, balance: after, txnId: id };   /* P1（R14）：携 txnId 供降级镜像清 pending */
         };
       };
     });
@@ -205,7 +205,7 @@ window.CasinoCore = window.CasinoCore || {};
           acc.put(after, "credits");
           txns.put(t);
           log.add({ id: id, game: t.game, type: "REFUND", amount: t.amount, before: bal, after: after, status: "REFUNDED", t: now });
-          result = { ok: true, balance: after };
+          result = { ok: true, balance: after, txnId: id };   /* P1（R14）：携 txnId 供降级镜像清 pending */
         };
       };
     });
@@ -265,7 +265,8 @@ window.CasinoCore = window.CasinoCore || {};
             if (skey) settlements.put({ total: totalReturn, t: now }, skey);
             log.add({ id: uid(), game: game, type: "SETTLE", amount: totalReturn, before: bal, after: after, status: "SETTLED", t: now });
             result = { ok: true, balance: after,
-                       skey: skey, settlement: skey ? { total: totalReturn, t: now } : undefined };
+                       skey: skey, settlement: skey ? { total: totalReturn, t: now } : undefined,
+                       closedIds: targets.map(function (t) { return t.id; }) };   /* P1（R14）：真正完成状态转换的交易 */
           };
         }
         if (!ids.length && !skey && totalReturn > 0) {
@@ -420,6 +421,21 @@ window.CasinoCore = window.CasinoCore || {};
       };
       tx.oncomplete = function () { resolve(out); };
       tx.onerror = function () { reject(tx.error || new Error("snapshot error")); };
+    });
+  };
+
+  /* P2（R14）：读取单条整局结算记录（权威金额）——恢复时据此补齐统计，避免把未派发的
+     奖池金额（pending.win 含 jp）误计入 bonus.paid。找不到返回 null。 */
+  Store.prototype.getRoundSettlement = function (game, roundKey) {
+    var self = this;
+    if (!roundKey) return Promise.resolve(null);
+    var skey = (game ? (game + "|") : "") + roundKey;
+    return new Promise(function (resolve, reject) {
+      var tx = self.db.transaction(["settlements"], "readonly");
+      tx.objectStore("settlements").get(skey).onsuccess = function (e) {
+        resolve(e.target.result || null);
+      };
+      tx.onerror = function () { reject(tx.error || new Error("getRoundSettlement error")); };
     });
   };
 
@@ -918,10 +934,10 @@ window.CasinoCore = window.CasinoCore || {};
                   if (!cur || cur.tok !== opt.claimTok || (opt.claimTab && cur.tab !== opt.claimTab)) {
                     result = { ok: false, already: "claim_lost", balance: bal }; return;
                   }
-                  result = { ok: false, already: "settled", balance: bal };
+                  result = { ok: false, already: "settled", balance: bal, settlement: se.target.result };
                 };
               } else {
-                result = { ok: false, already: "settled", balance: bal };
+                result = { ok: false, already: "settled", balance: bal, settlement: se.target.result };
               }
               return;
             }

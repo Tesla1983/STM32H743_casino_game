@@ -873,6 +873,90 @@ window.runFaultTests = async function () {
       JSON.stringify(st38m.settlements && Object.keys(st38m.settlements)));
   }
 
+  /* ================= FI-40/42/43（R14）：通用钱包接口 pending 镜像闭环 / 不裁剪 / 容量行为 ================= */
+
+  /* FI-40a/b/c 通用 bet→settle / bet→refund / closeRound 后单键 pending 镜像清零；降级 recover 无幽灵退款 */
+  await reset();
+  {
+    var w40 = new CC.Wallet("slot"); await w40.ready;
+    await w40.setTo(10000, "TOPUP");
+    /* 40a: bet → settle */
+    var tA = await w40.bet(1000);
+    var midA = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    await w40.settle(tA, 1500);
+    var st40a = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    t("FI-40a bet→settle 后单键 pending 镜像清零",
+      Array.isArray(midA.pending) && midA.pending.length === 1 &&
+      (!st40a.pending || st40a.pending.length === 0),
+      JSON.stringify({ mid: (midA.pending || []).length, after: (st40a.pending || []).length }));
+    /* 40b: bet → refund */
+    var tB = await w40.bet(500);
+    await w40.refund(tB);
+    var st40b = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    t("FI-40b bet→refund 后单键 pending 镜像清零",
+      !st40b.pending || st40b.pending.length === 0, JSON.stringify(st40b.pending));
+    /* 40c: 两笔 → closeRound */
+    var tC1 = await w40.bet(200), tC2 = await w40.bet(300);
+    await w40.closeRound([tC1.id, tC2.id], 800, "fi40-round");
+    var st40c = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    t("FI-40c closeRound 后单键 pending 镜像清零",
+      !st40c.pending || st40c.pending.length === 0, JSON.stringify(st40c.pending));
+    /* 降级：强制 IDB 失败 → legacy recover 不得产生幽灵退款（余额 = 10000-1000+1500-500+500-500+800 = 10800） */
+    var bal40 = await (await CC.IdbStore.open()).balances();
+    var origOpen40 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("simulated IDB unavailable")); };
+    var wl40 = new CC.Wallet("slot"); await wl40.ready;
+    CC.IdbStore.open = origOpen40;
+    var n40 = await wl40.recover({ game: "slot", minAgeMs: 0 });
+    t("FI-40d 降级 legacy recover 无幽灵退款（余额不变、无 PENDING 可退）",
+      wl40.backend === "legacy" && n40 === 0 && wl40.balance() === bal40.credits,
+      JSON.stringify({ backend: wl40.backend, rec: n40, bal: wl40.balance(), idb: bal40.credits }));
+  }
+
+  /* FI-42 超过 200 条 PENDING 不得裁剪（在途交易 = 恢复证据） */
+  await reset();
+  {
+    var w42 = new CC.Wallet("slot"); await w42.ready;
+    await w42.setTo(1000, "TOPUP");
+    for (var i42 = 0; i42 < 205; i42++) await w42.bet(1);
+    var st42 = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    t("FI-42a 205 条 PENDING 全部保留在单键镜像（不裁剪）",
+      Array.isArray(st42.pending) && st42.pending.length === 205,
+      "pending=" + ((st42.pending || []).length));
+    var origOpen42 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("simulated IDB unavailable")); };
+    var wl42 = new CC.Wallet("slot"); await wl42.ready;
+    CC.IdbStore.open = origOpen42;
+    var n42 = await wl42.recover({ game: "slot", minAgeMs: 0 });
+    t("FI-42b 降级 legacy recover 全部 205 笔退回（余额恢复 1000）",
+      n42 === 205 && wl42.balance() === 1000,
+      JSON.stringify({ rec: n42, bal: wl42.balance() }));
+  }
+
+  /* FI-43 settlements 增量镜像容量行为：多次增量写入正常；写入抛配额异常时显式降级告警不崩 */
+  await reset();
+  {
+    var w43 = new CC.Wallet("slot"); await w43.ready;
+    await w43.setTo(1000, "TOPUP");
+    var okCount = 0;
+    for (var i43 = 0; i43 < 300; i43++) {
+      if (w43._mirrorSettlementsToState((function () { var o = {}; o["slot|fi43-" + i43] = { total: i43, t: 1 }; return o; })())) okCount++;
+    }
+    var st43 = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    t("FI-43a 300 次增量镜像全部成功且键完整",
+      okCount === 300 && st43.settlements && Object.keys(st43.settlements).length >= 300,
+      JSON.stringify({ ok: okCount, keys: st43.settlements ? Object.keys(st43.settlements).length : 0 }));
+    var origSet = Storage.prototype.setItem;
+    Storage.prototype.setItem = function () { throw new DOMException("QuotaExceededError"); };
+    var before43 = w43._settleMirrorFail || 0, res43;
+    try {
+      res43 = w43._mirrorSettlementsToState({ "slot|fi43-quota": { total: 1, t: 1 } });
+    } finally { Storage.prototype.setItem = origSet; }
+    t("FI-43b 配额写入失败：返回 false 且记录降级计数（不抛异常）",
+      res43 === false && (w43._settleMirrorFail || 0) === before43 + 1,
+      JSON.stringify({ res: res43, fails: w43._settleMirrorFail }));
+  }
+
   unpatchAll();
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");

@@ -241,22 +241,74 @@ try {
     s.credits === 50000 && s.bonus && s.bonus.pending === null && s.bonus.left === 1,
     JSON.stringify({ credits: s.credits, bonus: s.bonus }));
 
-  /* 5.5 入账已完成但 pending 未清：刷新重放 no-op，不重复派彩 */
+  /* 5.5 入账已完成但 pending 未清：刷新走 already-settled 分支，不重复派彩且补齐 paid */
   log("R-6");
-  await prepareReload(bonusP(5, 900, 0, 0), 50000);
-  /* 先在 harness 页把该结算键登记到账本（模拟入账完成后崩溃前状态） */
+  /* 在 harness 页（无页面自动恢复）种子化 + 写 pending 存档，然后**真实认领 + 持有效令牌**完成结算 */
   await page.send("Page.navigate", { url: HARNESS });
   await sleep(500);
   await page.evaluate(`(async function(){
-    var w=new CasinoCore.Wallet("slot"); await w.ready;
-    await w.slotSettle(null, 900, "fbe2e#5", {jpPay:0});
+    await CasinoCore.IdbStore._resetForTest();
+    Object.keys(localStorage).forEach(function(k){ localStorage.removeItem(k); });
+    localStorage.setItem("slot_credits", "50000");
+    localStorage.setItem("slot_jackpot", "1250000");
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    await w.setTo(50000, "E2E");
+    await w.setJackpot(1250000);
+    var b = ${JSON.stringify(bonusP(5, 900, 0, 0))};
+    localStorage.setItem("slot_bonus", JSON.stringify(b));
+    localStorage.removeItem("slot_hb_slot");
     return true;
   })()`);
+  const r6pre = await page.evaluate(`(async function(){
+    var w=new CasinoCore.Wallet("slot"); await w.ready;
+    var c = await w.claimBonusSpin("fbe2e", 5);
+    var r = await w.slotSettle(null, 900, "fbe2e#5",
+      { jpPay: 0, jpBase: 1250000, claimTok: c.tok, claimTab: w._tabId });
+    return { claim: c.ok, ok: r.ok, already: r.already || null, bal: w.balance() };
+  })()`);
+  t("R-6pre 预置：真实认领 + 持令牌结算成功入账（账本已 SETTLED）",
+    r6pre && r6pre.claim === true && r6pre.ok === true && r6pre.bal === 50900, JSON.stringify(r6pre));
   await page.send("Page.navigate", { url: SLOT });
   await sleep(1500);
   s = await readState();
-  t("R-6 入账后未清 pending 刷新：重放 no-op，余额只入一次",
-    s.credits === 50900 && s.bonus && s.bonus.pending === null && s.bonus.idx === 6,
+  t("R-6 入账后未清 pending 刷新：already-settled 命中，余额不变 + paid 补齐 + idx 推进",
+    s.credits === 50900 && s.bonus && s.bonus.pending === null && s.bonus.idx === 6 &&
+    s.bonus.paid === 900,
+    JSON.stringify({ credits: s.credits, bonus: s.bonus }));
+
+  /* FI-41（R14）：免费转中奖 + JACKPOT 认领失败（旧世代）+ 普通奖金成功 + 随即刷新：
+     实际到账仅普通奖金，bonus.paid 也只记普通奖金（不得把未派发的奖池统计进去）；
+     再刷新一次不得重复累计。 */
+  log("FI-41");
+  await page.send("Page.navigate", { url: HARNESS });
+  await sleep(500);
+  await page.evaluate(`(async function(){
+    await CasinoCore.IdbStore._resetForTest();
+    Object.keys(localStorage).forEach(function(k){ localStorage.removeItem(k); });
+    localStorage.setItem("slot_credits", "50000");
+    localStorage.setItem("slot_jackpot", "1250000");
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    await w.setTo(50000, "E2E");
+    await w.setJackpot(1250000);
+    var st = await w.jackpotState();
+    var b = { v: 1, id: "fbfi41", left: 0, lines: 9, coin: 1, denom: 1,
+              idx: 7, settledIdx: 6, paid: 0,
+              pending: { idx: 7, win: 1500, jp: 1000, epoch: st.jpepoch - 1 } };   /* 旧世代 */
+    localStorage.setItem("slot_bonus", JSON.stringify(b));
+    localStorage.removeItem("slot_hb_slot");
+    return true;
+  })()`);
+  await page.send("Page.navigate", { url: SLOT });
+  await sleep(1800);
+  s = await readState();
+  t("FI-41a JACKPOT 认领失败：只入账普通奖金 500，bonus.paid=500、pending 清、idx 推进",
+    s.credits === 50500 && s.bonus && s.bonus.pending === null && s.bonus.paid === 500 && s.bonus.idx === 8,
+    JSON.stringify({ credits: s.credits, bonus: s.bonus }));
+  await page.send("Page.reload", { ignoreCache: true });
+  await sleep(1500);
+  s = await readState();
+  t("FI-41b 再刷新不重复累计：余额 50500、paid 仍为 500",
+    s.credits === 50500 && s.bonus && s.bonus.paid === 500 && s.bonus.pending === null,
     JSON.stringify({ credits: s.credits, bonus: s.bonus }));
 
   /* FI-23（R10/R11）：真实合格/不合格停位 + 精确金额断言。

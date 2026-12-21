@@ -1503,9 +1503,12 @@
         if (_rc && _rc.already === "claimed"){
           _restoreAbort = true;                       /* 另一页正在处理本转 */
         } else if (_rc && _rc.already === "settled"){
-          /* P2（R13）：账本已结算（派彩成功但本地 paid/idx 未落盘）——用 pending.win/idx 补齐统计，
-             按 pending.idx 推进序号，绝不少计已入账的免费转派彩。 */
-          if (typeof bonus.pending.win === "number") bonus.paid = (bonus.paid || 0) + bonus.pending.win;
+          /* P2（R13/R14）：账本已结算（派彩成功但本地 paid/idx 未落盘）——按**权威结算记录**补统计
+             （pending.win 可能含未成功认领的奖池金额，不能直接全信），按 pending.idx 推进序号。 */
+          var _rsRec = await wallet.roundSettlement(bonus.id + "#" + bonus.pending.idx);
+          var _credRec = (_rsRec && typeof _rsRec.total === "number") ? _rsRec.total
+                       : (typeof bonus.pending.win === "number" ? bonus.pending.win : 0);
+          bonus.paid = (bonus.paid || 0) + _credRec;
           bonus.settledIdx = bonus.pending.idx;
           bonus.idx = bonus.pending.idx + 1;
           bonus.left = Math.max(0, bonus.left);
@@ -1550,6 +1553,11 @@
           bonus.pending = null;
           bonus.settledIdx = _pw.idx; bonus.idx = _pw.idx + 1;
           if (_pr.ok === true){ bonus.paid += _pw.win; }
+          else {
+            /* P2（R14）：已结算——按权威 settlement 金额补统计（不用 pending.win 以免含未派发奖池） */
+            var _amts = (_pr.settlement && typeof _pr.settlement.total === "number") ? _pr.settlement.total : _pw.win;
+            bonus.paid += _amts;
+          }
           bonus.left = Math.max(0, bonus.left);   /* 该转已在减后计数中，不再归还 */
           if (_pr.ok === true){
             credits = _pr.balance;
@@ -1580,6 +1588,9 @@
             if (typeof updateHUD === "function") updateHUD();
             return;
           }
+          /* P2（R14）：重试成功只入账普通奖金 _nw；已幂等命中则取权威记录金额 */
+          bonus.paid += (_r2 && _r2.ok === true) ? _nw
+                      : ((_r2.settlement && typeof _r2.settlement.total === "number") ? _r2.settlement.total : _nw);
           bonus.pending = null;
           bonus.settledIdx = _pw.idx; bonus.idx = _pw.idx + 1;
           bonus.left = Math.max(0, bonus.left);
@@ -3800,6 +3811,10 @@
          同事务提交，崩溃则两者都不生效，恢复后仍可正常派发。
          roundKey = 本局注金流水 id（唯一）；免费转用 bonusId#spinIndex 作幂等键（P2-3/R6）。 */
       var totalWin = normalWin + jpPaid;
+      /* P2（R14）：creditedWin = **实际提交到账本并成功入账**的派彩金额。
+         奖池认领被拒（epoch_stale）只结算 normalWin 时为 normalWin；统计/显示/累计一律用它，
+         避免「真实到账 normalWin、统计却记 totalWin（含未派发奖池）」的不一致。 */
+      var creditedWin = 0;
       var jpClaimed = false;   /* P2/R11：账本认领成功标记——庆祝演出只在此为真时触发 */
       /* P1-A（R7）：RESULT_READY——结果已算出但未入账，落盘。崩溃恢复按此直接
          走账本幂等入账（键 bonusId#idx），不重转、不重复派彩。 */
@@ -3816,18 +3831,22 @@
             credits = _st1.balance;
             if (typeof _st1.jackpot === "number"){ jackpot = _st1.jackpot; renderJackpot(true); }
             if (jpPaid > 0) jpClaimed = true;   /* P2/R11：认领成功 */
+            creditedWin = totalWin;
           } else if (_st1 && _st1.already === "settled"){
             /* 幂等命中：本局此前已入账 */
             credits = wallet.balance();
             jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true);
+            creditedWin = (_st1.settlement && typeof _st1.settlement.total === "number") ? _st1.settlement.total : totalWin;
           } else {
             /* P1（R9）：认领被拒（epoch_stale）→ 兜底只结算普通奖金 normalWin，
                绝不能把未成功认领的奖池金额经 settleById 绕过世代校验发出去 */
             credits = await wallet.settleById(spinTx.id, normalWin);
             if (jpPaid > 0){ jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true); }
+            creditedWin = normalWin;   /* 实际入账只含普通奖金 */
           }
         } else {
           credits = credits + totalWin;
+          creditedWin = totalWin;
         }
       } else {
         /* P2-3（R6）/P1-C（R8）：免费转无论中奖与否**都必须完成本转结算推进**——
@@ -3847,10 +3866,12 @@
           if (typeof _sf.jackpot === "number"){ jackpot = _sf.jackpot; renderJackpot(true); }
           if (jpPaid > 0) jpClaimed = true;   /* P2/R11：认领成功 */
           if (bonus && typeof _sf.jpepoch === "number") bonus.epoch = _sf.jpepoch;   /* 世代同步 */
+          creditedWin = totalWin;
         } else if (_so === "settled"){
-          /* 幂等命中：此前已入账过——只同步权威视图，不再累计派彩 */
+          /* 幂等命中：此前已入账过——只同步权威视图，统计按权威结算金额 */
           credits = wallet.balance();
           jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true);
+          creditedWin = (_sf.settlement && typeof _sf.settlement.total === "number") ? _sf.settlement.total : 0;
         } else if (_sf && _sf.already === "claim_lost"){
           /* P1（R13）：认领令牌已失效（另一页接管本转）——不得结算普通奖金、不得清 pending、
              不得推进序号；保留在途记录由持令牌页完成，本页只同步权威视图。 */
@@ -3867,9 +3888,13 @@
                         { jpPay: 0, jpBase: JACKPOT_BASE,
                           claimTok: (bonus && bonus.pending && bonus.pending.tok != null) ? bonus.pending.tok : undefined,
                           claimTab: wallet._tabId });
-          if (_r2 && _r2.ok === true){ credits = _r2.balance; if (typeof _r2.jpepoch === "number" && bonus) bonus.epoch = _r2.jpepoch; }
-          else if (_r2 && _r2.already === "settled"){ credits = wallet.balance(); }
-          else {
+          if (_r2 && _r2.ok === true){
+            credits = _r2.balance; creditedWin = normalWin;   /* P2/R14：实际入账仅普通奖金 */
+            if (typeof _r2.jpepoch === "number" && bonus) bonus.epoch = _r2.jpepoch;
+          } else if (_r2 && _r2.already === "settled"){
+            credits = wallet.balance();
+            creditedWin = (_r2.settlement && typeof _r2.settlement.total === "number") ? _r2.settlement.total : normalWin;
+          } else {
             /* 令牌亦失效或账本拒绝：保留 pending 待恢复（不伪造成已结算、不绕过令牌入账） */
             credits = wallet.balance();
             jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true);
@@ -3883,7 +3908,7 @@
           /* P1（R11/R12）：认领 done 标记已由 slotSettle 同事务写入（令牌校验通过时）；
              此处只推进本地序号/派彩。 */
           bonus.settledIdx = bonus.idx;
-          if (_so === "ok") bonus.paid += totalWin;
+          bonus.paid += creditedWin;   /* P2/R14：按实际入账金额累计（被拒的奖池金额不计） */
           bonus.idx = (bonus.idx || 0) + 1;
           bonus.pending = null;
           /* P2（R12）：无论认领成败，本转结束后同步权威世代到下一转（不覆盖进行中 pending） */
@@ -3891,11 +3916,11 @@
           saveBonus();
         }
       }
-      if (totalWin > 0){
-        statWon += totalWin;
-        if (totalWin > statMaxWin){ statMaxWin = totalWin; lsSave(LS_MAXWIN, statMaxWin); }
+      if (creditedWin > 0){
+        statWon += creditedWin;
+        if (creditedWin > statMaxWin){ statMaxWin = creditedWin; lsSave(LS_MAXWIN, statMaxWin); }
         lsSave(LS_WON, statWon);
-        setWin(totalWin);
+        setWin(creditedWin);
         highlightLines(res.winLines);
         winMeter.classList.add("win");
         playSfx("win");

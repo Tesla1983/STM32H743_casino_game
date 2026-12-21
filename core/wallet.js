@@ -212,8 +212,8 @@ window.CasinoCore = window.CasinoCore || {};
                   }
                 });
               }
-              if (arr.length > 200) arr = arr.slice(-200);
             }
+            /* P1（R14）：pending 是在途资金恢复证据，绝不按数量裁剪（此前 slice(-200) 会丢最早未完成交易） */
             return arr;
           })(),
           settlements: (snap.settlements && typeof snap.settlements === "object")
@@ -248,6 +248,7 @@ window.CasinoCore = window.CasinoCore || {};
       /* P1（R13）：在途交易镜像——下注 upsert / 结算·退款·恢复 remove */
       if (res.txn && res.txn.id) m.pendingOps = { upsert: [res.txn] };
       else if (res.txnId) m.pendingOps = { remove: [res.txnId] };
+      else if (Array.isArray(res.closedIds) && res.closedIds.length) m.pendingOps = { remove: res.closedIds };   /* P1（R14）：整局关闭清 pending */
       else if (Array.isArray(res.refundedIds) && res.refundedIds.length) m.pendingOps = { remove: res.refundedIds };
       self._mirrorFrom(m);
       self._touchHb();
@@ -269,18 +270,39 @@ window.CasinoCore = window.CasinoCore || {};
     });
   };
 
-  /* P1（R12）：把 IDB settlements 合并进统一单键镜像（不覆盖更旧/更少） */
+  /* P2（R14）：读取某整局结算的权威金额（roundKey = bonusId#idx 或注金 id）→ {total,...} | null。
+     恢复时据此补齐统计，不直接用 pending.win（可能含未成功认领的奖池金额）。 */
+  Wallet.prototype.roundSettlement = function (roundKey) {
+    var self = this;
+    return this.ready.then(function () {
+      if (self.backend === "idb" && self._store) {
+        return self._store.getRoundSettlement(self.game, roundKey).catch(function () { return null; });
+      }
+      var st = self._legacyEnsure();
+      var skey = self.game + "|" + roundKey;
+      return (st.settlements && st.settlements[skey]) ? st.settlements[skey] : null;
+    }).catch(function () { return null; });
+  };
+
+  /* P1（R12）：把 IDB settlements 合并进统一单键镜像（不覆盖更旧/更少）。
+     P2（R14）：写入失败不再完全静默——记 _settleMirrorFail 计数并告警（长期容量治理见计划文档）。 */
   Wallet.prototype._mirrorSettlementsToState = function (ss) {
-    if (!ss || typeof ss !== "object") return;
+    if (!ss || typeof ss !== "object") return false;
     try {
       var cur = null;
       try { cur = JSON.parse(localStorage.getItem(STATE_KEY)); } catch (e) {}
-      if (!cur || cur.v !== 2) return;
+      if (!cur || cur.v !== 2) return false;
       var merged = cur.settlements && typeof cur.settlements === "object" ? cur.settlements : {};
       for (var k in ss) merged[k] = ss[k];
       cur.settlements = merged;
       localStorage.setItem(STATE_KEY, JSON.stringify(cur));
-    } catch (e2) {}
+      return true;
+    } catch (e2) {
+      this._settleMirrorFail = (this._settleMirrorFail || 0) + 1;
+      if (typeof console !== "undefined" && console.warn)
+        console.warn("[wallet] settlements 镜像写入失败（可能超配额）:", e2 && e2.name);
+      return false;
+    }
   };
 
   /* ================= P0-2：legacy 跨页短租约锁 =================
@@ -798,7 +820,7 @@ window.CasinoCore = window.CasinoCore || {};
   Wallet.prototype._commitLegacy = function () {
     var st = this._legacyEnsure();
     try { localStorage.setItem(STATE_KEY, JSON.stringify({ v: 2, credits: st.credits, card: st.card, journal: st.journal.slice(-JCAP), settlements: st.settlements || {}, jackpot: st.jackpot, jpepoch: Math.max(0, Math.floor(st.jpepoch || 0)),
-      pending: (function () { var p = []; for (var i = 0; i < st.journal.length; i++) { var t = st.journal[i]; if (t && t.status === "PENDING") p.push(t); } return p.slice(-200); })() })); } catch (e) {}
+      pending: (function () { var p = []; for (var i = 0; i < st.journal.length; i++) { var t = st.journal[i]; if (t && t.status === "PENDING") p.push(t); } return p; })() })); } catch (e) {}
     save(this.creditsKey, st.credits);
     save(this.cardKey, st.card);
     saveJournal(st.journal);
@@ -1056,7 +1078,7 @@ window.CasinoCore = window.CasinoCore || {};
                  (opt.claimTab && ccur.tab !== opt.claimTab)))
       return { ok: false, already: "claim_lost", balance: st.credits };
     if (skey && st.settlements[skey] != null) {
-      return { ok: false, already: "settled", balance: st.credits };
+      return { ok: false, already: "settled", balance: st.credits, settlement: st.settlements[skey] };
     }
     var e = id ? this._lookup(id) : null;
     if (id) {
