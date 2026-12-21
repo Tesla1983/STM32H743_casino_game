@@ -1461,10 +1461,30 @@ window.CasinoCore = window.CasinoCore || {};
       var _ids = {};
       this.journal.forEach(function (t) { if (t && t.id) _ids[t.id] = 1; });
       var _rawPend = Array.isArray(raw.pending) ? raw.pending : [];
-      var _allPend = _rawPend.concat(_standalonePending());
-      for (var _pi = 0; _pi < _allPend.length; _pi++) {
-        var _pt = _allPend[_pi];
+      for (var _pi = 0; _pi < _rawPend.length; _pi++) {
+        var _pt = _rawPend[_pi];
         if (_pt && _pt.id && !_ids[_pt.id]) { this.journal.push(_pt); _ids[_pt.id] = 1; }
+      }
+      /* P2（R26）：单键状态中缺失的独立 PENDING 键 = 该笔提交晚于本快照（跨进程 localStorage
+         部分可见或崩溃窗口）。若快照余额正好等于该笔 before，则补扣 difference（before→after），
+         避免合并 PENDING 却不扣款导致后续下注/退款多出余额。链式多笔按 t 顺序逐笔对齐。 */
+      var _standPend = _standalonePending();
+      var _pendFix = [];
+      for (var _spi = 0; _spi < _standPend.length; _spi++) {
+        var _spt = _standPend[_spi];
+        if (_spt && _spt.id && !_ids[_spt.id]) { this.journal.push(_spt); _ids[_spt.id] = 1; _pendFix.push(_spt); }
+      }
+      var _cred0 = Math.max(0, Math.floor(raw.credits));
+      if (_pendFix.length) {
+        _pendFix.sort(function (a, b) { return (+(a.t || 0)) - (+(b.t || 0)); });
+        for (var _pfi = 0; _pfi < _pendFix.length; _pfi++) {
+          var _pf = _pendFix[_pfi];
+          if (_pf && _pf.before != null && _pf.after != null &&
+              isFinite(+_pf.before) && isFinite(+_pf.after) &&
+              _cred0 === Math.floor(+_pf.before)) {
+            _cred0 = Math.max(0, Math.floor(+_pf.after));
+          }
+        }
       }
       /* P1（R15）：settlements 以独立键为准（覆盖单键里的旧/被并发覆盖值） */
       var _ssRaw = (raw.settlements && typeof raw.settlements === "object") ? raw.settlements : {};
@@ -1472,7 +1492,7 @@ window.CasinoCore = window.CasinoCore || {};
       var _ssAll = {};
       for (var _sk in _ssRaw) _ssAll[_sk] = _ssRaw[_sk];
       for (var _sk2 in _ssStand) _ssAll[_sk2] = _ssStand[_sk2];
-      this._st = { credits: Math.max(0, Math.floor(raw.credits)), card: Math.max(0, Math.floor(raw.card || 0)), journal: this.journal,
+      this._st = { credits: _cred0, card: Math.max(0, Math.floor(raw.card || 0)), journal: this.journal,
                    settlements: _ssAll,
                    /* P2（R18）：待统计事件队列（独立键优先） */
                    winEvents: (function () {
@@ -1560,6 +1580,12 @@ window.CasinoCore = window.CasinoCore || {};
          超出部分迁入归档独立键（幂等证据永不删除，旧结算重放仍能识别已结算）。 */
       var _hotSplit = _settleHotSplit(st.settlements || {}, SETTLE_HOT_MAX);
       var _hotSS = _hotSplit.hot, _overSS = _hotSplit.overflow;
+      /* P2（R26）：先写单键状态再写独立键——跨进程 localStorage 可见性按写入顺序传播，
+         若先写 PENDING 独立键后写状态，另一标签页可能看到「新 PENDING 键 + 旧状态（余额未扣）」，
+         _legacyEnsure 合并该 PENDING 时就会少扣一笔款（FI-66 并发偶发 9100/10）。
+         状态本身已含完整 pending 数组与 journal，先落状态后落独立键时任何部分可见组合都自洽。 */
+      _put(STATE_KEY, JSON.stringify({ v: 2, credits: st.credits, card: st.card, journal: _trimJ, settlements: _hotSS, jackpot: st.jackpot, jpepoch: Math.max(0, Math.floor(st.jpepoch || 0)),
+        pending: (function () { var p = []; for (var i = 0; i < _trimJ.length; i++) { var t = _trimJ[i]; if (t && t.status === "PENDING") p.push(t); } return p; })() }));
       var _movedArch = 0;
       if (!this._ssSynced) this._ssSynced = {};
       for (var _k in _hotSS) {
@@ -1675,15 +1701,6 @@ window.CasinoCore = window.CasinoCore || {};
       _rollback.call(this);
       this._mirrorDegraded = true;
       if (typeof console !== "undefined" && console.warn) console.warn("[wallet] 独立键镜像写入失败:", e0 && e0.name);
-      return false;
-    }
-    try {
-      localStorage.setItem(STATE_KEY, JSON.stringify({ v: 2, credits: st.credits, card: st.card, journal: _trimJ, settlements: _hotSS, jackpot: st.jackpot, jpepoch: Math.max(0, Math.floor(st.jpepoch || 0)),
-        pending: (function () { var p = []; for (var i = 0; i < _trimJ.length; i++) { var t = _trimJ[i]; if (t && t.status === "PENDING") p.push(t); } return p; })() }));
-    } catch (e) {
-      _rollback.call(this);
-      this._mirrorDegraded = true;
-      if (typeof console !== "undefined" && console.warn) console.warn("[wallet] legacy 状态写入失败（配额？）:", e && e.name);
       return false;
     }
     /* 全部成功：更新差分缓存 */

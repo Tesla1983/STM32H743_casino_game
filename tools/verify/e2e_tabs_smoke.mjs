@@ -814,19 +814,27 @@ try {
     return arr.map(function(t){ return t && t.id; });
   })()`;
   const [idsA66, idsB66] = await Promise.all([page.evaluate(fire66), tabB66.evaluate(fire66)]);
-  const st66 = await page.evaluate(`(function(){
+  /* 跨进程 localStorage 可见性按写入顺序最终传播：等待两页状态与镜像收敛（真实不一致不会收敛） */
+  const read66 = `(function(){
     var st = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
     var pend = (st.journal || []).filter(function(t){ return t && t.type === "BET" && t.status === "PENDING"; });
     var uniq = {};
     pend.forEach(function(t){ uniq[t.id] = 1; });
-    return { credits: st.credits, n: pend.length, uniq: Object.keys(uniq).length, bal: window.__wl66.balance() };
-  })()`);
+    var chainOk = pend.every(function(t){ return +t.after === +t.before - +t.amount; });
+    return { credits: st.credits, n: pend.length, uniq: Object.keys(uniq).length, bal: window.__wl66.balance(), chainOk: chainOk };
+  })()`;
+  let st66 = null;
+  for (let i66 = 0; i66 < 40; i66++) {
+    st66 = await page.evaluate(read66);
+    if (st66 && st66.credits === 9000 && st66.n === 10 && st66.bal === 9000 && st66.chainOk) break;
+    await sleep(50);
+  }
   const all66 = (idsA66 || []).concat(idsB66 || []);
   t("FI-66 双页面 legacy 并发 10 次下注全部成功且余额/流水守恒（10000→9000，10 条唯一 PENDING）",
     bA66 === "legacy" && bB66 === "legacy" &&
     all66.length === 10 && all66.every(function(x){ return !!x; }) &&
     new Set(all66).size === 10 &&
-    st66 && st66.credits === 9000 && st66.n === 10 && st66.uniq === 10 && st66.bal === 9000,
+    st66 && st66.credits === 9000 && st66.n === 10 && st66.uniq === 10 && st66.bal === 9000 && st66.chainOk,
     JSON.stringify({ bA: bA66, bB: bB66, ids: all66.length, st: st66 }));
   await fetch(`http://127.0.0.1:${DBG}/json/close/${t66.id}`).catch(() => {});
   try { tabB66.ws.close(); } catch {}

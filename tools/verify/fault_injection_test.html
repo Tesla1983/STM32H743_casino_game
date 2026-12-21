@@ -2051,6 +2051,29 @@ window.runFaultTests = async function () {
   }
 
 
+  /* FI-80e legacy：单键状态缺失但存在更新的独立 PENDING 键（跨页部分可见 / 崩溃窗口）——
+     合并 PENDING 时按 before→after 对齐余额，后续下注不得少扣款。 */
+  await reset();
+  {
+    _setupLegacy78(10000);
+    localStorage.setItem("slot_pend_stale80e", JSON.stringify({
+      id: "stale80e", game: "slot", type: "BET", amount: 100, before: 10000, after: 9900,
+      status: "PENDING", t: 1000 }));
+    var w80e = await _openLegacy78();
+    var tb80e = await w80e.bet(100);
+    var st80e = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    var pend80e = (st80e.journal || []).filter(function (x) { return x && x.status === "PENDING"; });
+    var byId80e = await w80e.byId("stale80e");
+    t("FI-80e legacy 单键状态缺 PENDING 独立键对齐：余额 10000→对齐 9900→再下注 9800，2 笔 PENDING 金额链一致",
+      tb80e && tb80e.id && st80e.credits === 9800 && pend80e.length === 2 &&
+      (function () {
+        var a = pend80e.filter(function (x) { return x.id === "stale80e"; })[0];
+        var b = pend80e.filter(function (x) { return x.id === tb80e.id; })[0];
+        return a && a.before === 10000 && a.after === 9900 && b && b.before === 9900 && b.after === 9800;
+      })() && byId80e && byId80e.status === "PENDING",
+      JSON.stringify({ credits: st80e.credits, n: pend80e.length, byId: byId80e && byId80e.status }));
+  }
+
   /* ================= FI-80（R26）：冷表容量上限与封存指纹 ================= */
 
   /* FI-80a IDB：logArchive/txnsArchive 超上限滚动裁剪；被挤出的终态交易压成 txnSeals 指纹，
