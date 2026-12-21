@@ -2880,7 +2880,7 @@ window.runFaultTests = async function () {
       var m = SS84a.newManifest("txn", 300);
       for (var s = 1; s <= nSeg; s++) {
         SS84a.freezeSegment(m, s, _recs84a("seg" + s), { createdAt: 1, frozenAt: 2 });
-        m.segments[m.segments.length - 1].state = "offloaded";
+        SS84a.markOffloaded(m, s, { at: 2, bundleId: "fi84a" });
       }
       return m;
     }
@@ -3213,7 +3213,7 @@ window.runFaultTests = async function () {
       var rr84f = {};
       for (var j84f = 0; j84f < 300; j84f++) rr84f[SS84f.hash128("p84f-" + s84f + "-" + j84f)] = { status: "SETTLED", amount: 1, t: 1000 + j84f };
       SS84f.freezeSegment(m84f, s84f, rr84f, { createdAt: 1, frozenAt: 2 });
-      m84f.segments[m84f.segments.length - 1].state = "offloaded";
+      SS84f.markOffloaded(m84f, s84f, { at: 2, bundleId: "fi84f" });
     }
     var bytes84f = JSON.stringify(m84f).length;
     var vm84f = SS84f.verifyManifest(m84f);
@@ -3227,6 +3227,312 @@ window.runFaultTests = async function () {
       vm84f.ok === true && hit84f <= 3 && ms84f < 1500 && perSeg84f > 0 && perSeg84f < 4000,
       JSON.stringify({ segs: NSEG84f, records: NSEG84f * 300, bytes: bytes84f, perSeg: perSeg84f,
                        hit: hit84f, ms: ms84f, perLookupUs: Math.round(ms84f * 1000 / 500) }));
+  }
+
+  /* ================= FI-85（R30 第二十四轮审计）：台账缺失检测 / 布隆位损坏 / 外置状态降级 / 百千段压力 / 台账分页 ================= */
+  function _lsKeys85(prefix) {
+    var out = [];
+    for (var i = 0; i < localStorage.length; i++) {
+      var k = localStorage.key(i);
+      if (k && k.indexOf(prefix) === 0) out.push(k);
+    }
+    return out;
+  }
+  /* 翻转布隆串中一个非零十六进制字符（长度/格式仍合法，模拟单字符/位损坏） */
+  function _flipBloomChar85(bloom) {
+    var hexStart = bloom.indexOf(":", 4) + 1;
+    if (hexStart <= 0 || hexStart >= bloom.length) hexStart = 0;
+    var pos = hexStart;
+    while (pos < bloom.length && bloom.charAt(pos) === "0") pos++;
+    if (pos >= bloom.length) pos = hexStart;
+    var ch = bloom.charAt(pos);
+    var repl = ch === "0" ? "1" : ((parseInt(ch, 16) ^ 1).toString(16));
+    return bloom.slice(0, pos) + repl + bloom.slice(pos + 1);
+  }
+
+  /* FI-85a：manifest 记录丢失（legacy 台账键删除 / IDB sealManifest 删除但保留 sealSegments）→ unavailable */
+  await reset();
+  {
+    _setupLegacy78(10000);
+    var w85aL = await _openLegacy78();
+    var tx85aL = await w85aL.bet(100);
+    var s85aL = await w85aL.settleTx(tx85aL, 150);
+    await _pushOutOfHot78(tx85aL.id);
+    await w85aL.archiveHistory({ coldCap: 3, txnSealChunkMax: 5 });
+    var exp85aL = await w85aL.exportSealBundle("txn", {});
+    var off85aL = await w85aL.offloadSealSegments("txn", exp85aL.bundle);
+    var bal85aL0 = w85aL.balance();
+    var rootMark85aL = JSON.parse(localStorage.getItem("slot_sealroot_txn") || "null");
+    localStorage.removeItem("slot_sealman_txn");
+    var localChunks85aL = _countKeys83("slot_txnseal_");
+    var byLost85aL = await w85aL.byId(tx85aL.id);
+    var sLost85aL = await w85aL.settleTx({ id: tx85aL.id }, 99);
+    var rLost85aL = await w85aL.refundTx({ id: tx85aL.id });
+    var bal85aL1 = w85aL.balance();
+    var manHeal85aL = await w85aL.sealManifest("txn");
+    var byHeal85aL = await w85aL.byId(tx85aL.id);
+    var bal85aL2 = w85aL.balance();
+
+    await reset();
+    var w85aI = new CC.Wallet("slot"); await w85aI.ready;
+    await w85aI.setTo(10000, "TOPUP");
+    var ids85aI = [];
+    for (var i85aI = 0; i85aI < 3; i85aI++) {
+      var bt85aI = await w85aI.bet(100);
+      ids85aI.push(bt85aI.id);
+      var stl85aI = await w85aI.settleTx(bt85aI, 150);
+      if (!stl85aI || stl85aI.ok !== true) throw new Error("FI-85a settle failed");
+      await _sleep83(4);
+    }
+    var st85aI = await CC.IdbStore.open();
+    await st85aI.archiveHistory({ txnBefore: Date.now() + 100000, settleBefore: Date.now() + 100000,
+      logKeep: 4, logArchiveCap: 100, txnArchiveCap: 1, settleArchiveCap: 50 });
+    var exp85aI = await w85aI.exportSealBundle("txn", {});
+    var off85aI = await w85aI.offloadSealSegments("txn", exp85aI.bundle);
+    await _rawDel84(st85aI, "sealManifest", "txn");
+    var hdr85aI = await _rawGet84(st85aI, "sealSegments", "txn:1");
+    var w85aI2 = new CC.Wallet("slot"); await w85aI2.ready;
+    var byLost85aI = await w85aI2.byId(ids85aI[0]);
+    var sLost85aI = await w85aI2.settleTx({ id: ids85aI[0] }, 99);
+    var rLost85aI = await w85aI2.refundTx({ id: ids85aI[0] });
+    var bal85aI1 = w85aI2.balance();
+    var manHeal85aI = await w85aI2.sealManifest("txn");
+    var byHeal85aI = await w85aI2.byId(ids85aI[0]);
+    var bal85aI2 = w85aI2.balance();
+    t("FI-85a 台账记录丢失（legacy 删除 slot_sealman_txn / IDB 删除 sealManifest 保留 sealSegments）→ unavailable fail-closed 不派彩、余额不变；重建标 degraded 仍拒绝",
+      s85aL && s85aL.ok === true && off85aL && off85aL.ok === true && bal85aL0 === 10050 &&
+      rootMark85aL && rootMark85aL.off >= 1 && localChunks85aL === 0 &&
+      byLost85aL && byLost85aL.unavailable === true && byLost85aL.status === "UNAVAILABLE" &&
+      sLost85aL && sLost85aL.ok === false && sLost85aL.already === "unavailable" && sLost85aL.error === "seal_index_unavailable" &&
+      rLost85aL && rLost85aL.ok === false && rLost85aL.already === "unavailable" && bal85aL1 === 10050 &&
+      manHeal85aL && manHeal85aL.degraded === true && byHeal85aL && byHeal85aL.unavailable === true && bal85aL2 === 10050 &&
+      off85aI && off85aI.ok === true && hdr85aI && hdr85aI.state === "offloaded" &&
+      byLost85aI && byLost85aI.unavailable === true && byLost85aI.status === "UNAVAILABLE" &&
+      sLost85aI && sLost85aI.ok === false && sLost85aI.already === "unavailable" && sLost85aI.error === "seal_index_unavailable" &&
+      rLost85aI && rLost85aI.ok === false && rLost85aI.already === "unavailable" && bal85aI1 === 10150 &&
+      manHeal85aI && manHeal85aI.degraded === true && byHeal85aI && byHeal85aI.unavailable === true && bal85aI2 === 10150,
+      JSON.stringify({ legacy: { off: off85aL && off85aL.ok, root: rootMark85aL, chunks: localChunks85aL,
+                                by: byLost85aL, s: sLost85aL && { a: sLost85aL.already, e: sLost85aL.error },
+                                r: rLost85aL && rLost85aL.already,
+                                heal: { deg: manHeal85aL && manHeal85aL.degraded, by: byHeal85aL },
+                                bal: [bal85aL0, bal85aL1, bal85aL2] },
+                       idb: { off: off85aI && off85aI.ok, hdr: hdr85aI && hdr85aI.state, by: byLost85aI,
+                              s: sLost85aI && { a: sLost85aI.already, e: sLost85aI.error },
+                              r: rLost85aI && rLost85aI.already,
+                              heal: { deg: manHeal85aI && manHeal85aI.degraded, by: byHeal85aI },
+                              bal: [bal85aI1, bal85aI2] } }));
+  }
+
+  /* FI-85b：布隆位翻转 / 非法字符 / 参数不匹配 / count 不匹配 → unavailable（不出现 false miss） */
+  await reset();
+  {
+    var SS85b = CC.SealSegments;
+    var m85b = SS85b.newManifest("txn", 300);
+    var recs85b = {};
+    for (var i85b = 0; i85b < 300; i85b++) recs85b[SS85b.hash128("f85b-" + i85b)] = { status: "SETTLED", amount: 1, t: 1000 + i85b };
+    SS85b.freezeSegment(m85b, 1, recs85b, { createdAt: 1, frozenAt: 2 });
+    SS85b.markOffloaded(m85b, 1, { at: 2, bundleId: "b85b" });
+    var hReal85b = SS85b.hash128("f85b-0");
+    var vmOk85b = SS85b.verifyManifest(m85b);
+    var rHit85b = SS85b.offloadedHit(m85b, hReal85b);
+    var mFlip85b = JSON.parse(JSON.stringify(m85b));
+    mFlip85b.segments[0].bloom = _flipBloomChar85(mFlip85b.segments[0].bloom);
+    var rFlip85b = SS85b.offloadedHit(mFlip85b, hReal85b);
+    var vmFlip85b = SS85b.verifyManifest(mFlip85b);
+    var mHex85b = JSON.parse(JSON.stringify(m85b));
+    var bStr85b = mHex85b.segments[0].bloom, hx0 = bStr85b.indexOf(":", 4) + 1;
+    mHex85b.segments[0].bloom = bStr85b.slice(0, hx0) + "g" + bStr85b.slice(hx0 + 1);
+    var rHex85b = SS85b.offloadedHit(mHex85b, hReal85b);
+    var mPar85b = JSON.parse(JSON.stringify(m85b));
+    mPar85b.segments[0].bloom = mPar85b.segments[0].bloom.replace("b2:19:", "b2:3:");
+    mPar85b.segments[0].bloomDigest = SS85b.bloomDigestOf("txn", 1, mPar85b.segments[0].bloom);
+    mPar85b.offCommit = SS85b.computeOffCommit(mPar85b);
+    var rPar85b = SS85b.offloadedHit(mPar85b, hReal85b);
+    var mCnt85b = JSON.parse(JSON.stringify(m85b));
+    mCnt85b.segments[0].count = 299;
+    var rCnt85b = SS85b.offloadedHit(mCnt85b, hReal85b);
+    var b85b = SS85b.makeBundle(m85b, [{ seq: 1, records: recs85b, createdAt: 1, frozenAt: 2 }]);
+    var vb85b = SS85b.verifyBundle(b85b);
+    var bfHit85b = SS85b.bundleFind(b85b, hReal85b), bfMiss85b = SS85b.bundleFind(b85b, SS85b.hash128("f85b-nope"));
+
+    _setupLegacy78(10000);
+    var w85b = await _openLegacy78();
+    var tx85b = await w85b.bet(100);
+    var s85b = await w85b.settleTx(tx85b, 150);
+    await _pushOutOfHot78(tx85b.id);
+    await w85b.archiveHistory({ coldCap: 3, txnSealChunkMax: 5 });
+    var exp85b = await w85b.exportSealBundle("txn", {});
+    var off85b = await w85b.offloadSealSegments("txn", exp85b.bundle);
+    var raw85b = localStorage.getItem("slot_sealman_txn");
+    var mo85b = JSON.parse(raw85b);
+    mo85b.segments[0].bloom = _flipBloomChar85(mo85b.segments[0].bloom);
+    localStorage.setItem("slot_sealman_txn", JSON.stringify(mo85b));
+    var byFlip85b = await w85b.byId(tx85b.id);
+    var sFlip85b = await w85b.settleTx({ id: tx85b.id }, 99);
+    var balFlip85b = w85b.balance();
+    localStorage.setItem("slot_sealman_txn", raw85b);
+    var byOk85b = await w85b.byId(tx85b.id);
+    var sOk85b = await w85b.settleTx({ id: tx85b.id }, 99);
+    var balOk85b = w85b.balance();
+    t("FI-85b 布隆位翻转/非法字符/参数不匹配/count 不匹配 → 一律 unavailable（不出现 false miss）；段包可精确确认；legacy 损坏态拒绝派彩、恢复后 archived(possible)",
+      vmOk85b.ok === true && rHit85b.state === "hit" &&
+      rFlip85b.state === "unavailable" && rFlip85b.error === "bloom_corrupt" &&
+      vmFlip85b.ok === false && (vmFlip85b.errors || []).indexOf("bloom_digest@1") >= 0 &&
+      rHex85b.state === "unavailable" && rHex85b.error === "bad_bloom" &&
+      rPar85b.state === "unavailable" && rPar85b.error === "bloom_param" &&
+      rCnt85b.state === "unavailable" && rCnt85b.error === "bloom_param" &&
+      vb85b.ok === true && bfHit85b.found === true && bfHit85b.seq === 1 && bfMiss85b.found === false &&
+      s85b && s85b.ok === true && off85b && off85b.ok === true &&
+      byFlip85b && byFlip85b.unavailable === true && sFlip85b && sFlip85b.already === "unavailable" && balFlip85b === 10050 &&
+      byOk85b && byOk85b.archived === true && byOk85b.possible === true &&
+      sOk85b && sOk85b.ok === false && sOk85b.already === "archived" && sOk85b.possible === true && balOk85b === 10050,
+      JSON.stringify({ hit: rHit85b, flip: rFlip85b, vmFlip: vmFlip85b.errors, hex: rHex85b, par: rPar85b, cnt: rCnt85b,
+                       vb: vb85b.errors, bf: [bfHit85b.found, bfMiss85b.found],
+                       legacy: { byFlip: byFlip85b, sFlip: sFlip85b && { a: sFlip85b.already }, byOk: byOk85b && { ar: byOk85b.archived, pos: byOk85b.possible },
+                                 sOk: sOk85b && { a: sOk85b.already, pos: sOk85b.possible }, bal: [balFlip85b, balOk85b] } }));
+  }
+
+  /* FI-85c：外置状态被降级 offloaded→frozen → 检测到并 unavailable（未知 ID 也不退化为 miss） */
+  await reset();
+  {
+    var SS85c = CC.SealSegments;
+    var m85c = SS85c.newManifest("txn", 300);
+    var recs85c = {};
+    for (var i85c = 0; i85c < 300; i85c++) recs85c[SS85c.hash128("f85c-" + i85c)] = { status: "SETTLED", amount: 1, t: 1000 + i85c };
+    SS85c.freezeSegment(m85c, 1, recs85c, { createdAt: 1, frozenAt: 2 });
+    SS85c.markOffloaded(m85c, 1, { at: 2, bundleId: "b85c" });
+    var h85c = SS85c.hash128("f85c-0"), unk85c = SS85c.hash128("f85c-unknown");
+    var d1_85c = JSON.parse(JSON.stringify(m85c));
+    d1_85c.segments[0].state = "frozen";
+    var rD1_85c = SS85c.offloadedHit(d1_85c, unk85c);
+    var vmD1_85c = SS85c.verifyManifest(d1_85c);
+    var d2_85c = JSON.parse(JSON.stringify(m85c));
+    d2_85c.segments[0].state = "frozen"; delete d2_85c.segments[0].offloadedAt; delete d2_85c.segments[0].bundleId;
+    var rD2_85c = SS85c.offloadedHit(d2_85c, unk85c);
+    var rD2hit85c = SS85c.offloadedHit(d2_85c, h85c);
+    var vmD2_85c = SS85c.verifyManifest(d2_85c);
+
+    _setupLegacy78(10000);
+    var w85c = await _openLegacy78();
+    var tx85c = await w85c.bet(100);
+    var s85c = await w85c.settleTx(tx85c, 150);
+    await _pushOutOfHot78(tx85c.id);
+    await w85c.archiveHistory({ coldCap: 3, txnSealChunkMax: 5 });
+    var exp85c = await w85c.exportSealBundle("txn", {});
+    var off85c = await w85c.offloadSealSegments("txn", exp85c.bundle);
+    var raw85c = localStorage.getItem("slot_sealman_txn");
+    var mo85c = JSON.parse(raw85c);
+    mo85c.segments[0].state = "frozen"; delete mo85c.segments[0].offloadedAt; delete mo85c.segments[0].bundleId;
+    localStorage.setItem("slot_sealman_txn", JSON.stringify(mo85c));
+    var byDown85c = await w85c.byId(tx85c.id);
+    var sDown85c = await w85c.settleTx({ id: tx85c.id }, 99);
+    var byUnkDown85c = await w85c.byId("f85c-never-existed");
+    var balDown85c = w85c.balance();
+    localStorage.setItem("slot_sealman_txn", raw85c);
+    var byBack85c = await w85c.byId(tx85c.id);
+    var balBack85c = w85c.balance();
+    t("FI-85c 外置状态降级 offloaded→frozen → state_downgraded/off_state_mismatch/off_commit 检出并 unavailable（未知 ID 不退化为 miss）；legacy 拒绝派彩、恢复后 archived",
+      rD1_85c.state === "unavailable" && rD1_85c.error === "state_downgraded" &&
+      (vmD1_85c.errors || []).indexOf("state_downgraded@1") >= 0 && (vmD1_85c.errors || []).indexOf("off_commit") >= 0 &&
+      rD2_85c.state === "unavailable" && rD2_85c.error === "off_state_mismatch" && rD2hit85c.state === "unavailable" &&
+      (vmD2_85c.errors || []).indexOf("off_commit") >= 0 &&
+      s85c && s85c.ok === true && off85c && off85c.ok === true &&
+      byDown85c && byDown85c.unavailable === true && sDown85c && sDown85c.already === "unavailable" &&
+      byUnkDown85c && byUnkDown85c.unavailable === true && balDown85c === 10050 &&
+      byBack85c && byBack85c.archived === true && balBack85c === 10050,
+      JSON.stringify({ d1: rD1_85c, vmD1: vmD1_85c.errors, d2: rD2_85c, vmD2: vmD2_85c.errors,
+                       legacy: { byDown: byDown85c, sDown: sDown85c && { a: sDown85c.already }, byUnk: byUnkDown85c,
+                                 byBack: byBack85c && { ar: byBack85c.archived }, bal: [balDown85c, balBack85c] } }));
+  }
+
+  /* FI-85d：100/500/1000 段台账压力——误判率、均摊查询延迟、台账体积 */
+  await reset();
+  {
+    var SS85d = CC.SealSegments;
+    function _man85d(nSeg) {
+      var m = SS85d.newManifest("txn", 300);
+      for (var s = 1; s <= nSeg; s++) {
+        var rr = {};
+        for (var j = 0; j < 300; j++) rr[SS85d.hash128("d30-" + s + "-" + j)] = { status: "SETTLED", amount: 1, t: 1000 + j };
+        SS85d.freezeSegment(m, s, rr, { createdAt: 1, frozenAt: 2 });
+        SS85d.markOffloaded(m, s, { at: 2, bundleId: "d30" });
+      }
+      return m;
+    }
+    function _probe85d(m, nQ, tag) {
+      var t0 = Date.now(), hits = 0, unav = 0;
+      for (var i = 0; i < nQ; i++) {
+        var r = SS85d.offloadedHit(m, SS85d.hash128(tag + "-u-" + i));
+        if (r.state === "hit") hits++;
+        else if (r.state === "unavailable") unav++;
+      }
+      var ms = Date.now() - t0;
+      return { hits: hits, unav: unav, nQ: nQ, ms: ms, perUs: Math.round(ms * 1000 / nQ) };
+    }
+    var tb0 = Date.now();
+    var m100_85d = _man85d(100), m500_85d = _man85d(500), m1000_85d = _man85d(1000);
+    var buildMs85d = Date.now() - tb0;
+    var p100_85d = _probe85d(m100_85d, 3000, "d100");
+    var p500_85d = _probe85d(m500_85d, 1200, "d500");
+    var p1000_85d = _probe85d(m1000_85d, 600, "d1000");
+    var chars1000_85d = JSON.stringify(m1000_85d).length;
+    t("FI-85d 100/500/1000 段台账压力：校验自洽、0 unavailable；未知 ID 误命中率 <0.5%、均摊查询延迟 <5ms；1000 段台账约 " + Math.round(chars1000_85d / 1000) + "K 字符",
+      SS85d.verifyManifest(m100_85d).ok === true && SS85d.verifyManifest(m500_85d).ok === true && SS85d.verifyManifest(m1000_85d).ok === true &&
+      p100_85d.unav === 0 && p500_85d.unav === 0 && p1000_85d.unav === 0 &&
+      p100_85d.hits / p100_85d.nQ < 0.005 && p500_85d.hits / p500_85d.nQ < 0.005 && p1000_85d.hits / p1000_85d.nQ < 0.005 &&
+      p100_85d.perUs < 5000 && p500_85d.perUs < 5000 && p1000_85d.perUs < 5000,
+      JSON.stringify({ buildMs: buildMs85d, chars1000: chars1000_85d, p100: p100_85d, p500: p500_85d, p1000: p1000_85d }));
+  }
+
+  /* FI-85e：legacy 台账分页——>64 段拆页，根键只存页索引/摘要；坏页/根键缺失 → unavailable */
+  await reset();
+  {
+    _setupLegacy78(30000);
+    var w85e = await _openLegacy78();
+    var loopBad85e = 0;
+    for (var i85e = 0; i85e < 340; i85e++) {
+      w85e._sealChunkOverride = 2;
+      w85e._arcCapOverride = 1;
+      var rr85e = await w85e.adjustOnceTx("r30e-" + i85e, 1, "ADJ");
+      if (!rr85e || rr85e.ok !== true) loopBad85e++;
+    }
+    var man85e = await w85e.sealManifest("settle");
+    var vm85e = SS83.verifyManifest(man85e);
+    var nSeg85e = (man85e && man85e.segments) ? man85e.segments.length : 0;
+    var rootRaw85e = localStorage.getItem("slot_sealman_settle") || "";
+    var root85e = JSON.parse(rootRaw85e || "{}");
+    var pages85e = Array.isArray(root85e.pages) ? root85e.pages : [];
+    var pageKeys85e = _lsKeys85("slot_sealman_settle_p");
+    var monoLen85e = JSON.stringify(man85e).length;
+    var pagedOk85e = nSeg85e > 64 && vm85e.ok === true && root85e.paged === 2 && root85e.segments === undefined &&
+      +root85e.segCount === nSeg85e && pages85e.length === Math.ceil(nSeg85e / 64) &&
+      pageKeys85e.length === pages85e.length &&
+      pages85e.every(function (p) { return +p.n <= 64 && +p.n > 0; }) &&
+      rootRaw85e.length < 20000 && rootRaw85e.length < monoLen85e / 2;
+    var p0raw85e = localStorage.getItem("slot_sealman_settle_p0");
+    var balE0 = w85e.balance();
+    localStorage.setItem("slot_sealman_settle_p0", "{broken-page");
+    var adjBad85e = await w85e.adjustOnceTx("r30e-after-corrupt", 1, "ADJ");
+    var balE1 = w85e.balance();
+    localStorage.setItem("slot_sealman_settle_p0", p0raw85e);
+    var adjGood85e = await w85e.adjustOnceTx("r30e-after-corrupt", 1, "ADJ");
+    var balE2 = w85e.balance();
+    var rootKeep85e = localStorage.getItem("slot_sealman_settle");
+    localStorage.removeItem("slot_sealman_settle");
+    var adjNoRoot85e = await w85e.adjustOnceTx("r30e-after-noroot", 1, "ADJ");
+    var balE3 = w85e.balance();
+    localStorage.setItem("slot_sealman_settle", rootKeep85e);
+    t("FI-85e legacy 台账分页：>64 段自动拆页（根键 " + rootRaw85e.length + " 字符 < 单体 " + monoLen85e + " 字符），页摘要/序号校验通过；坏页或根键缺失 → unavailable 不派彩，恢复后可写",
+      loopBad85e === 0 && pagedOk85e &&
+      adjBad85e && adjBad85e.ok === false && adjBad85e.already === "unavailable" && balE1 === balE0 &&
+      adjGood85e && adjGood85e.ok === true && balE2 === balE0 + 1 &&
+      adjNoRoot85e && adjNoRoot85e.ok === false && adjNoRoot85e.already === "unavailable" && balE3 === balE2,
+      JSON.stringify({ segs: nSeg85e, pages: pages85e.length, pageKeys: pageKeys85e.length,
+                       rootLen: rootRaw85e.length, monoLen: monoLen85e, vm: vm85e.errors,
+                       bad: adjBad85e && { ok: adjBad85e.ok, a: adjBad85e.already },
+                       good: adjGood85e && { ok: adjGood85e.ok },
+                       noRoot: adjNoRoot85e && { ok: adjNoRoot85e.ok, a: adjNoRoot85e.already },
+                       bal: [balE0, balE1, balE2, balE3] }));
   }
 
   unpatchAll();

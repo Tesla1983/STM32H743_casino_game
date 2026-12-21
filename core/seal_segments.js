@@ -188,7 +188,141 @@ window.CasinoCore = window.CasinoCore || {};
     if (b.length === BLOOM_HEX_LEN) return { v: 1, k: 2, bits: BLOOM_BITS, off: 0, hexLen: BLOOM_HEX_LEN };
     return null;
   }
-  function validBloom(b) { return bloomMeta(b) != null; }
+  /* P1（R30）：严格十六进制字符校验（仅 0-9a-f），避免 'g'/'z' 等字符被 nib() 误解为合法位 */
+  function isLowerHex(s, from) {
+    for (var i = from || 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return false;
+    }
+    return true;
+  }
+  var blCache = (typeof Map !== "undefined") ? new Map() : null;
+  var BL_CACHE_MAX = 8192;
+  /* 带严格 hex 校验并记忆化解析结果（返回 null 表示非法） */
+  function bloomMetaStrict(b) {
+    if (typeof b !== "string") return null;
+    if (blCache) {
+      var hit = blCache.get(b);
+      if (hit !== undefined) return hit;
+    }
+    var m = bloomMeta(b);
+    if (m && !isLowerHex(b, m.off)) m = null;
+    if (blCache) {
+      if (blCache.size >= BL_CACHE_MAX) blCache.clear();
+      blCache.set(b, m);
+    }
+    return m;
+  }
+  function validBloom(b) { return bloomMetaStrict(b) != null; }
+  /* 布隆参数必须与段的 count/cap 预算匹配（v2：k=19、bits = bloomBitsFor(count)；v1 旧格式：k=2、1024-bit） */
+  function bloomParamOk(seg) {
+    if (!seg || typeof seg !== "object") return false;
+    var m = bloomMetaStrict(seg.bloom);
+    if (!m) return false;
+    var cnt = +seg.count, cap = +seg.cap;
+    if (!(cnt >= 0) || !(cap >= 1) || cnt > cap) return false;
+    if (m.v === 2) return m.k === BLOOM_K && m.bits === bloomBitsFor(cnt);
+    return m.k === 2 && m.bits === BLOOM_BITS;
+  }
+  /* P1（R30）：每段布隆内容承诺——纳入台账校验、段包校验与外置链承诺，
+     布隆数据被局部改位（格式仍合法）时能检出，不再退化为普通 miss */
+  /* 有界记忆化：同一布隆串只做一次 128-bit 摘要（V8 字符串哈希远快于 JS 逐字符哈希，
+     1000 段台账查询从 ~31ms 降到可接受水平；缓存超限整体清空，避免内存无界增长） */
+  var bdCache = (typeof Map !== "undefined") ? new Map() : null;
+  var BD_CACHE_MAX = 8192;
+  function bloomDigestOf(kind, seq, bloom) {
+    var kk = normKind(kind) || String(kind);
+    var sq = Math.floor(+seq);
+    var b = String(bloom);
+    if (bdCache) {
+      var hit = bdCache.get(b);
+      if (hit && hit.k === kk && hit.s === sq) return hit.d;
+    }
+    var d = hash128("bloom|" + kk + "|" + sq + "|" + b);
+    if (bdCache) {
+      if (bdCache.size >= BD_CACHE_MAX) bdCache.clear();
+      bdCache.set(b, { k: kk, s: sq, d: d });
+    }
+    return d;
+  }
+  /* P1（R30）：外置状态承诺——记录 offloaded 段的 {seq, chain} 摘要；
+     任何 offloaded→frozen 的静默降级都会使台账承诺与段状态不一致 → 查询 unavailable */
+  function computeOffCommit(man) {
+    var kind = normKind(man && man.kind) || "txn";
+    var segs = (man && Array.isArray(man.segments)) ? man.segments.slice() : [];
+    segs.sort(function (a, b) { return +a.seq - +b.seq; });
+    var list = [];
+    for (var i = 0; i < segs.length; i++) {
+      var s = segs[i];
+      if (s && s.state === "offloaded") list.push(Math.floor(+s.seq) + ":" + String(s.chain));
+    }
+    return { c: list.length, h: hash128("off|" + kind + "|" + list.join(",")) };
+  }
+  /* 校验台账内全部完整性承诺；返回 {ok, errors}（纯函数，查询/校验路径用） */
+  function verifyCommits(man) {
+    var errors = [];
+    if (!man || typeof man !== "object") return { ok: false, errors: ["not_manifest"] };
+    var kind = normKind(man.kind) || "txn";
+    var segs = Array.isArray(man.segments) ? man.segments : [];
+    for (var i = 0; i < segs.length; i++) {
+      var s = segs[i] || {};
+      if (s.state !== "frozen" && s.state !== "offloaded") continue;
+      if (s.bloomDigest != null && s.bloomDigest !== bloomDigestOf(kind, s.seq, s.bloom)) {
+        errors.push("bloom_digest@" + s.seq);
+      }
+      if (s.state === "offloaded") {
+        if (s.bloomDigest == null) errors.push("no_bloom_digest@" + s.seq);
+        if (!bloomParamOk(s)) errors.push("bloom_param@" + s.seq);
+      }
+      if (s.state === "frozen" && (s.offloadedAt != null || s.bundleId != null) &&
+          s.restoredAt == null && s.repairedAt == null && s.tampered !== true) {
+        errors.push("state_downgraded@" + s.seq);
+      }
+    }
+    var want = computeOffCommit(man);
+    if (man.offCommit != null) {
+      if (!man.offCommit || +man.offCommit.c !== want.c || man.offCommit.h !== want.h) errors.push("off_commit");
+    } else if (want.c > 0) {
+      errors.push("no_off_commit");
+    }
+    return { ok: errors.length === 0, errors: errors };
+  }
+  /* 补齐/固化承诺（写入路径调用）：缺失字段补齐；已存在但与当前数据不一致 → 不覆盖，标 degraded（保持 fail-closed） */
+  function stampCommits(man, opts) {
+    if (!man || typeof man !== "object") return false;
+    var kind = normKind(man.kind);
+    if (!kind) return false;
+    var ok = true;
+    var segs = Array.isArray(man.segments) ? man.segments : [];
+    for (var i = 0; i < segs.length; i++) {
+      var s = segs[i];
+      if (!s || (s.state !== "frozen" && s.state !== "offloaded")) continue;
+      if (typeof s.bloom !== "string") continue;
+      var want = bloomDigestOf(kind, s.seq, s.bloom);
+      if (s.bloomDigest == null) s.bloomDigest = want;
+      else if (s.bloomDigest !== want) ok = false;
+    }
+    var cur = computeOffCommit(man);
+    if (man.offCommit == null) man.offCommit = cur;
+    else if (+man.offCommit.c !== cur.c || man.offCommit.h !== cur.h) ok = false;
+    if (!ok && !(opts && opts.noDegrade)) man.degraded = true;
+    return ok;
+  }
+  /* 标准外置迁移：置 offloaded + 记录外置元数据 + 固化布隆承诺与外置状态承诺 */
+  function markOffloaded(man, seq, meta) {
+    var kind = normKind(man && man.kind);
+    if (!kind) return null;
+    var s = findSeg(man, seq);
+    if (!s) return null;
+    meta = meta || {};
+    s.state = "offloaded";
+    if (meta.at != null) s.offloadedAt = +meta.at;
+    else if (s.offloadedAt == null) s.offloadedAt = Date.now();
+    if (meta.bundleId != null) s.bundleId = meta.bundleId;
+    if (typeof s.bloom === "string") s.bloomDigest = bloomDigestOf(kind, s.seq, s.bloom);
+    man.offCommit = computeOffCommit(man);
+    return s;
+  }
   function hexBitAt(str, off, p) {
     /* 位 p 所在 32-bit 字 = p>>>5，字内字节序大端：字符下标 = 字*8 + 7 - (b>>>2) */
     var ci = ((p >>> 5) << 3) + 7 - ((p & 31) >>> 2);
@@ -298,7 +432,8 @@ window.CasinoCore = window.CasinoCore || {};
     var now = Date.now();
     var seg = {
       seq: seq, state: "frozen", count: st.count, cap: man.cap,
-      digest: st.digest, bloom: st.bloom, firstT: st.firstT, lastT: st.lastT,
+      digest: st.digest, bloom: st.bloom, bloomDigest: bloomDigestOf(man.kind, seq, st.bloom),
+      firstT: st.firstT, lastT: st.lastT,
       prevChain: prev, chain: chainOf(prev, man.kind, seq, st.digest),
       createdAt: opts.createdAt != null ? +opts.createdAt : now,
       frozenAt: opts.frozenAt != null ? +opts.frozenAt : now
@@ -316,6 +451,7 @@ window.CasinoCore = window.CasinoCore || {};
     if (man.nextSeq <= seq) man.nextSeq = seq + 1;
     man.gen = (man.gen || 0) + 1;
     man.updatedAt = now;
+    if (man.offCommit == null) man.offCommit = computeOffCommit(man);
     return { segment: seg, manifest: man };
   }
   /* 新建/更新可写段（open：无 chain，未进入检查点链） */
@@ -327,7 +463,8 @@ window.CasinoCore = window.CasinoCore || {};
     var now = Date.now();
     var seg = {
       seq: seq, state: "open", count: st.count, cap: man.cap,
-      digest: st.digest, bloom: st.bloom, firstT: st.firstT, lastT: st.lastT,
+      digest: st.digest, bloom: st.bloom, bloomDigest: bloomDigestOf(man.kind, seq, st.bloom),
+      firstT: st.firstT, lastT: st.lastT,
       prevChain: null, chain: null,
       createdAt: opts.createdAt != null ? +opts.createdAt : now,
       frozenAt: null
@@ -344,6 +481,7 @@ window.CasinoCore = window.CasinoCore || {};
     if (man.nextSeq <= seq) man.nextSeq = seq + 1;
     man.gen = (man.gen || 0) + 1;
     man.updatedAt = now;
+    if (man.offCommit == null) man.offCommit = computeOffCommit(man);
     return { segment: seg, manifest: man };
   }
   /* 台账自检：冻结段（含 offloaded）chain 必须从创世链连续；open 段只能是最后一段且 count<=cap */
@@ -381,6 +519,9 @@ window.CasinoCore = window.CasinoCore || {};
       if (s.state === "offloaded") offloaded++;
     }
     if (man.headChain !== prev) errors.push("head_chain");
+    /* P1（R30）：布隆承诺 / 外置状态承诺 / 状态降级检测 */
+    var vc0 = verifyCommits(man);
+    for (var vcI = 0; vcI < vc0.errors.length; vcI++) errors.push(vc0.errors[vcI]);
     return { ok: errors.length === 0, errors: errors, frozen: seenFrozen, offloaded: offloaded, records: records };
   }
 
@@ -398,6 +539,7 @@ window.CasinoCore = window.CasinoCore || {};
     for (var i = 0; i < b.segments.length; i++) {
       var s = b.segments[i];
       segs.push({ seq: s.seq, count: s.count, cap: s.cap, digest: s.digest, bloom: s.bloom,
+                  bloomDigest: s.bloomDigest,
                   firstT: s.firstT, lastT: s.lastT, prevChain: s.prevChain, chain: s.chain,
                   frozenAt: s.frozenAt, records: sortedRecords(s.records) });
     }
@@ -427,6 +569,7 @@ window.CasinoCore = window.CasinoCore || {};
       }
       var cap = e && e.cap ? e.cap : man.cap;
       var seg = { seq: seq, count: st.count, cap: cap, digest: st.digest, bloom: st.bloom,
+                  bloomDigest: bloomDigestOf(kind, seq, st.bloom),
                   firstT: st.firstT, lastT: st.lastT, prevChain: prevChain, chain: chain,
                   frozenAt: item.frozenAt != null ? +item.frozenAt : (e && e.frozenAt ? +e.frozenAt : Date.now()),
                   records: recs };
@@ -481,6 +624,7 @@ window.CasinoCore = window.CasinoCore || {};
         var legacyOk = (typeof s.bloom === "string" && s.bloom.length === BLOOM_HEX_LEN && s.bloom === buildBloomLegacy(recs));
         if (!legacyOk) errors.push("bloom@" + seq);
       }
+      if (s.bloomDigest != null && s.bloomDigest !== bloomDigestOf(kind, seq, s.bloom)) errors.push("bloom_digest@" + seq);
       if (+s.firstT !== st.firstT || +s.lastT !== st.lastT) errors.push("range@" + seq);
       if (s.prevChain !== prev) errors.push("prev_chain@" + seq);
       var want = chainOf(prev, kind, seq, st.digest);
@@ -501,6 +645,7 @@ window.CasinoCore = window.CasinoCore || {};
       recordCount: b.recordCount,
       segments: segs.map(function (s) {
         return { seq: s.seq, count: s.count, cap: s.cap, digest: s.digest, bloom: s.bloom,
+                 bloomDigest: s.bloomDigest,
                  firstT: s.firstT, lastT: s.lastT, prevChain: s.prevChain, chain: s.chain,
                  frozenAt: s.frozenAt, records: s.records };
       })
@@ -517,8 +662,10 @@ window.CasinoCore = window.CasinoCore || {};
     }
     return bloomUnion(list);
   }
-  /* P1（R29）：外置段查询三态——逐段查询（每个段自身布隆按记录数定尺，误判率 ≈ 段数 × 1.4e-6）：
-   *   hit（可能已外置 → 调用方 fail-closed）/ miss（确定未外置）/ unavailable（台账或段布隆损坏，禁止当作 miss） */
+  /* P1（R30）：外置段查询三态——逐段查询（每个段自身布隆按记录数定尺，误判率 ≈ 段数 × 1.4e-6）：
+   *   hit（可能已外置 → 调用方 fail-closed，语义为 possible_archived，非精确确认）/
+   *   miss（确定未外置）/ unavailable（台账或段布隆损坏、外置状态异常，禁止当作 miss）。
+   *   完整性检查：严格 hex、布隆参数与 count 匹配、bloomDigest 承诺、外置状态承诺 offCommit。 */
   function offloadedHit(man, hash) {
     if (man == null) return { state: "miss", checked: 0 };
     if (typeof man !== "object" || man.proto !== PROTO || man.v !== V ||
@@ -527,15 +674,51 @@ window.CasinoCore = window.CasinoCore || {};
     }
     /* 台账曾经损坏后由本地数据自愈重建：外置段证据无法凭空恢复 → 永远 fail-closed */
     if (man.degraded === true) return { state: "unavailable", error: "degraded_manifest", checked: 0 };
-    var checked = 0;
+    var kind = man.kind;
+    var offs = [];
     for (var i = 0; i < man.segments.length; i++) {
       var s = man.segments[i];
-      if (!s || s.state !== "offloaded") continue;
-      if (!validBloom(s.bloom)) return { state: "unavailable", error: "bad_bloom", seq: s.seq, checked: checked };
+      if (!s) continue;
+      if (s.state === "offloaded") offs.push(s);
+      else if (s.state === "frozen" && (s.offloadedAt != null || s.bundleId != null) &&
+               s.restoredAt == null && s.repairedAt == null && s.tampered !== true) {
+        return { state: "unavailable", error: "state_downgraded", seq: s.seq, checked: 0 };
+      }
+    }
+    var want = computeOffCommit(man);
+    if (man.offCommit != null) {
+      if (!man.offCommit || +man.offCommit.c !== want.c || man.offCommit.h !== want.h) {
+        return { state: "unavailable", error: "off_state_mismatch", checked: 0 };
+      }
+    } else if (want.c > 0) {
+      return { state: "unavailable", error: "no_off_commit", checked: 0 };
+    }
+    if (!offs.length) return { state: "miss", checked: 0 };
+    var checked = 0;
+    for (var j = 0; j < offs.length; j++) {
+      var sg = offs[j];
+      if (!validBloom(sg.bloom)) return { state: "unavailable", error: "bad_bloom", seq: sg.seq, checked: checked };
+      if (sg.bloomDigest == null) return { state: "unavailable", error: "no_bloom_digest", seq: sg.seq, checked: checked };
+      if (sg.bloomDigest !== bloomDigestOf(kind, sg.seq, sg.bloom)) {
+        return { state: "unavailable", error: "bloom_corrupt", seq: sg.seq, checked: checked };
+      }
+      if (!bloomParamOk(sg)) return { state: "unavailable", error: "bloom_param", seq: sg.seq, checked: checked };
       checked++;
-      if (bloomHas(s.bloom, hash)) return { state: "hit", seq: s.seq, checked: checked };
+      if (bloomHas(sg.bloom, hash)) return { state: "hit", seq: sg.seq, checked: checked };
     }
     return { state: "miss", checked: checked };
+  }
+  /* P2（R30）：段包内精确确认某哈希（布隆只是「可能存在」；导入包后可据此精确确认 archived） */
+  function bundleFind(bundle, hash) {
+    if (!bundle || !Array.isArray(bundle.segments)) return { found: false, error: "bad_bundle" };
+    var h = normHashStr(hash);
+    for (var i = 0; i < bundle.segments.length; i++) {
+      var recs = (bundle.segments[i] && bundle.segments[i].records) || {};
+      if (Object.prototype.hasOwnProperty.call(recs, h)) {
+        return { found: true, seq: +bundle.segments[i].seq, record: cleanValue(recs[h]) };
+      }
+    }
+    return { found: false };
   }
 
   window.CasinoCore.SealSegments = {
@@ -557,6 +740,13 @@ window.CasinoCore = window.CasinoCore || {};
     buildBloomLegacy: buildBloomLegacy,
     bloomMeta: bloomMeta,
     validBloom: validBloom,
+    bloomParamOk: bloomParamOk,
+    bloomDigestOf: bloomDigestOf,
+    computeOffCommit: computeOffCommit,
+    verifyCommits: verifyCommits,
+    stampCommits: stampCommits,
+    markOffloaded: markOffloaded,
+    bundleFind: bundleFind,
     bloomHas: bloomHas,
     bloomUnion: bloomUnion,
     offloadedBloom: offloadedBloom,
