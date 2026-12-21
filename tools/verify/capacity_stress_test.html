@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="zh">
+<meta charset="utf-8">
+<title>casino — 长期容量压力测试（1 万笔以上）</title>
+<body>
+<pre id="out">running...</pre>
+<script src="../../core/idb_store.js"></script>
+<script src="../../core/wallet.js"></script>
+<script>
+/* =============================================================================
+ * capacity_stress_test.html —— 长期容量压力测试（R27 审计建议）
+ * ---------------------------------------------------------------------------
+ * 目标：验证热表/冷表/封存表在 1 万笔以上持续下注、结算、归档与恢复后：
+ *   1. 资金守恒（余额不漂移）；
+ *   2. 冷表有界（logArchive/txnsArchive/settlementsArchive 均不超过配置上限）；
+ *   3. 被挤出冷表的最老交易/结算仍由封存指纹精确识别终态（不重复派发/退款）；
+ *   4. legacy 后端在有限提交下同样保持冷表有界与幂等回执。
+ * ========================================================================== */
+window.runCapacityStress = async function () {
+  var results = [];
+  function t(name, cond, detail) {
+    results.push({ name: name, ok: !!cond, detail: detail == null ? "" : String(detail) });
+  }
+  var CC = window.CasinoCore;
+
+  /* ================= STRESS-1：IDB 10,000 笔下注+结算 + 1,100 笔结算登记 ================= */
+  await Promise.all([CC.IdbStore._resetForTest(), Promise.resolve(localStorage.clear())]);
+  {
+    var t0 = Date.now();
+    var w = new CC.Wallet("slot"); await w.ready;
+    await w.setTo(100000, "TOPUP");
+    var st = await CC.IdbStore.open();
+    var firstId = null;
+    var N = 10000;
+    for (var i = 0; i < N; i++) {
+      var bt = await w.bet(1);
+      if (!bt || !bt.id) throw new Error("bet failed at " + i);
+      if (i === 0) firstId = bt.id;
+      var s = await w.settleTx(bt, 1);
+      if (!s || s.ok !== true) throw new Error("settle failed at " + i + " " + JSON.stringify(s));
+      if (i % 500 === 499) {
+        var ar = await st.archiveHistory({ txnBefore: Date.now() + 100000, settleBefore: Date.now() + 100000,
+          logKeep: 200, logArchiveCap: 2000, txnArchiveCap: 2000, settleArchiveCap: 1000 });
+        if (!ar || ar.ok !== true) throw new Error("archive failed at " + i);
+      }
+    }
+    for (var j = 0; j < 1100; j++) {
+      var ra = await w.adjustOnceTx("stress-s-" + j, 0, "ADJ");
+      if (!ra || ra.ok !== true) throw new Error("adjustOnce failed at " + j);
+    }
+    await st.archiveHistory({ txnBefore: Date.now() + 100000, settleBefore: Date.now() + 100000,
+      logKeep: 200, logArchiveCap: 2000, txnArchiveCap: 2000, settleArchiveCap: 50 });
+    var stats = await st.archiveStats();
+    var bal0 = await w.balance();
+    var oldRec = await w.byId(firstId);
+    var oldArch = await w.getArchivedTxn(firstId);
+    var repS = await w.settleTx({ id: firstId }, 99);
+    var repR = await w.refundTx({ id: firstId });
+    var g0 = await w.roundSettlement("stress-s-0");
+    var gLast = await w.roundSettlement("stress-s-1099");
+    var repAdj = await w.adjustOnceTx("stress-s-0", 1, "ADJ");
+    var repCr = await w.closeRoundTx([], 5, "stress-s-0");
+    var bal1 = await w.balance();
+    var ms = Date.now() - t0;
+    t("STRESS-1 IDB 10,000 笔下注/结算 + 1,100 笔结算登记 + 周期归档：余额守恒、冷表有界、封存永久回执有效",
+      bal0 === 100000 && bal1 === 100000 &&
+      stats.logArchive <= 2000 && stats.txnsArchive <= 2000 && stats.settlementsArchive === 50 &&
+      stats.txnSeals > 0 && stats.settlementSeals > 0 &&
+      oldRec && oldRec.status === "SETTLED" &&
+      oldArch && oldArch.status === "SETTLED" && oldArch.sealed === true &&
+      repS && repS.ok === false && repS.already === "settled" &&
+      repR && repR.ok === false && repR.already === "settled" &&
+      g0 && g0.sealed === true && gLast && gLast.total === 0 && !gLast.sealed &&
+      repAdj && repAdj.ok === false && repAdj.already === "settled" &&
+      repCr && repCr.ok === false && repCr.already === "settled",
+      JSON.stringify({ ms: ms, bal: bal1, stats: stats,
+                       oldRec: oldRec && { st: oldRec.status, sealed: oldRec.sealed },
+                       oldArch: oldArch && { st: oldArch.status, sealed: oldArch.sealed },
+                       g0: g0 && { sealed: g0.sealed }, gLast: gLast && { total: gLast.total, sealed: gLast.sealed } }));
+  }
+
+  /* ================= STRESS-2：legacy 2,000 笔下注+结算 + 500 笔结算登记 ================= */
+  localStorage.clear();
+  localStorage.setItem("slot_wallet_state", JSON.stringify({
+    v: 2, credits: 100000, card: 0, journal: [], settlements: {}, jackpot: 0, jpepoch: 1 }));
+  localStorage.setItem("slot_credits", "100000");
+  localStorage.setItem("slot_seed_done", "1");
+  {
+    var t1 = Date.now();
+    var oOpen = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var wl = new CC.Wallet("slot");
+    await wl.ready;
+    CC.IdbStore.open = oOpen;
+    var firstL = null;
+    for (var li = 0; li < 2000; li++) {
+      var lb = await wl.bet(1);
+      if (!lb || !lb.id) throw new Error("legacy bet failed at " + li);
+      if (li === 0) firstL = lb.id;
+      var ls = await wl.settleTx(lb, 1);
+      if (!ls || ls.ok !== true) throw new Error("legacy settle failed at " + li + " " + JSON.stringify(ls));
+      if (li % 200 === 199) {
+        var lar = await wl.archiveHistory({ coldCap: 500, settleArchiveCap: 300 });
+        if (!lar || lar.ok !== true) throw new Error("legacy archive failed at " + li);
+      }
+    }
+    for (var lj = 0; lj < 500; lj++) {
+      var lra = await wl.adjustOnceTx("lstress-s-" + lj, 0, "ADJ");
+      if (!lra || lra.ok !== true) throw new Error("legacy adjustOnce failed at " + lj);
+    }
+    var lar2 = await wl.archiveHistory({ coldCap: 500, settleArchiveCap: 50 });
+    var lstats = await wl.archiveStats();
+    var lbal0 = wl.balance();
+    var lold = await wl.byId(firstL);
+    var larch = await wl.getArchivedTxn(firstL);
+    var lrepS = await wl.settleTx({ id: firstL }, 99);
+    var lrepR = await wl.refundTx({ id: firstL });
+    var lg0 = await wl.roundSettlement("lstress-s-0");
+    var lrepAdj = await wl.adjustOnceTx("lstress-s-0", 1, "ADJ");
+    var lrepCr = await wl.closeRoundTx([], 5, "lstress-s-0");
+    var lbal1 = wl.balance();
+    /* 重启恢复一轮：余额与回执保持不变 */
+    var wl2 = await (async function () {
+      var oo = CC.IdbStore.open;
+      CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+      var w2 = new CC.Wallet("slot");
+      await w2.ready;
+      CC.IdbStore.open = oo;
+      return w2;
+    })();
+    var lrec = await wl2.recover({ game: "slot", minAgeMs: 0 });
+    var lbal2 = wl2.balance();
+    var lms = Date.now() - t1;
+    t("STRESS-2 legacy 2,000 笔下注/结算 + 500 笔结算登记 + 归档：余额守恒、冷表有界、封存回执与重启恢复有效",
+      lar2 && lar2.ok === true && lbal0 === 100000 && lbal1 === 100000 && lbal2 === 100000 && lrec === 0 &&
+      lstats.logArchive === 500 && lstats.settlementsArchive === 50 &&
+      lstats.settlementSeals > 0 &&
+      lold && lold.status === "SETTLED" &&
+      larch && larch.status === "SETTLED" && larch.sealed === true &&
+      lrepS && lrepS.ok === false && lrepS.already === "settled" &&
+      lrepR && lrepR.ok === false && lrepR.already === "settled" &&
+      lg0 && lg0.sealed === true &&
+      lrepAdj && lrepAdj.ok === false && lrepAdj.already === "settled" &&
+      lrepCr && lrepCr.ok === false && lrepCr.already === "settled",
+      JSON.stringify({ ms: lms, bal: lbal2, stats: lstats,
+                       lold: lold && { st: lold.status }, larch: larch && { st: larch.status, sealed: larch.sealed },
+                       lg0: lg0 && { sealed: lg0.sealed } }));
+  }
+
+  var dom = document.getElementById("out");
+  if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");
+  return results;
+};
+</script>
+</body>
+</html>

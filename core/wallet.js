@@ -115,48 +115,73 @@ window.CasinoCore = window.CasinoCore || {};
     }
     return null;
   }
-  function _txnSealAdd(entries, chunkMax) {
-    if (!entries || !entries.length) return 0;
-    chunkMax = Math.max(1, Math.floor(chunkMax != null ? +chunkMax : TSEAL_CHUNK_MAX));
-    var ks = _txnSealChunkKeys();
-    var curKey, curMap;
-    if (ks.length) {
-      curKey = ks[ks.length - 1];
+  /* P1（R27）：分块初始化 + 写入前容量检查（单块严格有界，满则先切新块） */
+  function _sealChunkState(prefix, keys, chunkMax) {
+    chunkMax = Math.max(1, Math.floor(chunkMax != null ? +chunkMax : 1));
+    var curKey = null, curMap = null, lastIdx = -1;
+    for (var i = 0; i < keys.length; i++) {
+      var n = +keys[i].slice(prefix.length) || 0;
+      if (n > lastIdx) lastIdx = n;
+    }
+    if (keys.length) {
+      curKey = keys[keys.length - 1];
       try { curMap = JSON.parse(localStorage.getItem(curKey)); } catch (e) { curMap = null; }
       if (!curMap || typeof curMap !== "object") { curKey = null; curMap = null; }
     }
-    if (!curKey) {
-      var nextIdx = 0;
-      for (var i = 0; i < ks.length; i++) {
-        var n = +ks[i].slice(TSEALKEY_P.length) || 0;
-        if (n >= nextIdx) nextIdx = n + 1;
-      }
-      curKey = TSEALKEY_P + nextIdx;
-      curMap = {};
-    }
-    var writes = {};
+    if (!curKey) { curKey = prefix + (lastIdx + 1); curMap = {}; }
+    return { prefix: prefix, chunkMax: chunkMax, curKey: curKey, curMap: curMap, lastIdx: lastIdx };
+  }
+  function _sealChunkRoll(st) {
+    var idx = +st.curKey.slice(st.prefix.length) || 0;
+    st.curKey = st.prefix + ((idx > st.lastIdx ? idx : st.lastIdx) + 1);
+    st.lastIdx = +st.curKey.slice(st.prefix.length) || 0;
+    st.curMap = {};
+  }
+  function _txnSealAdd(entries, chunkMax) {
+    if (!entries || !entries.length) return { ok: true, added: 0 };
+    chunkMax = Math.max(1, Math.floor(chunkMax != null ? +chunkMax : TSEAL_CHUNK_MAX));
+    var ks = _txnSealChunkKeys();
+    var st = _sealChunkState(TSEALKEY_P, ks, chunkMax);
+    var writes = {}, order = [], oldVals = {};
     var added = 0;
     for (var e = 0; e < entries.length; e++) {
       var t = entries[e];
       if (!t || !t.id) continue;
       var h = _settleHash(t.id);
-      if (!curMap[h]) {
-        curMap[h] = { status: String(t.status || "").toUpperCase(), game: t.game || null,
-                      amount: (+t.amount || 0), t: (+t.closedAt || +t.t || 0), sealed: true };
+      if (!st.curMap[h]) {
+        /* P2（R27）：写入前检查容量——当前分块已满先切新块，绝不先加后判导致溢出 */
+        if (Object.keys(st.curMap).length >= st.chunkMax) _sealChunkRoll(st);
+        st.curMap[h] = { status: String(t.status || "").toUpperCase(), game: t.game || null,
+                         amount: (+t.amount || 0), t: (+t.closedAt || +t.t || 0), sealed: true };
         added++;
       }
-      writes[curKey] = JSON.stringify(curMap);
-      if (Object.keys(curMap).length >= chunkMax) {
-        var lastIdx = +curKey.slice(TSEALKEY_P.length) || 0;
-        curKey = TSEALKEY_P + (lastIdx + 1);
-        curMap = {};
+      if (!(st.curKey in writes)) {
+        order.push(st.curKey);
+        try { oldVals[st.curKey] = localStorage.getItem(st.curKey); } catch (eO) { oldVals[st.curKey] = null; }
+      }
+      writes[st.curKey] = JSON.stringify(st.curMap);
+      if (Object.keys(st.curMap).length >= st.chunkMax) _sealChunkRoll(st);
+    }
+    /* P2（R27）：逐块写入并明确返回成功状态；任一失败回滚本次已写入分块并返回 ok:false */
+    var written = [];
+    for (var w = 0; w < order.length; w++) {
+      var k = order[w];
+      try {
+        localStorage.setItem(k, writes[k]);
+        if (localStorage.getItem(k) !== writes[k]) throw new Error("seal readback mismatch");
+        written.push(k);
+      } catch (eW) {
+        if (typeof console !== "undefined" && console.warn) console.warn("[wallet] 交易封存写入失败（配额）:", eW && eW.name);
+        for (var r = 0; r < written.length; r++) {
+          try {
+            if (oldVals[written[r]] === null) localStorage.removeItem(written[r]);
+            else localStorage.setItem(written[r], oldVals[written[r]]);
+          } catch (eR) {}
+        }
+        return { ok: false, added: 0 };
       }
     }
-    for (var w in writes) {
-      try { localStorage.setItem(w, writes[w]); }
-      catch (eW) { if (typeof console !== "undefined" && console.warn) console.warn("[wallet] 交易封存写入失败（配额）:", eW && eW.name); }
-    }
-    return added;
+    return { ok: true, added: added };
   }
   function _txnSealCount() {
     var n = 0;
@@ -218,18 +243,74 @@ window.CasinoCore = window.CasinoCore || {};
       added++;
     }
     if (o.entries.length > cap) {
-      /* P2（R26）：冷表滚动挤出的终态流水压成幂等封存指纹（不因容量治理丢失幂等证据） */
+      /* P2（R26/R27）：冷表滚动挤出的终态流水压成幂等封存指纹；
+         只有指纹全部成功持久化后，才允许删除冷表最老记录（写入失败则保留全部记录，宁可临时超限也不丢回执）。 */
       var evicted = o.entries.slice(0, o.entries.length - cap);
-      var sealed = 0;
-      try { sealed = _txnSealAdd(evicted, sealChunkMax); } catch (eSeal) {}
-      o.entries = o.entries.slice(-cap);
-      if (sealed) o.sealed = (o.sealed || 0) + sealed;
+      var sealRes = { ok: false, added: 0 };
+      try { sealRes = _txnSealAdd(evicted, sealChunkMax); } catch (eSeal) { sealRes = { ok: false, added: 0 }; }
+      if (sealRes && sealRes.ok === true) {
+        o.entries = o.entries.slice(-cap);
+        if (sealRes.added) o.sealed = (o.sealed || 0) + sealRes.added;
+      } else if (typeof console !== "undefined" && console.warn) {
+        console.warn("[wallet] 封存指纹写入失败，冷表暂不裁剪（保留全部记录）");
+      }
     }
     try { localStorage.setItem(COLD_KEY, JSON.stringify(o)); return added; }
     catch (e) {
       if (typeof console !== "undefined" && console.warn) console.warn("[wallet] legacy 冷表写入失败（配额），历史流水未归档:", e && e.name);
       return 0;
     }
+  }
+  /* P1（R27）：终态交易墓碑——被裁出热流水的终态交易 ID 在状态写入前登记；
+     崩溃后残留的 PENDING 独立键必须查墓碑，终态即视为残留证据清理，绝不重新导入为在途交易再退款。
+     墓碑在「PENDING 独立键确认删除 + 终态证据在冷表/封存中可查」后清理，平时只存活一个提交窗口。 */
+  var TOMB_KEY = "slot_txntomb";
+  function _tombLoad() {
+    try {
+      var o = JSON.parse(localStorage.getItem(TOMB_KEY));
+      if (o && typeof o === "object" && !Array.isArray(o)) return o;
+    } catch (e) {}
+    return {};
+  }
+  function _tombSave(map) {
+    try {
+      if (map && Object.keys(map).length) localStorage.setItem(TOMB_KEY, JSON.stringify(map));
+      else localStorage.removeItem(TOMB_KEY);
+    } catch (e) {}
+  }
+  /* P1（R27）：查询独立键对应的交易是否在冷表/封存中已是终态（返回状态串或 null） */
+  function _txnTerminalStored(id) {
+    var cold = _coldLoad().entries || [];
+    for (var i = cold.length - 1; i >= 0; i--) {
+      if (cold[i] && cold[i].id === id) {
+        return (cold[i].status && cold[i].status !== "PENDING") ? cold[i].status : null;
+      }
+    }
+    try {
+      var seal = _txnSealGet(_settleHash(id));
+      if (seal) return seal.status || "SETTLED";
+    } catch (e) {}
+    return null;
+  }
+  function _tombDurable(id) {
+    var cold = _coldLoad().entries || [];
+    for (var i = 0; i < cold.length; i++) {
+      if (cold[i] && cold[i].id === id) return true;
+    }
+    try { if (_txnSealGet(_settleHash(id))) return true; } catch (e) {}
+    return false;
+  }
+  function _tombPrune() {
+    var m = _tombLoad();
+    var dirty = false;
+    for (var id in m) {
+      if (!Object.prototype.hasOwnProperty.call(m, id)) continue;
+      var pendStill = null;
+      try { pendStill = localStorage.getItem(PKEY_P + encodeURIComponent(id)); } catch (e) {}
+      if (pendStill === null && _tombDurable(id)) { delete m[id]; dirty = true; }
+    }
+    if (dirty) _tombSave(m);
+    return m;
   }
   function _standaloneWinEvents() {
     var out = {};
@@ -1459,20 +1540,37 @@ window.CasinoCore = window.CasinoCore || {};
       /* P1（R13/R15）：IDB 镜像的在途 PENDING 交易并入 journal——单键 + 独立键都收
          （独立键抗并发覆盖/配额，是主恢复证据）。 */
       var _ids = {};
-      this.journal.forEach(function (t) { if (t && t.id) _ids[t.id] = 1; });
+      var _statById = {};
+      this.journal.forEach(function (t) { if (t && t.id) { _ids[t.id] = 1; _statById[t.id] = t.status; } });
       var _rawPend = Array.isArray(raw.pending) ? raw.pending : [];
       for (var _pi = 0; _pi < _rawPend.length; _pi++) {
         var _pt = _rawPend[_pi];
-        if (_pt && _pt.id && !_ids[_pt.id]) { this.journal.push(_pt); _ids[_pt.id] = 1; }
+        if (_pt && _pt.id && !_ids[_pt.id]) { this.journal.push(_pt); _ids[_pt.id] = 1; _statById[_pt.id] = _pt.status; }
       }
-      /* P2（R26）：单键状态中缺失的独立 PENDING 键 = 该笔提交晚于本快照（跨进程 localStorage
+      /* P2（R26/R27）：单键状态中缺失的独立 PENDING 键 = 该笔提交晚于本快照（跨进程 localStorage
          部分可见或崩溃窗口）。若快照余额正好等于该笔 before，则补扣 difference（before→after），
-         避免合并 PENDING 却不扣款导致后续下注/退款多出余额。链式多笔按 t 顺序逐笔对齐。 */
+         避免合并 PENDING 却不扣款导致后续下注/退款多出余额。链式多笔按 t 顺序逐笔对齐。
+         P1（R27）：合并前必须查终态墓碑——已被 settle/refund 且裁出热表的交易若残留旧 PENDING 键，
+         墓碑命中即清理该残留键，绝不重新导入为在途交易（否则 recover 会重复退款）。 */
+      var _tomb = _tombLoad();
       var _standPend = _standalonePending();
       var _pendFix = [];
       for (var _spi = 0; _spi < _standPend.length; _spi++) {
         var _spt = _standPend[_spi];
-        if (_spt && _spt.id && !_ids[_spt.id]) { this.journal.push(_spt); _ids[_spt.id] = 1; _pendFix.push(_spt); }
+        if (!_spt || !_spt.id) continue;
+        if (_ids[_spt.id]) {
+          /* 状态已列出该交易：若已是终态而独立键残留（崩溃窗口），直接自愈删除残留键 */
+          if (_statById[_spt.id] && _statById[_spt.id] !== "PENDING") {
+            try { localStorage.removeItem(PKEY_P + encodeURIComponent(_spt.id)); } catch (eR0) {}
+          }
+          continue;
+        }
+        if (_tomb[_spt.id] || _txnTerminalStored(_spt.id)) {
+          /* 墓碑命中（或冷表/封存已是终态）：残留 PENDING 键不得重新导入 */
+          try { localStorage.removeItem(PKEY_P + encodeURIComponent(_spt.id)); } catch (eR1) {}
+          continue;
+        }
+        this.journal.push(_spt); _ids[_spt.id] = 1; _statById[_spt.id] = _spt.status; _pendFix.push(_spt);
       }
       var _cred0 = Math.max(0, Math.floor(raw.credits));
       if (_pendFix.length) {
@@ -1508,14 +1606,22 @@ window.CasinoCore = window.CasinoCore || {};
                              : (localStorage.getItem("slot_jackpot") != null ? Math.max(0, Math.floor(loadNum("slot_jackpot", 0))) : null),
                    /* P1（R9）：世代随 legacy 状态持久化；无值时回退 IDB 镜像键 */
                    jpepoch: Math.max(0, Math.floor(raw.jpepoch != null ? raw.jpepoch : loadNum("slot_jp_epoch", 0))) };
+      try { _tombPrune(); } catch (ePrune) {}
     } else {
       this.journal = loadJournal();
       /* P1（R15）：无单键状态时同样从独立键收集在途交易与幂等记录 */
       var _ids0 = {};
       this.journal.forEach(function (t) { if (t && t.id) _ids0[t.id] = 1; });
+      var _tomb0 = _tombLoad();
       var _p0 = _standalonePending();
       for (var _mi = 0; _mi < _p0.length; _mi++) {
-        if (_p0[_mi] && _p0[_mi].id && !_ids0[_p0[_mi].id]) this.journal.push(_p0[_mi]);
+        if (!_p0[_mi] || !_p0[_mi].id) continue;
+        if (_ids0[_p0[_mi].id]) continue;
+        if (_tomb0[_p0[_mi].id] || _txnTerminalStored(_p0[_mi].id)) {
+          try { localStorage.removeItem(PKEY_P + encodeURIComponent(_p0[_mi].id)); } catch (eR2) {}
+          continue;
+        }
+        this.journal.push(_p0[_mi]);
       }
       this._st = { credits: Math.max(0, Math.floor(loadNum(this.creditsKey, 0))),
                    card: Math.max(0, Math.floor(loadNum(this.cardKey, 0))), journal: this.journal,
@@ -1584,6 +1690,19 @@ window.CasinoCore = window.CasinoCore || {};
          若先写 PENDING 独立键后写状态，另一标签页可能看到「新 PENDING 键 + 旧状态（余额未扣）」，
          _legacyEnsure 合并该 PENDING 时就会少扣一笔款（FI-66 并发偶发 9100/10）。
          状态本身已含完整 pending 数组与 journal，先落状态后落独立键时任何部分可见组合都自洽。 */
+      /* P1（R27）：终态墓碑先于单键状态写入——本提交裁出热表的终态交易 ID 登记墓碑，
+         崩溃发生在「状态已写、PENDING 独立键未删」时，下次启动 _legacyEnsure 查墓碑即可
+         识别残留 PENDING 键并清理，而不是重新导入为在途交易。 */
+      var _tombMap = _tombLoad();
+      var _tombChanged = false;
+      var _tombDropped = _tj.dropped || [];
+      for (var _tdi = 0; _tdi < _tombDropped.length; _tdi++) {
+        var _tdt = _tombDropped[_tdi];
+        if (_tdt && _tdt.id && _tdt.status && _tdt.status !== "PENDING") {
+          if (_tombMap[_tdt.id] !== _tdt.status) { _tombMap[_tdt.id] = _tdt.status; _tombChanged = true; }
+        }
+      }
+      if (_tombChanged) _put(TOMB_KEY, JSON.stringify(_tombMap));
       _put(STATE_KEY, JSON.stringify({ v: 2, credits: st.credits, card: st.card, journal: _trimJ, settlements: _hotSS, jackpot: st.jackpot, jpepoch: Math.max(0, Math.floor(st.jpepoch || 0)),
         pending: (function () { var p = []; for (var i = 0; i < _trimJ.length; i++) { var t = _trimJ[i]; if (t && t.status === "PENDING") p.push(t); } return p; })() }));
       var _movedArch = 0;
@@ -1639,6 +1758,12 @@ window.CasinoCore = window.CasinoCore || {};
           var _it = _arcArr[_si];
           if (!_it) continue;
           if (!_it.v) { _del(_it.k); continue; }
+          /* P2（R27）：写入前检查当前分块容量，满则先切新块（单块严格有界） */
+          if (Object.keys(_curMap).length >= _chunkMax) {
+            var _lastIdx = +_curKey.slice(SEALKEY_P.length) || 0;
+            _curKey = SEALKEY_P + (_lastIdx + 1);
+            _curMap = {};
+          }
           var _skeyArc = decodeURIComponent(_it.k.slice(ARCKEY_P.length));
           var _hArc = _settleHash(_skeyArc);
           if (!_curMap[_hArc]) {
@@ -1648,11 +1773,6 @@ window.CasinoCore = window.CasinoCore || {};
           _sealWrites[_curKey] = JSON.stringify(_curMap);
           _del(_it.k);
           _sealedNow++;
-          if (Object.keys(_curMap).length >= _chunkMax) {
-            var _lastIdx = +_curKey.slice(SEALKEY_P.length) || 0;
-            _curKey = SEALKEY_P + (_lastIdx + 1);
-            _curMap = {};
-          }
         }
         for (var _swk in _sealWrites) _put(_swk, _sealWrites[_swk]);
       }
@@ -1724,6 +1844,8 @@ window.CasinoCore = window.CasinoCore || {};
     /* P2（R22）：成功提交后再把裁掉的历史写入冷表（尽力而为，不反向影响资金提交）
        P2（R26）：archiveHistory 可临时覆盖冷表上限（_coldCapOverride），提交后复位。 */
     if (_tj.dropped && _tj.dropped.length) this._lastColdAdded = _coldAppend(_tj.dropped, this._coldCapOverride, this._txnSealChunkOverride);
+    /* P1（R27）：PENDING 独立键已删除且冷表/封存已持久化后，清理不再需要的终态墓碑 */
+    try { _tombPrune(); } catch (eTombPrune) {}
     this._coldCapOverride = null;
     this._arcCapOverride = null;
     this._sealChunkOverride = null;
@@ -1767,6 +1889,9 @@ window.CasinoCore = window.CasinoCore || {};
       return { id: id, status: seal.status || "SETTLED", game: seal.game || null,
                amount: (seal.amount != null ? seal.amount : 0), sealed: true };
     }
+    /* P1（R27）：崩溃窗口（状态已提交、冷表未写、残留 PENDING 键已清理）时墓碑仍提供终态识别 */
+    var tombSt = _tombLoad()[id];
+    if (tombSt) return { id: id, status: tombSt, game: null, amount: 0, tomb: true };
     return null;
   };
   Wallet.prototype._fresh = function (tx) {
@@ -2269,17 +2394,22 @@ window.CasinoCore = window.CasinoCore || {};
     }).catch(function () { return []; });
   };
 
-  /* P2（R24）：统计幂等事件精确回执（IDB winMarks 永久保存；legacy/无 IDB 时返回 false，
-     调用方据此保留 localStorage 压缩段，不丢弃精确幂等证据）。 */
+  /* P2（R24/R27）：统计幂等事件精确回执（IDB winMarks 永久保存）。
+     三态返回：found=已统计 / not_found=查询成功且不存在 / unavailable=查询失败无法判断。
+     调用方只有拿到 not_found 才能按新事件累计；unavailable 必须保留待处理事件、不 ack。 */
   Wallet.prototype.hasWinMark = function (id) {
     var self = this;
-    if (id == null) return Promise.resolve(false);
+    if (id == null) return Promise.resolve("not_found");
+    if (this.backend === "blocked") return Promise.resolve("unavailable");
     return this.ready.then(function () {
       if (self.backend === "idb" && self._store && self._store.hasWinMark) {
-        return self._store.hasWinMark(String(id)).catch(function () { return false; });
+        return self._store.hasWinMark(String(id)).then(function (r) {
+          return (r === "found" || r === "not_found") ? r : "unavailable";
+        });
       }
-      return false;
-    }).catch(function () { return false; });
+      /* legacy 后端无永久回执存储：查询语义为明确不存在（压缩段保留证据） */
+      return "not_found";
+    }).catch(function () { return "unavailable"; });
   };
 
   Wallet.prototype.putWinMark = function (id) {
@@ -2303,7 +2433,7 @@ window.CasinoCore = window.CasinoCore || {};
      fail-closed，绝不落入 legacy 分支造成双后端并行。返回结构与正常失败语义一致。 */
   (function installBlockedGuards() {
     var DENY = {
-      hasWinMark: function () { return false; },
+      hasWinMark: function () { return "unavailable"; },
       putWinMark: function () { return false; },
       putWinMarks: function () { return false; },
       roundSettlement: function () { return null; },

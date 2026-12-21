@@ -2234,6 +2234,269 @@ window.runFaultTests = async function () {
                        rep: rep80d && { ok: rep80d.ok, already: rep80d.already }, bal: bal1_80d, stats2: stats2_80d }));
   }
 
+  /* ================= FI-80f~h（R27）：PENDING 终态墓碑与崩溃恢复 ================= */
+
+  /* 辅助：模拟「新 STATE_KEY 已提交、旧 PENDING 独立键尚未删除」的崩溃窗口——
+     让删除该 PENDING 键的 removeItem 静默失效，提交其余步骤照常完成。 */
+  async function _crashCloseRoundKeepPend(w, ids, totalReturn, roundKey, pendKey) {
+    var origRem = Storage.prototype.removeItem;
+    Storage.prototype.removeItem = function (k) {
+      if (k === pendKey) return;
+      return origRem.call(this, k);
+    };
+    var r;
+    try { r = await w.closeRoundTx(ids, totalReturn, roundKey); }
+    finally { Storage.prototype.removeItem = origRem; }
+    return r;
+  }
+
+  /* FI-80f legacy：整局结算后旧 PENDING 独立键残留（崩溃窗口）→ 重启不得重新导入为在途交易退款 */
+  await reset();
+  {
+    _setupLegacy78(10000);
+    var w80f = await _openLegacy78();
+    var tx80f = await w80f.bet(100);                    /* 余额 9900 */
+    await _pushOutOfHot78(tx80f.id);
+    var pendKey80f = "slot_pend_" + encodeURIComponent(tx80f.id);
+    var cr80f = await _crashCloseRoundKeepPend(w80f, [tx80f.id], 150, "fi80f-r", pendKey80f);
+    var balCr80f = w80f.balance();                      /* 应为 10050 */
+    var pendStill80f = localStorage.getItem(pendKey80f) !== null;
+    var tomb80f = JSON.parse(localStorage.getItem("slot_txntomb") || "{}");
+    var w80f2 = await _openLegacy78();
+    var rec80f = await w80f2.recover({ game: "slot", minAgeMs: 0 });
+    var balRec80f = w80f2.balance();
+    var pendGone80f = localStorage.getItem(pendKey80f) === null;
+    var st80f = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    var pendInState80f = (st80f.journal || []).some(function (t) { return t && t.id === tx80f.id && t.status === "PENDING"; });
+    var byId80f = await w80f2.byId(tx80f.id);
+    t("FI-80f 崩溃窗口（STATE 已提交、PENDING 键未删）：重启不重复退款，余额保持 10050，残留键被清理",
+      cr80f && cr80f.ok === true && balCr80f === 10050 &&
+      pendStill80f === true && tomb80f[tx80f.id] === "SETTLED" &&
+      rec80f === 0 && balRec80f === 10050 && pendGone80f === true && pendInState80f === false &&
+      byId80f && byId80f.status === "SETTLED",
+      JSON.stringify({ cr: cr80f && { ok: cr80f.ok, bal: cr80f.balance }, balCr: balCr80f,
+                       pendStill: pendStill80f, tomb: tomb80f[tx80f.id],
+                       rec: rec80f, balRec: balRec80f, pendGone: pendGone80f,
+                       byId: byId80f && byId80f.status }));
+  }
+
+  /* FI-80g legacy：零返还整局结算 + stake 类交易（before==after）同样受墓碑保护 */
+  await reset();
+  {
+    _setupLegacy78(10000);
+    var w80g = await _openLegacy78();
+    var tx80g = await w80g.bet(100);                    /* 余额 9900 */
+    await _pushOutOfHot78(tx80g.id);
+    var pendKey80g = "slot_pend_" + encodeURIComponent(tx80g.id);
+    var cr80g = await _crashCloseRoundKeepPend(w80g, [tx80g.id], 0, "fi80g-r0", pendKey80g);
+    var balCr80g = w80g.balance();                      /* 零返还仍为 9900 */
+    var w80g2 = await _openLegacy78();
+    var rec80g = await w80g2.recover({ game: "slot", minAgeMs: 0 });
+    var balRec80g = w80g2.balance();
+    var pendGone80g = localStorage.getItem(pendKey80g) === null;
+
+    _setupLegacy78(10000);
+    var w80gS = await _openLegacy78();
+    var stx80g = await w80gS.stake(100);                /* 21 点 stake：before==after==10000 */
+    await _pushOutOfHot78(stx80g.id);
+    var pendKey80gS = "slot_pend_" + encodeURIComponent(stx80g.id);
+    var cr80gS = await _crashCloseRoundKeepPend(w80gS, [stx80g.id], 150, "fi80g-r1", pendKey80gS);
+    var balCr80gS = w80gS.balance();                    /* 10150 */
+    var w80gS2 = await _openLegacy78();
+    var rec80gS = await w80gS2.recover({ game: "slot", minAgeMs: 0 });
+    var balRec80gS = w80gS2.balance();
+    var pendGone80gS = localStorage.getItem(pendKey80gS) === null;
+    t("FI-80g 零返还整局结算与 stake 交易崩溃恢复：均不重复退款（9900 / 10150），残留键被清理",
+      cr80g && cr80g.ok === true && balCr80g === 9900 &&
+      rec80g === 0 && balRec80g === 9900 && pendGone80g === true &&
+      cr80gS && cr80gS.ok === true && balCr80gS === 10150 &&
+      rec80gS === 0 && balRec80gS === 10150 && pendGone80gS === true,
+      JSON.stringify({ zero: { cr: balCr80g, rec: rec80g, bal: balRec80g, gone: pendGone80g },
+                       stake: { cr: balCr80gS, rec: rec80gS, bal: balRec80gS, gone: pendGone80gS } }));
+  }
+
+  /* FI-80h legacy：崩溃残留键反复出现 + 反复刷新恢复，余额与恢复次数始终不变 */
+  await reset();
+  {
+    _setupLegacy78(10000);
+    var w80h = await _openLegacy78();
+    var tx80h = await w80h.bet(100);
+    await _pushOutOfHot78(tx80h.id);
+    var pendKey80h = "slot_pend_" + encodeURIComponent(tx80h.id);
+    var cr80h = await _crashCloseRoundKeepPend(w80h, [tx80h.id], 150, "fi80h-r", pendKey80h);
+    var stalePend80h = localStorage.getItem(pendKey80h);
+    var bals80h = [], recs80h = [], gone80h = [];
+    for (var r80h = 0; r80h < 5; r80h++) {
+      localStorage.setItem(pendKey80h, stalePend80h);   /* 残留副本再次出现 */
+      var wh = await _openLegacy78();
+      var recount = await wh.recover({ game: "slot", minAgeMs: 0 });
+      bals80h.push(wh.balance());
+      recs80h.push(recount);
+      gone80h.push(localStorage.getItem(pendKey80h) === null);
+    }
+    t("FI-80h 恢复过程中反复刷新 5 轮：每轮 recover=0、余额恒为 10050、残留键均被清理",
+      cr80h && cr80h.ok === true && w80h.balance() === 10050 &&
+      bals80h.every(function (b) { return b === 10050; }) &&
+      recs80h.every(function (r) { return r === 0; }) &&
+      gone80h.every(function (g) { return g === true; }),
+      JSON.stringify({ bal: bals80h, rec: recs80h, gone: gone80h }));
+  }
+
+  /* ================= FI-81（R27）：封存分块健壮性 / 配额故障 / 归档排序 ================= */
+
+  /* FI-81a legacy：逐条增量提交 >1000 条交易封存，每个分块始终不超过配置上限 */
+  await reset();
+  {
+    _setupLegacy78(100000);
+    var w81a = await _openLegacy78();
+    var ns81a = { ok: true, iters: 0 };
+    for (var it81a = 0; it81a < 5; it81a++) {
+      var st81a = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+      for (var j81a = 0; j81a < 260; j81a++) {
+        st81a.journal.push({ id: "f81a-" + it81a + "-" + j81a, game: "slot", type: "SETTLE", amount: 1,
+                             before: 0, after: 0, status: "SETTLED", t: 100000 + it81a * 1000 + j81a });
+      }
+      localStorage.setItem("slot_wallet_state", JSON.stringify(st81a));
+      var ar81a = await w81a.archiveHistory({ coldCap: 10, txnSealChunkMax: 40 });
+      if (!ar81a || ar81a.ok !== true) ns81a.ok = false;
+      ns81a.iters++;
+    }
+    var chunkKeys81a = [];
+    for (var k81a in localStorage) if (k81a.indexOf("slot_txnseal_") === 0) chunkKeys81a.push(k81a);
+    var maxChunk81a = 0, totalSealed81a = 0, emptyChunk81a = false;
+    chunkKeys81a.forEach(function (k) {
+      var m = null;
+      try { m = JSON.parse(localStorage.getItem(k)); } catch (e) {}
+      var n = m && typeof m === "object" ? Object.keys(m).length : 0;
+      if (!n) emptyChunk81a = true;
+      if (n > maxChunk81a) maxChunk81a = n;
+      totalSealed81a += n;
+    });
+    var stats81a = await w81a.archiveStats();
+    var cold81a = JSON.parse(localStorage.getItem("slot_wallet_cold") || "{}");
+    t("FI-81a 增量封存 1090+ 条：每个 slot_txnseal_ 分块 ≤ 40（含恰好 40 的块），无空块，统计一致",
+      ns81a.ok === true && totalSealed81a >= 1000 && maxChunk81a === 40 && emptyChunk81a === false &&
+      chunkKeys81a.length === Math.ceil(totalSealed81a / 40) &&
+      stats81a.txnSeals === totalSealed81a && stats81a.logArchive === 10 &&
+      (cold81a.entries || []).length === 10,
+      JSON.stringify({ sealed: totalSealed81a, max: maxChunk81a, chunks: chunkKeys81a.length,
+                       empty: emptyChunk81a, stats: stats81a }));
+  }
+
+  /* FI-81b legacy：封存键写入失败（冷表键仍可写）→ 冷表不得裁剪，旧交易仍可查询；恢复后再封存 */
+  await reset();
+  {
+    _setupLegacy78(20000);
+    var w81b = await _openLegacy78();
+    var tx81b = await w81b.bet(100);
+    await w81b.settleTx(tx81b, 150);                    /* 余额 20050 */
+    await _pushOutOfHot78(tx81b.id);
+    var origSet81b = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k).indexOf("slot_txnseal_") === 0) throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      return origSet81b.call(this, k, v);
+    };
+    var ar81b;
+    try { ar81b = await w81b.archiveHistory({ coldCap: 5, txnSealChunkMax: 10 }); }
+    finally { Storage.prototype.setItem = origSet81b; }
+    var cold81b = JSON.parse(localStorage.getItem("slot_wallet_cold") || "{}");
+    var sealKeys81b = 0;
+    for (var k81b in localStorage) if (k81b.indexOf("slot_txnseal_") === 0) sealKeys81b++;
+    var byId81b = await w81b.byId(tx81b.id);
+    var repR81b = await w81b.refundTx({ id: tx81b.id });
+    var bal81b = w81b.balance();
+    var st81b = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    for (var j81b = 0; j81b < 20; j81b++) {
+      st81b.journal.push({ id: "f81b-fill-" + j81b, game: "slot", type: "SETTLE", amount: 1,
+                           before: 0, after: 0, status: "SETTLED", t: 200000 + j81b });
+    }
+    localStorage.setItem("slot_wallet_state", JSON.stringify(st81b));
+    var ar2_81b = await w81b.archiveHistory({ coldCap: 5, txnSealChunkMax: 40 });
+    var cold2_81b = JSON.parse(localStorage.getItem("slot_wallet_cold") || "{}");
+    var byId2_81b = await w81b.byId(tx81b.id);
+    var repR2_81b = await w81b.refundTx({ id: tx81b.id });
+    t("FI-81b 封存写入失败：冷表保留全部记录（>5）不裁剪，旧交易仍可查且重放 settled；恢复后重试成功并裁剪到 5",
+      ar81b && ar81b.ok === true && sealKeys81b === 0 &&
+      (cold81b.entries || []).length > 5 &&
+      byId81b && byId81b.status === "SETTLED" && !byId81b.sealed &&
+      repR81b && repR81b.ok === false && repR81b.already === "settled" &&
+      ar2_81b && ar2_81b.ok === true && (cold2_81b.entries || []).length === 5 &&
+      byId2_81b && byId2_81b.status === "SETTLED" && byId2_81b.sealed === true &&
+      repR2_81b && repR2_81b.ok === false && repR2_81b.already === "settled" &&
+      bal81b === 20050,
+      JSON.stringify({ ar: ar81b && { ok: ar81b.ok }, cold1: (cold81b.entries || []).length, sealKeys: sealKeys81b,
+                       byId: byId81b && { st: byId81b.status, sealed: byId81b.sealed },
+                       cold2: (cold2_81b.entries || []).length,
+                       byId2: byId2_81b && { st: byId2_81b.status, sealed: byId2_81b.sealed },
+                       rep2: repR2_81b && { ok: repR2_81b.ok, already: repR2_81b.already }, bal: bal81b }));
+  }
+
+  /* FI-81c legacy：结算封存分块增量写入，单块严格 ≤ sealChunkMax，封存后仍可查且重放 no-op */
+  await reset();
+  {
+    _setupLegacy78(100000);
+    var w81c = await _openLegacy78();
+    var okLoop81c = true;
+    for (var i81c = 0; i81c < 260; i81c++) {
+      w81c._sealChunkOverride = 5;
+      w81c._arcCapOverride = 4;
+      var r81c = await w81c.adjustOnceTx("fi81c-" + i81c, 1, "ADJ");
+      if (!r81c || r81c.ok !== true) okLoop81c = false;
+    }
+    var chunkKeys81c = [];
+    for (var k81c in localStorage) if (k81c.indexOf("slot_settleseal_") === 0) chunkKeys81c.push(k81c);
+    var maxChunk81c = 0, total81c = 0, empty81c = false;
+    chunkKeys81c.forEach(function (k) {
+      var m = null;
+      try { m = JSON.parse(localStorage.getItem(k)); } catch (e) {}
+      var n = m && typeof m === "object" ? Object.keys(m).length : 0;
+      if (!n) empty81c = true;
+      if (n > maxChunk81c) maxChunk81c = n;
+      total81c += n;
+    });
+    var stats81c = await w81c.archiveStats();
+    var g0_81c = await w81c.roundSettlement("fi81c-0");
+    var rep81c = await w81c.adjustOnceTx("fi81c-0", 1, "ADJ");
+    var bal81c = w81c.balance();
+    t("FI-81c 结算封存增量写入：56 条压入分块（每块 ≤5、无空块），归档键 4；封存键可查且重放 settled",
+      okLoop81c && total81c === 56 && maxChunk81c <= 5 && maxChunk81c > 0 && empty81c === false &&
+      chunkKeys81c.length === Math.ceil(total81c / 5) &&
+      stats81c.settlementsArchive === 4 && stats81c.settlementSeals === 56 &&
+      g0_81c && g0_81c.sealed === true &&
+      rep81c && rep81c.ok === false && rep81c.already === "settled" && bal81c === 100260,
+      JSON.stringify({ total: total81c, max: maxChunk81c, chunks: chunkKeys81c.length,
+                       stats: stats81c, g0: g0_81c && { sealed: g0_81c.sealed },
+                       rep: rep81c && { ok: rep81c.ok, already: rep81c.already }, bal: bal81c }));
+  }
+
+  /* FI-82 IDB：归档 settlements 分页按时间 t 排序（主键字典序与时间序相反） */
+  await reset();
+  {
+    var w82 = new CC.Wallet("slot"); await w82.ready;
+    await w82.setTo(10000, "TOPUP");
+    await w82.adjustOnce("z-first", 1, "ADJ");
+    await new Promise(function (r) { setTimeout(r, 8); });
+    await w82.adjustOnce("m-second", 1, "ADJ");
+    await new Promise(function (r) { setTimeout(r, 8); });
+    await w82.adjustOnce("a-third", 1, "ADJ");
+    var st82 = await CC.IdbStore.open();
+    var ar82 = await st82.archiveHistory({ settleBefore: Date.now() + 100000 });
+    var all82 = await w82.listArchivedSettlements(0);
+    var list2_82 = await w82.listArchivedSettlements(2);
+    var keysAll82 = all82.map(function (x) { return x.skey; });
+    var keys2_82 = list2_82.map(function (x) { return x.skey; });
+    var tAsc82 = all82.length === 3 &&
+      (+all82[0].rec.t < +all82[1].rec.t) && (+all82[1].rec.t < +all82[2].rec.t);
+    t("FI-82 归档 settlements 按时间索引分页：全量升序 z-first→m-second→a-third，最近 2 条为 m-second、a-third",
+      ar82 && ar82.ok === true && ar82.settlementsArchived === 3 &&
+      all82.length === 3 && tAsc82 &&
+      keysAll82.join(",") === "slot|z-first,slot|m-second,slot|a-third" &&
+      list2_82.length === 2 &&
+      keys2_82.join(",") === "slot|m-second,slot|a-third",
+      JSON.stringify({ keysAll: keysAll82, keys2: keys2_82,
+                       ts: all82.map(function (x) { return x.rec && x.rec.t; }) }));
+  }
+
   unpatchAll();
 
   var dom = document.getElementById("out");

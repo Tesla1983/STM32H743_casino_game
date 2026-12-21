@@ -2795,17 +2795,31 @@
         }
       } catch(e){}
       var _seenMark = false;
+      var _markState = "not_found";
       if (eventId) {
         _seenMark = Object.prototype.hasOwnProperty.call(winLedger.marks, eventId) || _winMarkArchived(eventId);
-        /* P2（R24）：最老压缩段被淘汰后，IDB winMarks 永久回执仍能精确判重 */
+        /* P2（R24/R27）：最老压缩段被淘汰后，IDB winMarks 永久回执仍能精确判重。
+           三态语义：found=已统计 / not_found=确实不存在 / unavailable=查询失败无法判断。 */
         if (!_seenMark) {
-          try { _seenMark = await wallet.hasWinMark(eventId); } catch(eH){ _seenMark = false; }
+          var _mk = "unavailable";
+          try { _mk = await wallet.hasWinMark(eventId); } catch(eH){ _mk = "unavailable"; }
+          if (_mk === "found") _seenMark = true;
+          else if (_mk === "not_found") _mk = "not_found";
+          else _mk = "unavailable";
+          _markState = _mk;
+        } else {
+          _markState = "found";
         }
       }
       if (_seenMark){
         statWon = winLedger.won; statMaxWin = winLedger.maxwin;
         lsSave(LS_MAXWIN, statMaxWin); lsSave(LS_WON, statWon);
         return true;   /* 已计入（热 marks / 压缩段 / IDB 永久回执）：幂等成功，不重复累计 */
+      }
+      if (eventId && _markState === "unavailable") {
+        /* fail-closed：无法确认是否已统计时既不累计也不 ack，保留待处理事件等待重试 */
+        if (typeof console !== "undefined" && console.warn) console.warn("[slot] 中奖永久回执查询不可用，暂缓统计:", eventId);
+        return false;
       }
       var prevWon = winLedger.won, prevMax = winLedger.maxwin;
       var next = { won: winLedger.won + amount, maxwin: Math.max(winLedger.maxwin, amount),

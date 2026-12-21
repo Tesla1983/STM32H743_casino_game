@@ -38,7 +38,7 @@ window.CasinoCore = window.CasinoCore || {};
   "use strict";
 
   var DB_NAME = "casino_wallet";
-  var DB_VER = 8;
+  var DB_VER = 9;
   var LOG_CAP = 200;
   /* P2（R26）：冷表容量上限——logArchive/txnsArchive 滚动保留最近 N 条；
      settlementsArchive 超限后最老记录压成 128-bit 封存指纹（幂等证据永续、体积可控）。 */
@@ -137,6 +137,14 @@ window.CasinoCore = window.CasinoCore || {};
         if (!db.objectStoreNames.contains("settlementSeals")) db.createObjectStore("settlementSeals");
         /* P2（R26）：终态交易冷表超限后的幂等封存（哈希 → 极简元数据，专区独立避免与结算键混淆） */
         if (!db.objectStoreNames.contains("txnSeals")) db.createObjectStore("txnSeals");
+        /* P2（R27）：settlementsArchive 按时间索引——最近 N 条按 t 排序而非主键字典序 */
+        try {
+          var _vt = req.transaction;
+          if (_vt) {
+            var _sa = _vt.objectStore("settlementsArchive");
+            if (_sa && !_sa.indexNames.contains("t")) _sa.createIndex("t", "t");
+          }
+        } catch (eSIdx) {}
       };
       req.onsuccess = function () {
         var db = req.result;
@@ -709,14 +717,22 @@ window.CasinoCore = window.CasinoCore || {};
     });
   };
 
-  /* P2（R24）：统计事件精确回执（永久，不按窗口淘汰） */
+  /* P2（R24/R27）：统计事件精确回执（永久，不按窗口淘汰）。
+     三态返回：found / not_found / unavailable（读取失败无法判断，绝不误报 not_found） */
   Store.prototype.hasWinMark = function (id) {
     var self = this;
     return new Promise(function (resolve) {
-      if (id == null) { resolve(false); return; }
-      var tx = self.db.transaction(["winMarks"], "readonly");
-      tx.objectStore("winMarks").get(id).onsuccess = function (e) { resolve(e.target.result !== undefined); };
-      tx.onerror = function () { resolve(false); };
+      if (id == null) { resolve("not_found"); return; }
+      var done = false;
+      function fin(v) { if (!done) { done = true; resolve(v); } }
+      try {
+        var tx = self.db.transaction(["winMarks"], "readonly");
+        var req = tx.objectStore("winMarks").get(String(id));
+        req.onsuccess = function (e) { fin(e.target.result !== undefined ? "found" : "not_found"); };
+        req.onerror = function () { fin("unavailable"); };
+        tx.onerror = function () { fin("unavailable"); };
+        tx.onabort = function () { fin("unavailable"); };
+      } catch (e) { fin("unavailable"); }
     });
   };
 
@@ -919,14 +935,17 @@ window.CasinoCore = window.CasinoCore || {};
     });
   };
 
-  /* P2（R25）：归档 settlements 读取——游标反向分页（不整表 getAll），返回 {skey, rec} 列表 */
+  /* P2（R25/R27）：归档 settlements 读取——按时间索引 t 反向游标分页（不整表 getAll），
+     返回按时间升序的 {skey, rec} 列表（最近 N 条真正是时间最新的 N 条，与主键字典序无关） */
   Store.prototype.listArchivedSettlements = function (limit) {
     var self = this;
     var lim = (limit && +limit > 0) ? Math.floor(+limit) : 0;
     return new Promise(function (resolve) {
       var out = [];
       var tx = self.db.transaction(["settlementsArchive"], "readonly");
-      var req = tx.objectStore("settlementsArchive").openCursor(null, "prev");
+      var store = tx.objectStore("settlementsArchive");
+      var src = (store.indexNames && store.indexNames.contains("t")) ? store.index("t") : store;
+      var req = src.openCursor(null, "prev");
       req.onsuccess = function (ev) {
         var cur = ev.target.result;
         if (!cur || (lim && out.length >= lim)) { resolve(out.reverse()); return; }

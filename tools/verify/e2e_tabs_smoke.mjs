@@ -1183,6 +1183,35 @@ try {
     fi77d && fi77d.wonBefore === 3005 && fi77d.r0 === true && fi77d.wonAfter === 3005,
     JSON.stringify(fi77d));
 
+  /* FI-81d（R27）：永久中奖回执查询失败（unavailable）时 fail-closed——不累计、不写 mark、返回 false */
+  log("FI-81d");
+  const fi81d = await page.evaluate(`(async function(){
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    var triFound = await w.hasWinMark("ev0");
+    var triNone = await w.hasWinMark("no-such-ev-81d");
+    var wonBefore = JSON.parse(localStorage.getItem("slot_winledger") || "{}").won;
+    var WP = CasinoCore.Wallet.prototype;
+    var origHas = WP.hasWinMark;
+    WP.hasWinMark = function () { return Promise.resolve("unavailable"); };
+    var rFail;
+    try { rFail = await window.__applyWinStats(500, "ev0"); }
+    finally { WP.hasWinMark = origHas; }
+    var ledAfterFail = JSON.parse(localStorage.getItem("slot_winledger") || "{}");
+    var rOk = await window.__applyWinStats(500, "ev0");
+    var ledAfterOk = JSON.parse(localStorage.getItem("slot_winledger") || "{}");
+    return { triFound: triFound, triNone: triNone, wonBefore: wonBefore,
+             rFail: rFail, wonAfterFail: ledAfterFail.won,
+             hasEv0AfterFail: !!(ledAfterFail.marks && ledAfterFail.marks.ev0),
+             rOk: rOk, wonAfterOk: ledAfterOk.won,
+             hasEv0AfterOk: !!(ledAfterOk.marks && ledAfterOk.marks.ev0) };
+  })()`);
+  t("FI-81d winMarks 三态：found/not_found 准确；查询 unavailable 时 applyWinStats 返回 false、不累计、不写 mark",
+    fi81d && fi81d.triFound === "found" && fi81d.triNone === "not_found" &&
+    fi81d.wonBefore === 3005 && fi81d.rFail === false &&
+    fi81d.wonAfterFail === 3005 && fi81d.hasEv0AfterFail === false &&
+    fi81d.rOk === true && fi81d.wonAfterOk === 3005 && fi81d.hasEv0AfterOk === false,
+    JSON.stringify(fi81d));
+
   /* FI-24：__jackpot.payout 认领失败（epoch_stale）时不得通过 adjust 派发整池 */
   log("FI-24");
   await page.send("Page.navigate", { url: SLOT });
