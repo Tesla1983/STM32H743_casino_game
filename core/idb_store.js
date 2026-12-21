@@ -38,7 +38,7 @@ window.CasinoCore = window.CasinoCore || {};
   "use strict";
 
   var DB_NAME = "casino_wallet";
-  var DB_VER = 5;
+  var DB_VER = 6;
   var LOG_CAP = 200;
 
   /* P1-1：交易 ID 与游戏随机性明确分离——优先 crypto 128bit；
@@ -105,6 +105,8 @@ window.CasinoCore = window.CasinoCore || {};
         /* P2（R22）：容量分层冷表——历史已结算流水/终态交易迁出热表，PENDING 永不归档 */
         if (!db.objectStoreNames.contains("logArchive")) db.createObjectStore("logArchive", { autoIncrement: true });
         if (!db.objectStoreNames.contains("txnsArchive")) db.createObjectStore("txnsArchive", { keyPath: "id" });
+        /* P2（R24）：统计幂等事件回执的永久精确存储（localStorage 热 marks 只是缓存） */
+        if (!db.objectStoreNames.contains("winMarks")) db.createObjectStore("winMarks");
       };
       req.onsuccess = function () {
         var db = req.result;
@@ -498,18 +500,45 @@ window.CasinoCore = window.CasinoCore || {};
     });
   };
 
-  /* 读取冷表历史流水（按归档顺序，返回最近 limit 条；limit 缺省全部） */
+  /* 读取冷表历史流水（游标从末尾反向读取最近 limit 条，再恢复为升序；不整表 getAll） */
   Store.prototype.listArchivedLog = function (limit) {
     var self = this;
+    var lim = (limit && +limit > 0) ? Math.floor(+limit) : 0;
     return new Promise(function (resolve) {
       var tx = self.db.transaction(["logArchive"], "readonly");
       var out = [];
-      tx.objectStore("logArchive").getAll().onsuccess = function (e) {
-        out = e.target.result || [];
-        if (limit && out.length > limit) out = out.slice(-limit);
-        resolve(out);
+      var req = tx.objectStore("logArchive").openCursor(null, "prev");
+      req.onsuccess = function (ev) {
+        var cur = ev.target.result;
+        if (!cur || (lim && out.length >= lim)) { resolve(out.reverse()); return; }
+        out.push(cur.value);
+        cur.continue();
       };
-      tx.onerror = function () { resolve([]); };
+      tx.onerror = function () { resolve(out.reverse()); };
+    });
+  };
+
+  /* P2（R24）：统计事件精确回执（永久，不按窗口淘汰） */
+  Store.prototype.hasWinMark = function (id) {
+    var self = this;
+    return new Promise(function (resolve) {
+      if (id == null) { resolve(false); return; }
+      var tx = self.db.transaction(["winMarks"], "readonly");
+      tx.objectStore("winMarks").get(id).onsuccess = function (e) { resolve(e.target.result !== undefined); };
+      tx.onerror = function () { resolve(false); };
+    });
+  };
+
+  Store.prototype.putWinMarks = function (ids) {
+    var self = this;
+    ids = ids || [];
+    return new Promise(function (resolve) {
+      if (!ids.length) { resolve(true); return; }
+      var tx = self.db.transaction(["winMarks"], "readwrite");
+      var st = tx.objectStore("winMarks");
+      ids.forEach(function (id) { if (id != null) st.put(1, String(id)); });
+      tx.oncomplete = function () { resolve(true); };
+      tx.onerror = tx.onabort = function () { resolve(false); };
     });
   };
 
@@ -1324,7 +1353,7 @@ window.CasinoCore = window.CasinoCore || {};
   Store.prototype.clearAll = function () {
     var self = this;
     return new Promise(function (resolve, reject) {
-      var tx = self.db.transaction(["accounts", "txns", "log", "rounds", "settlements", "winEvents", "logArchive", "txnsArchive"], "readwrite");
+      var tx = self.db.transaction(["accounts", "txns", "log", "rounds", "settlements", "winEvents", "logArchive", "txnsArchive", "winMarks"], "readwrite");
       tx.objectStore("accounts").clear();
       tx.objectStore("txns").clear();
       tx.objectStore("log").clear();
@@ -1333,6 +1362,7 @@ window.CasinoCore = window.CasinoCore || {};
       tx.objectStore("winEvents").clear();
       tx.objectStore("logArchive").clear();
       tx.objectStore("txnsArchive").clear();
+      tx.objectStore("winMarks").clear();
       tx.oncomplete = function () { resolve(true); };
       tx.onerror = function () { reject(tx.error || new Error("clear error")); };
     });

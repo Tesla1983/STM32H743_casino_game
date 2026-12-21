@@ -1889,6 +1889,97 @@ window.runFaultTests = async function () {
       JSON.stringify({ rf: rfPend76 && { ok: rfPend76.ok, bal: rfPend76.balance }, evBefore: evBefore76.length, evAfter: evAfter76.length, bal: w76b.balance() }));
   }
 
+  /* ================= FI-78（R24）：legacy 旧交易对象不能绕过归档终态 ================= */
+
+  function _setupLegacy78(credits) {
+    localStorage.clear();
+    localStorage.setItem("slot_wallet_state", JSON.stringify({
+      v: 2, credits: credits, card: 0, journal: [], settlements: {}, jackpot: JP_BASE, jpepoch: 1 }));
+    localStorage.setItem("slot_credits", String(credits));
+    localStorage.setItem("slot_seed_done", "1");
+  }
+  function _openLegacy78() {
+    var o = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("IDB down")); };
+    var w = new CC.Wallet("slot");
+    return w.ready.then(function () { CC.IdbStore.open = o; return w; });
+  }
+  async function _pushOutOfHot78(txId) {
+    var st = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    for (var i = 0; i < 260; i++) {
+      st.journal.push({ id: "f78-fill-" + i, game: "slot", type: "SETTLE", amount: 1,
+                        before: 0, after: 0, status: "SETTLED", t: 2000 + i });
+    }
+    localStorage.setItem("slot_wallet_state", JSON.stringify(st));
+    return st;
+  }
+
+  /* FI-78a A 已结算，B 持有旧 PENDING 对象，记录被挤出热表进冷表后 B 再结算/退款不得加钱 */
+  await reset();
+  {
+    _setupLegacy78(10000);
+    var w78a = await _openLegacy78();
+    var tx78a = await w78a.bet(1000);             /* PENDING，余额 9000 */
+    var w78b = await _openLegacy78();
+    var stale78a = await w78b.byId(tx78a.id);
+    var s78a = await w78a.settleTx(tx78a, 1500);  /* 余额 10500，终态 SETTLED */
+    await _pushOutOfHot78(tx78a.id);
+    var fill78a = await w78a.adjustTx(1, "FILL"); /* 触发裁剪 → 旧交易进入冷表，余额 10501 */
+    var cold78a = await w78a.listArchivedLog(1000);
+    var inCold78a = cold78a.some(function (x) { return x && x.id === tx78a.id; });
+    var balBefore78a = w78a.balance();
+    var staleStatus78a = stale78a && stale78a.status;
+    var againS78a = await w78b.settleTx(stale78a, 2000);
+    var againR78a = await w78b.refundTx(stale78a);
+    var balAfter78a = w78a.balance();
+    var byId78a = await w78b.byId(tx78a.id);
+    t("FI-78a 旧 PENDING 对象在归档后重复 settle/refund 均被拒（already=settled），余额保持 10501",
+      staleStatus78a === "PENDING" &&
+      s78a && s78a.ok === true && s78a.balance === 10500 &&
+      fill78a && fill78a.ok === true && inCold78a === true &&
+      againS78a && againS78a.ok === false && againS78a.already === "settled" &&
+      againR78a && againR78a.ok === false && againR78a.already === "settled" &&
+      balBefore78a === 10501 && balAfter78a === 10501,
+      JSON.stringify({ s: s78a && { ok: s78a.ok, bal: s78a.balance }, inCold: inCold78a,
+                       againS: againS78a, againR: againR78a, bal: balAfter78a }));
+    t("FI-78c byId 对已归档交易返回真实终态 SETTLED（冷表回退）",
+      byId78a && byId78a.id === tx78a.id && byId78a.status === "SETTLED",
+      JSON.stringify(byId78a && { id: byId78a.id, status: byId78a.status }));
+  }
+
+  /* FI-78b A 已退款，B 持有旧 PENDING 对象，归档后再次退款/结算不得加钱；完全未知对象按 missing 拒绝 */
+  await reset();
+  {
+    _setupLegacy78(10000);
+    var w78c = await _openLegacy78();
+    var tx78b = await w78c.bet(1000);             /* PENDING，余额 9000 */
+    var w78d = await _openLegacy78();
+    var stale78b = await w78d.byId(tx78b.id);
+    var r78b = await w78c.refundTx(tx78b);        /* 余额 10000，终态 REFUNDED */
+    await _pushOutOfHot78(tx78b.id);
+    var fill78b = await w78c.adjustTx(1, "FILL"); /* 触发归档，余额 10001 */
+    var balBefore78b = w78c.balance();
+    var staleStatus78b = stale78b && stale78b.status;
+    var againR78b = await w78d.refundTx(stale78b);
+    var againS78b = await w78d.settleTx(stale78b, 2000);
+    var ghost78 = { id: "ghost78", game: "slot", type: "BET", amount: 100, status: "PENDING", t: 1 };
+    var ghostS78 = await w78d.settleTx(ghost78, 500);
+    var balAfter78b = w78c.balance();
+    var byId78b = await w78d.byId(tx78b.id);
+    t("FI-78b 已退款旧对象重复 refund/settle 被拒（already=refunded）；未知旧对象返回 missing；余额保持 10001",
+      staleStatus78b === "PENDING" &&
+      r78b && r78b.ok === true && r78b.balance === 10000 &&
+      fill78b && fill78b.ok === true &&
+      againR78b && againR78b.ok === false && againR78b.already === "refunded" &&
+      againS78b && againS78b.ok === false && againS78b.already === "refunded" &&
+      ghostS78 && ghostS78.ok === false && ghostS78.already === "missing" &&
+      balBefore78b === 10001 && balAfter78b === 10001 &&
+      byId78b && byId78b.status === "REFUNDED",
+      JSON.stringify({ r: r78b && { ok: r78b.ok, bal: r78b.balance }, againR: againR78b,
+                       againS: againS78b, ghost: ghostS78, bal: balAfter78b,
+                       byId: byId78b && byId78b.status }));
+  }
+
   unpatchAll();
 
   var dom = document.getElementById("out");

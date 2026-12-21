@@ -1124,6 +1124,57 @@ try {
     fi77b.wonAfter === 802 && fi77b.qLen === 0,
     JSON.stringify(fi77b));
 
+  /* FI-77c（R24）：超过 2500 个事件后，最老压缩段被淘汰的 ID 仍由 IDB 永久回执精确判重 */
+  log("FI-77c");
+  const fi77c = await page.evaluate(`(async function(){
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    Object.keys(localStorage).filter(function(k){ return k.indexOf("slot_winledger_seg_") === 0; })
+      .forEach(function(k){ localStorage.removeItem(k); });
+    localStorage.removeItem("slot_winledger_seg_persisted");
+    var marks = {}, ids = [];
+    for (var i = 0; i < 3000; i++) { var id = "ev" + i; marks[id] = 1; ids.push(id); }
+    localStorage.setItem("slot_winledger", JSON.stringify({ won: 3000, maxwin: 1, marks: marks }));
+    var putOk = await w.putWinMarks(ids);
+    var cr = await window.__compactWinLedger();
+    var led0 = JSON.parse(localStorage.getItem("slot_winledger") || "{}");
+    var segKeys = Object.keys(localStorage).filter(function(k){ return k.indexOf("slot_winledger_seg_") === 0; });
+    var r0 = await window.__applyWinStats(500, "ev0");
+    var wonAfter0 = JSON.parse(localStorage.getItem("slot_winledger") || "{}").won;
+    var rSeg = await window.__applyWinStats(500, "ev1200");
+    var wonAfterSeg = JSON.parse(localStorage.getItem("slot_winledger") || "{}").won;
+    var rHot = await window.__applyWinStats(500, "ev2900");
+    var wonAfterHot = JSON.parse(localStorage.getItem("slot_winledger") || "{}").won;
+    var rNew = await window.__applyWinStats(5, "evNew77c");
+    var ledEnd = JSON.parse(localStorage.getItem("slot_winledger") || "{}");
+    return { putOk: putOk, cr: cr, segKeys: segKeys.length,
+             hot0: Object.keys(led0.marks || {}).length,
+             hasEv0Hot: !!(led0.marks && led0.marks.ev0),
+             r0: r0, wonAfter0: wonAfter0, rSeg: rSeg, wonAfterSeg: wonAfterSeg,
+             rHot: rHot, wonAfterHot: wonAfterHot, rNew: rNew,
+             wonEnd: ledEnd.won, hasNew: !!(ledEnd.marks && ledEnd.marks.evNew77c) };
+  })()`);
+  t("FI-77c 3000 事件压缩后淘汰最老段 500 条；重放被淘汰 ev0 仍幂等（won 保持 3000），新事件正常累计 3005",
+    fi77c && fi77c.putOk === true && fi77c.cr && fi77c.cr.ok === true &&
+    fi77c.cr.persisted === true && fi77c.cr.hot === 500 && fi77c.cr.archived === 2000 &&
+    fi77c.cr.dropped === 500 && fi77c.cr.segments === 4 && fi77c.segKeys === 4 &&
+    fi77c.hot0 === 500 && fi77c.hasEv0Hot === false &&
+    fi77c.r0 === true && fi77c.wonAfter0 === 3000 &&
+    fi77c.rSeg === true && fi77c.wonAfterSeg === 3000 &&
+    fi77c.rHot === true && fi77c.wonAfterHot === 3000 &&
+    fi77c.rNew === true && fi77c.wonEnd === 3005 && fi77c.hasNew === true,
+    JSON.stringify(fi77c));
+  await page.send("Page.reload", { ignoreCache: true });
+  await sleep(1700);
+  const fi77d = await page.evaluate(`(async function(){
+    var wonBefore = JSON.parse(localStorage.getItem("slot_winledger") || "{}").won;
+    var r0 = await window.__applyWinStats(500, "ev0");
+    var led = JSON.parse(localStorage.getItem("slot_winledger") || "{}");
+    return { wonBefore: wonBefore, r0: r0, wonAfter: led.won };
+  })()`);
+  t("FI-77d 刷新后被淘汰的 ev0 仍由 IDB 回执判重（won 保持 3005）",
+    fi77d && fi77d.wonBefore === 3005 && fi77d.r0 === true && fi77d.wonAfter === 3005,
+    JSON.stringify(fi77d));
+
   /* FI-24：__jackpot.payout 认领失败（epoch_stale）时不得通过 adjust 派发整池 */
   log("FI-24");
   await page.send("Page.navigate", { url: SLOT });

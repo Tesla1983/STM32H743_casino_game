@@ -1479,10 +1479,30 @@ window.CasinoCore = window.CasinoCore || {};
     }
     return null;
   };
+  /* P1（R24）：权威交易查询——热 journal → PENDING 独立键 → 冷表归档。
+     _fresh 绝不使用调用方传入的旧对象兜底（旧 PENDING 副本可能已结算/退款并归档）。 */
+  Wallet.prototype._lookupAny = function (id) {
+    if (id == null) return null;
+    this._legacyEnsure();
+    var hit = this._lookup(id);
+    if (hit) return hit;
+    try {
+      var rawP = localStorage.getItem(PKEY_P + encodeURIComponent(id));
+      if (rawP) {
+        var pt = JSON.parse(rawP);
+        if (pt && pt.id === id) return pt;
+      }
+    } catch (eP) {}
+    var cold = _coldLoad().entries || [];
+    for (var i = cold.length - 1; i >= 0; i--) {
+      if (cold[i] && cold[i].id === id) return cold[i];
+    }
+    return null;
+  };
   Wallet.prototype._fresh = function (tx) {
     if (!tx || !tx.id) return null;
     this._legacyEnsure();                  /* 内存态为准：不中途 _sync 丢弃未提交状态 */
-    return this._lookup(tx.id) || tx;
+    return this._lookupAny(tx.id);         /* 查不到返回 null → missing，拒绝重复派彩/退款 */
   };
 
   Wallet.prototype._legacyBet = function (amount) {
@@ -1514,7 +1534,7 @@ window.CasinoCore = window.CasinoCore || {};
 
   /* P2（R15）：legacy 结算核心（返回结果对象）；_legacySettle 保留余额返回值兼容旧调用 */
   Wallet.prototype._legacySettleResult = function (tx, payout) {
-    if (typeof tx === "string") { this._legacyEnsure(); tx = this._lookup(tx); }
+    if (typeof tx === "string") { tx = this._lookupAny(tx); }
     var cur = this._fresh(tx);
     if (cur && this.game && cur.game && cur.game !== this.game) {   /* P0-1：跨游戏拒绝 */
       if (tx) tx.status = cur.status;
@@ -1555,7 +1575,7 @@ window.CasinoCore = window.CasinoCore || {};
 
   /* P1（R18）：legacy 退款核心（结果对象）——页面据此确认是否真的退款/已退 */
   Wallet.prototype._legacyRefundResult = function (tx) {
-    if (typeof tx === "string") { this._legacyEnsure(); tx = this._lookup(tx); }
+    if (typeof tx === "string") { tx = this._lookupAny(tx); }
     var cur = this._fresh(tx);
     var tid = cur ? cur.id : idOf(tx);
     if (cur && this.game && cur.game && cur.game !== this.game) {   /* P0-1：跨游戏拒绝 */
@@ -1675,8 +1695,7 @@ window.CasinoCore = window.CasinoCore || {};
   };
 
   Wallet.prototype._legacyById = function (id) {
-    this._legacyEnsure();
-    return this._lookup(id);
+    return this._lookupAny(id);
   };
 
   Wallet.prototype._legacyAdjustResult = function (delta) {
@@ -1738,7 +1757,7 @@ window.CasinoCore = window.CasinoCore || {};
   /* P1-3（R5）：legacy 老虎机退款（含奖池回滚） */
   Wallet.prototype._legacySlotRefund = function (id) {
     var st = this._legacyEnsure();
-    var e = this._lookup(id);
+    var e = this._lookupAny(id);
     if (!e) return { ok: false, already: "missing", balance: st.credits };
     if (this.game && e.game && e.game !== this.game) return { ok: false, already: "wrong_game", balance: st.credits };
     if (e.status !== "PENDING") return { ok: false, already: e.status, balance: st.credits };
@@ -1778,7 +1797,7 @@ window.CasinoCore = window.CasinoCore || {};
     if (skey && st.settlements[skey] != null) {
       return { ok: false, already: "settled", balance: st.credits, settlement: st.settlements[skey] };
     }
-    var e = id ? this._lookup(id) : null;
+    var e = id ? this._lookupAny(id) : null;
     if (id) {
       if (!e) return { ok: false, already: "missing", balance: st.credits };
       if (this.game && e.game && e.game !== this.game) return { ok: false, already: "wrong_game", balance: st.credits };
@@ -1899,10 +1918,43 @@ window.CasinoCore = window.CasinoCore || {};
     }).catch(function () { return null; });
   };
 
+  /* P2（R24）：统计幂等事件精确回执（IDB winMarks 永久保存；legacy/无 IDB 时返回 false，
+     调用方据此保留 localStorage 压缩段，不丢弃精确幂等证据）。 */
+  Wallet.prototype.hasWinMark = function (id) {
+    var self = this;
+    if (id == null) return Promise.resolve(false);
+    return this.ready.then(function () {
+      if (self.backend === "idb" && self._store && self._store.hasWinMark) {
+        return self._store.hasWinMark(String(id)).catch(function () { return false; });
+      }
+      return false;
+    }).catch(function () { return false; });
+  };
+
+  Wallet.prototype.putWinMark = function (id) {
+    if (id == null) return Promise.resolve(false);
+    return this.putWinMarks([id]);
+  };
+
+  Wallet.prototype.putWinMarks = function (ids) {
+    var self = this;
+    ids = (ids || []).filter(function (x) { return x != null; }).map(function (x) { return String(x); });
+    if (!ids.length) return Promise.resolve(true);
+    return this.ready.then(function () {
+      if (self.backend === "idb" && self._store && self._store.putWinMarks) {
+        return self._store.putWinMarks(ids).catch(function () { return false; });
+      }
+      return false;
+    }).catch(function () { return false; });
+  };
+
   /* P1（R20）：backend === "blocked"（IDB 升级被旧标签页阻塞）时所有资金/账本操作
      fail-closed，绝不落入 legacy 分支造成双后端并行。返回结构与正常失败语义一致。 */
   (function installBlockedGuards() {
     var DENY = {
+      hasWinMark: function () { return false; },
+      putWinMark: function () { return false; },
+      putWinMarks: function () { return false; },
       roundSettlement: function () { return null; },
       recentSettled: function () { return []; },
       listWinEvents: function () { return []; },

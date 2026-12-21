@@ -2616,6 +2616,7 @@
        始终钉在热 marks 中，绝不归档/淘汰，保证重放幂等。 */
   var WIN_HOT_MAX = 500, WIN_SEG_SIZE = 500, WIN_SEG_MAX = 4;
   var WIN_SEG_PREFIX = "slot_winledger_seg_";
+  var WIN_SEG_PERSISTED_KEY = "slot_winledger_seg_persisted";
   function _winSegKeys(){
     var out = [];
     try {
@@ -2680,7 +2681,7 @@
     }
     var pinned = await _winPendingEventIds();
     try {
-      return await navigator.locks.request("casino_winledger", { mode: "exclusive" }, function(){
+      return await navigator.locks.request("casino_winledger", { mode: "exclusive" }, async function(){
         try {
           var raw = null;
           try { raw = JSON.parse(localStorage.getItem(LS_WINLEDGER)); } catch(e0){}
@@ -2708,8 +2709,32 @@
             if (!segs.length || segs[segs.length - 1].length >= segSize) segs.push([]);
             segs[segs.length - 1].push(toArchive[t]);
           }
+          /* P2（R24）：只有把精确回执持久化到 IDB winMarks 后，才允许淘汰最老段；
+             IDB 不可用/写入失败时保留全部段（localStorage 段不再丢证据）。 */
+          var wasPersisted = false;
+          try { wasPersisted = localStorage.getItem(WIN_SEG_PERSISTED_KEY) === "1"; } catch(eF){}
+          var persistIds = [];
+          if (wasPersisted) {
+            persistIds = toArchive.slice();
+          } else {
+            var seenP = {};
+            for (var ps0 = 0; ps0 < segs.length; ps0++){
+              for (var pi0 = 0; pi0 < segs[ps0].length; pi0++){
+                var pid = segs[ps0][pi0];
+                if (!seenP[pid]) { seenP[pid] = 1; persistIds.push(pid); }
+              }
+            }
+          }
+          var persisted = true;
+          if (persistIds.length) {
+            try { persisted = await wallet.putWinMarks(persistIds); }
+            catch(eP){ persisted = false; }
+            persisted = persisted === true;
+          }
           var dropped = 0;
-          while (segs.length > segMax){ var oldSeg = segs.shift(); dropped += oldSeg.length; }
+          if (persisted) {
+            while (segs.length > segMax){ var oldSeg = segs.shift(); dropped += oldSeg.length; }
+          }
           var touched = {};
           function setKey(key, val){
             if (!(key in touched)) { try { touched[key] = localStorage.getItem(key); } catch(eT){ touched[key] = null; } }
@@ -2719,6 +2744,7 @@
             for (var s = 0; s < segs.length; s++) setKey(WIN_SEG_PREFIX + s, JSON.stringify(segs[s]));
             var ledgerNext = { won: raw.won, maxwin: raw.maxwin, marks: hot };
             setKey(LS_WINLEDGER, JSON.stringify(ledgerNext));
+            setKey(WIN_SEG_PERSISTED_KEY, persisted ? "1" : "0");
             var keepSegKeys = {};
             for (var s2 = 0; s2 < segs.length; s2++) keepSegKeys[WIN_SEG_PREFIX + s2] = 1;
             _winSegKeys().forEach(function(sk2){
@@ -2742,7 +2768,8 @@
           }
           var archivedCount = 0;
           for (var ai = 0; ai < segs.length; ai++) archivedCount += segs[ai].length;
-          return { ok: true, hot: Object.keys(hot).length, archived: archivedCount, dropped: dropped, segments: segs.length };
+          return { ok: true, hot: Object.keys(hot).length, archived: archivedCount, dropped: dropped,
+                   segments: segs.length, persisted: persisted };
         } catch(e){
           return { ok: false, already: "error", hot: 0, archived: 0, dropped: 0, segments: 0 };
         }
@@ -2759,7 +2786,7 @@
   async function applyWinStats(amount, eventId){
     amount = Math.max(0, Math.floor(amount || 0));
     if (!(amount > 0)) return true;
-    function op(){
+    async function op(){
       try {
         var o = JSON.parse(localStorage.getItem(LS_WINLEDGER));
         if (o && typeof o.won === "number" && typeof o.maxwin === "number"){
@@ -2767,10 +2794,18 @@
           winLedger = o;
         }
       } catch(e){}
-      if (eventId && (Object.prototype.hasOwnProperty.call(winLedger.marks, eventId) || _winMarkArchived(eventId))){
+      var _seenMark = false;
+      if (eventId) {
+        _seenMark = Object.prototype.hasOwnProperty.call(winLedger.marks, eventId) || _winMarkArchived(eventId);
+        /* P2（R24）：最老压缩段被淘汰后，IDB winMarks 永久回执仍能精确判重 */
+        if (!_seenMark) {
+          try { _seenMark = await wallet.hasWinMark(eventId); } catch(eH){ _seenMark = false; }
+        }
+      }
+      if (_seenMark){
         statWon = winLedger.won; statMaxWin = winLedger.maxwin;
         lsSave(LS_MAXWIN, statMaxWin); lsSave(LS_WON, statWon);
-        return true;   /* 已计入（热 marks 或压缩段）：幂等成功，不重复累计 */
+        return true;   /* 已计入（热 marks / 压缩段 / IDB 永久回执）：幂等成功，不重复累计 */
       }
       var prevWon = winLedger.won, prevMax = winLedger.maxwin;
       var next = { won: winLedger.won + amount, maxwin: Math.max(winLedger.maxwin, amount),
@@ -2786,6 +2821,10 @@
       winLedger = next;
       statWon = winLedger.won; statMaxWin = winLedger.maxwin;
       lsSave(LS_MAXWIN, statMaxWin); lsSave(LS_WON, statWon);
+      /* 统计已成功落盘后再写永久回执；失败不阻断统计（热 mark 仍在，压缩时会重试持久化） */
+      if (eventId) {
+        try { await wallet.putWinMark(eventId); } catch(ePut){}
+      }
       return true;
     }
     /* P2（R18）：无可靠互斥时 fail-closed——返回 false 保留待统计事件，绝不退化为无锁读改写 */
