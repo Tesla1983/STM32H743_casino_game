@@ -259,6 +259,39 @@ try {
     s.credits === 50900 && s.bonus && s.bonus.pending === null && s.bonus.idx === 6,
     JSON.stringify({ credits: s.credits, bonus: s.bonus }));
 
+  /* FI-23（R10）：停位已存但未算结果时，若具备 Jackpot 资格，恢复必须按固定停位
+     重判并用观察池值认领——不能静默把 jp 清零。 */
+  log("FI-23 jp eligible");
+  const jpBonus = bonusP(9, null, 0, 0);
+  jpBonus.pending.pos = [0, 0, 0, 0, 0];   /* 任意固定停位 */
+  jpBonus.pending.jpEligible = true;
+  jpBonus.pending.jpSeen = 1250000;
+  await prepareReload(jpBonus, 50000);
+  s = await readState();
+  t("FI-23 免转恢复按资格重判 Jackpot（观察池值认领，账本校验）",
+    s.credits >= 50000 && s.bonus && s.bonus.pending === null && s.bonus.idx === 10,
+    JSON.stringify({ credits: s.credits, bonus: s.bonus }));
+
+  /* FI-24：__jackpot.payout 认领失败（epoch_stale）时不得通过 adjust 派发整池 */
+  log("FI-24");
+  await page.send("Page.navigate", { url: SLOT });
+  await sleep(1200);
+  const fi24 = await page.evaluate(`(async function(){
+    var st = await CasinoCore.IdbStore.open();
+    var proto = Object.getPrototypeOf(st);
+    var orig = proto.slotSettle;
+    proto.slotSettle = function () { return Promise.resolve({ ok:false, already:"epoch_stale",
+                                    balance:0, jackpot:1250000 }); };
+    try {
+      var before = Number(localStorage.getItem("slot_credits") || 0);
+      var paid = await window.__jackpot.payout();
+      var after = Number(localStorage.getItem("slot_credits") || 0);
+      return { paid: paid, before: before, after: after };
+    } finally { proto.slotSettle = orig; }
+  })()`);
+  t("FI-24c 调试认领失败不派奖（余额不变）",
+    fi24 && fi24.after === fi24.before && fi24.paid > 0, JSON.stringify(fi24));
+
 } catch (e) {
   t("RUNNER ERROR", false, e.message);
 } finally {

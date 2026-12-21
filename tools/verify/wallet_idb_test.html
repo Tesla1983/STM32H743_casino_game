@@ -440,11 +440,12 @@ window.runIdbTests = async function () {
   var sbA = await wS.slotBet(1000, { jpBase: 1250000, jpMax: 9999999, rate: 0.015 });
   /* A 认领时报的是含本注注入的当前池（页面 payoutJackpot 视图已被 slotBet 返回体刷新） */
   var paNow = pa + 15;
+  var oldEpB = (await wS.jackpotState()).jpepoch;   /* R10：A 认领前保存旧世代 */
   var claimA = await wS.slotSettle(sbA.txn.id, 100 + paNow, sbA.txn.id, { jpPay: paNow, jpBase: 1250000, expectedEpoch: sbA.txn.jpepoch });
   t("17-jp14 A 正常认领整池并重置", claimA && claimA.ok === true && claimA.jackpot === 1250000,
     JSON.stringify(claimA && { ok: claimA.ok, jp: claimA.jackpot, ep: claimA.jpepoch }));
-  var claimB = await wS.slotSettle(null, 100, "fb-old-b", { jpPay: pa, jpBase: 1250000 });   /* B 旧池值 */
-  t("17-jp15 B 携旧池值派发 → epoch_stale 拒绝（无双认领）",
+  var claimB = await wS.slotSettle(null, 100, "fb-old-b", { jpPay: pa, jpBase: 1250000, expectedEpoch: oldEpB });   /* R10：真实旧世代 */
+  t("17-jp15 B 携旧世代派发 → epoch_stale 拒绝（无双认领）",
     claimB && claimB.ok === false && claimB.already === "epoch_stale" && (await wS.jackpot()) === 1250000,
     JSON.stringify(claimB && { ok: claimB.ok, already: claimB.already }));
   var claimB2 = await wS.slotSettle(null, 100, "fb-old-b", { jpPay: 1250000, jpBase: 1250000, expectedEpoch: (await wS.jackpotState()).jpepoch });

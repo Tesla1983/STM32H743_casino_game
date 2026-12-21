@@ -117,10 +117,19 @@ window.CasinoCore = window.CasinoCore || {};
         obsRev(rev);
         return s.saveRoundCas(game, { closed: true, t: Date.now(), rev: rev }).then(function (r) {
           if (r && r.written === false) {
-            /* CAS stale：IDB 已有更高 rev 的记录（如另一页刚开的新牌局）——
-               低版本墓碑不得覆盖新局，本地镜像也一并清除（新局是权威）。 */
-            ldel(key);
-            return true;
+            /* P2（R10）：CAS stale（IDB 已有更高 rev 的新牌局）——重读 IDB 与镜像
+               按 rev 比较：镜像已是新牌局则**绝不删除**；IDB 为权威新版本时用
+               最新文档修复镜像，避免误删破坏双存储一致性。 */
+            return s.loadRound(game).then(function (cur) {
+              var curDoc = cur && cur.doc;
+              var m = null;
+              try { m = JSON.parse(lstr(key)); } catch (e2) {}
+              var mr = verOf(m), ir = verOf(curDoc);
+              if (m && !m.closed && mr >= ir) return true;   /* 镜像已是新牌局：保留 */
+              if (curDoc && ir > mr) lset(key, JSON.stringify(curDoc));   /* IDB 更新：修复镜像 */
+              else ldel(key);   /* 镜像是无用旧档/旧墓碑：清除 */
+              return true;
+            });
           }
           ldel(key);                       /* 墓碑已提交，删镜像才安全 */
           return true;

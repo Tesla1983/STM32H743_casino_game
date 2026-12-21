@@ -232,11 +232,12 @@ window.runFaultTests = async function () {
     await st8.setJackpot(1500000);
     var wB = new CC.Wallet("slot"); await wB.ready;   /* 同源同页模拟第二标签页（账本共享） */
     var bA = await wA.slotBet(1000, BETOPT);
+    var oldEpoch = (await wA.jackpotState()).jpepoch;   /* R10：A 认领前保存旧世代 */
     var pool = 1500015;                               /* A、B 各自视图（含 A 注入） */
     var a = await wA.slotSettle(bA.txn.id, 100 + pool, bA.txn.id, { jpPay: pool, jpBase: JP_BASE, expectedEpoch: bA.txn.jpepoch });
     t("FI-8a A 认领成功、池重置", a && a.ok === true && (await wA.jackpot()) === JP_BASE, "");
-    var b = await wB.slotSettle(null, 100, "fbB", { jpPay: pool, jpBase: JP_BASE });  /* B 携旧池值 */
-    t("FI-8b B 旧池值派发 → epoch_stale 拒绝、余额不变",
+    var b = await wB.slotSettle(null, 100, "fbB", { jpPay: pool, jpBase: JP_BASE, expectedEpoch: oldEpoch });  /* R10：真实旧世代 */
+    t("FI-8b B 携旧世代派发 → epoch_stale 拒绝、余额不变",
       b && b.ok === false && b.already === "epoch_stale" &&
       (await st8.balances()).credits === 100000 - 1000 + 100 + pool &&   /* A 已收 100+整池；B 拒绝未入账 */
       (await wB.jackpot()) === JP_BASE,
@@ -549,6 +550,67 @@ window.runFaultTests = async function () {
     t("FI-21c legacy 当前世代认领成功 + jpepoch 持久化",
       r3 && r3.ok === true && r3.jpepoch === epL + 1 && persisted.jpepoch === epL + 1,
       JSON.stringify({ ok: r3 && r3.ok, ep: r3 && r3.jpepoch, saved: persisted.jpepoch }));
+  }
+
+  /* ================= FI-22/24/26（R10） ================= */
+  /* FI-22 缺 jpepoch 的旧 PENDING 交易：即使 expectedEpoch/金额都正确，也禁止认领新奖池 */
+  await reset();
+  {
+    var w = new CC.Wallet("slot"); await w.ready;
+    await w.setTo(100000, "TOPUP");
+    var st = await CC.IdbStore.open();
+    await st.setJackpot(JP_BASE);
+    var b = await w.slotBet(1000, BETOPT);
+    /* 抹掉该交易的 jpepoch（模拟旧版本数据） */
+    var old = await w.byId(b.txn.id);
+    await new Promise(function (res) {
+      var tx = st.db.transaction(["txns"], "readwrite");
+      delete old.jpepoch;
+      tx.objectStore("txns").put(old).onsuccess = function () { res(); };
+    });
+    var ep = (await w.jackpotState()).jpepoch;
+    var bal0 = (await st.balances()).credits, jp0 = await w.jackpot();
+    var r = await w.slotSettle(b.txn.id, 100 + jp0, b.txn.id,
+              { jpPay: jp0, jpBase: JP_BASE, expectedEpoch: ep });   /* 世代/金额都对，唯独交易缺 jpepoch */
+    t("FI-22 缺 jpepoch 旧交易禁止认领（余额/奖池零变化、交易仍 PENDING）",
+      r && r.ok === false && r.already === "epoch_stale" &&
+      (await st.balances()).credits === bal0 && (await w.jackpot()) === jp0 &&
+      (await w.byId(b.txn.id)).status === "PENDING",
+      JSON.stringify({ already: r && r.already, bal: (await st.balances()).credits, jp: await w.jackpot() }));
+    /* 旧交易仍可正常退款（只退余额，不扣新池） */
+    var rf = await w.slotRefund(b.txn.id);
+    t("FI-22b 缺世代旧交易仍可退款（余额恢复、池不变）",
+      rf && rf.ok === true && (await w.jackpot()) === jp0,
+      JSON.stringify(rf && { ok: rf.ok, jp: rf.jackpot }));
+    /* legacy 同口径 */
+    var wl = new CC.Wallet("slot"); await wl.ready;
+    wl.backend = "legacy"; wl._st = null; wl._legacyEnsure();
+    wl._st.credits = 100000; wl._st.jackpot = JP_BASE; wl._st.jpepoch = 5;
+    var legEp = (await wl.jackpotState()).jpepoch;
+    var legTx = { id: "oldleg", game: "slot", type: "BET", amount: 1000, status: "PENDING", t: Date.now(), jpAdded: 0 };
+    wl._st.journal.push(legTx); wl._commitLegacy();
+    var lr = wl._legacySlotSettle("oldleg", 100 + JP_BASE, "oldleg",
+              { jpPay: JP_BASE, jpBase: JP_BASE, expectedEpoch: legEp });
+    t("FI-22c legacy 缺 jpepoch 旧交易禁止认领",
+      lr && lr.ok === false && lr.already === "epoch_stale", JSON.stringify(lr && lr.already));
+  }
+
+  /* FI-26 RoundStore.clear CAS stale：镜像已是新牌局时不得删除 */
+  await reset();
+  {
+    var RS = CC.RoundStore;
+    var st = await CC.IdbStore.open();
+    var newDoc = { v: 1, mark: "new-hand", rev: 999999 };
+    await st.saveRound("fi26:hand", newDoc);
+    localStorage.setItem("fi26:hand", JSON.stringify(newDoc));
+    var origCas = st.saveRoundCas;
+    st.saveRoundCas = function () { return Promise.resolve({ written: false, stale: true, curRev: 999999 }); };
+    await RS.clear("fi26:hand", "fi26:hand");
+    st.saveRoundCas = origCas;
+    var mirror = JSON.parse(localStorage.getItem("fi26:hand") || "null");
+    t("FI-26 clear CAS stale 不删新牌局镜像（双存储一致）",
+      mirror && mirror.mark === "new-hand", JSON.stringify(mirror));
+    await st.clearRound("fi26:hand"); localStorage.removeItem("fi26:hand");
   }
 
   unpatchAll();

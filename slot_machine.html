@@ -1493,14 +1493,19 @@
        win 已算出 → 直接走账本幂等入账（不重转）；win 未算出 → 归还该转次数重转。 */
     bonus = loadBonus();
     if (bonus){
-      /* P1-C（R8）：在途转已有停位（SPINNING 后崩溃）——按停位**固定结果**继续计算，
-         不重抽（同一转序号只产生一个最终结果）。JACKPOT 部分仅在 pending 已记录时计入
-         （复合概率极低；普通派彩正确性不受影响）。 */
+      /* P1-C（R8）/P1（R10）：在途转已有停位（SPINNING 后崩溃）——按停位**固定结果**继续计算，
+         不重抽。Jackpot 资格按同一停位重判：pending 已固定观察池值/世代，若具备资格则
+         用观察值作为 jpPay 向账本认领（账本校验世代与当前池值）；资格无法证明时按 0
+         处理但**不清零已固定的池值证据**（jpSeen 保留在存档，供人工核对）。 */
       if (bonus.pending && bonus.pending.win == null && bonus.pending.pos){
         var _cfgR = { betPerLine: bonus.coin, activeLines: bonus.lines,
                       FREE_TRIGGER: FREE_TRIGGER, FREE_MULT: FREE_MULT, MAX_WIN_MULT: MAX_WIN_MULT };
-        bonus.pending.win = CasinoCore.slotRound.spinOnce(bonus.pending.pos, _cfgR, true).win;
-        bonus.pending.jp = bonus.pending.jp || 0;
+        var _winR = CasinoCore.slotRound.spinOnce(bonus.pending.pos, _cfgR, true).win;
+        var _jpR = 0;
+        if (bonus.pending.jpEligible === true && typeof bonus.pending.jpSeen === "number" &&
+            bonus.pending.jpSeen > 0) _jpR = Math.floor(bonus.pending.jpSeen);
+        bonus.pending.win = _winR + _jpR;
+        bonus.pending.jp = _jpR;   /* 资格明确才认领；无资格/无证据保持 0（不静默清零证据） */
         saveBonus();
       }
       if (bonus.pending && typeof bonus.pending.win === "number"){
@@ -2941,9 +2946,10 @@
       } else if (_r && _r.already === "settled"){
         credits = wallet.balance(); jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true);
       } else {
-        /* epoch_stale：同步权威池，派彩按普通入账（不重复派发整池） */
+        /* P1（R10）：认领失败（epoch_stale 等）→ 只同步权威池视图，
+           绝不能通过 adjust(paid) 把整池当普通奖金发出（绕过世代校验）。 */
         jackpot = (await wallet.jackpot()) || jackpot; renderJackpot(true);
-        credits = await wallet.adjust(paid, "JACKPOT");
+        setSrcMsg("奖池已被其他会话认领，视图已同步（未派发）");
       }
       updateHUD();
       setSrcMsg("调试派发 +" + paid.toLocaleString("en-US") + "（奖池已重置回底池）");
@@ -3632,8 +3638,18 @@
       notifySourceDrop();
       return;
     }
-    /* P1-A（R7）：停位已到手——落盘在途转的停位（RESULT_READY 前身），崩溃后可确定性结算 */
-    if (isFree && bonus && bonus.pending){ bonus.pending.pos = pos; saveBonus(); }
+    /* P1-A（R7）：停位已到手——落盘在途转的停位（RESULT_READY 前身），崩溃后可确定性结算。
+       P1（R10）：同时固定奖池资格判据——观察池值 jpSeen + 世代 + 是否具备 Jackpot 资格
+       （按固定停位重判，不重抽随机数）。恢复时以该观察值向账本认领；账本校验世代与
+       当前池值，任一不符即拒绝（普通奖金照常结算，奖池不被静默清零）。 */
+    if (isFree && bonus && bonus.pending){
+      bonus.pending.pos = pos;
+      bonus.pending.jpSeen = Math.floor(jackpot);
+      bonus.pending.jpEligible = ((isMaxBet() && hasSevenFive(expandWilds(gridFrom(pos)))) ||
+                                  Math.floor(jackpot) >= JACKPOT_MUSTHIT);
+      bonus.pending.jpBase = JACKPOT_BASE;
+      saveBonus();
+    }
 
     // 免费转整体加速：滚轮时长与续转间隔同步缩短，节奏更紧凑
     var spd = isFree ? FREE_SPEED : 1;

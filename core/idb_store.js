@@ -688,20 +688,23 @@ window.CasinoCore = window.CasinoCore || {};
         /* P1-A（R8）：派发认领统一校验——①调用方观察的 expectedEpoch 必须等于当前世代
            （修复「池底值 == 重置值」时仅比金额可重复认领的漏洞）；②注金交易所属世代
            必须等于当前世代（池被重新开始后旧注的派发资格失效）；③派发金额 = 当前池值。 */
-        function claimCheck(jp0, txEpoch) {
+        function claimCheck(jp0, txEpoch, hasTxn) {
           if (!(opt.jpPay > 0)) return null;
-          /* P1（R9）：认领必须显式携带 expectedEpoch（fail-closed）——免费转无注金
+          /* P1（R10）：认领必须显式携带 expectedEpoch（fail-closed）——免费转无注金
              没有交易世代可依赖，缺省放行会让旧版存档绕过世代保护。 */
           if (opt.expectedEpoch == null) return "epoch_stale";
           if (ep0 !== Math.floor(opt.expectedEpoch)) return "epoch_stale";
-          if (txEpoch != null && txEpoch !== ep0) return "epoch_stale";
+          /* P1（R10）：有注金交易必须带**合法且等于当前世代**的 jpepoch；
+             缺失世代字段的旧交易可正常退款，但禁止用它认领新世代奖池。 */
+          if (hasTxn && !(txEpoch != null && txEpoch === ep0)) return "epoch_stale";
+          if (!hasTxn && txEpoch != null && txEpoch !== ep0) return "epoch_stale";
           if (Math.floor(opt.jpPay) !== jp0) return "epoch_stale";
           return null;
         }
         function doSettle() {
           acc.get("jackpot").onsuccess = function (je) {
             var jp0 = (je.target.result === undefined) ? 0 : Math.max(0, Math.floor(je.target.result));
-            var _ck = claimCheck(jp0, null);
+            var _ck = claimCheck(jp0, null, false);   /* 免费转：无注金交易，仅靠 expectedEpoch */
             if (_ck) { result = { ok: false, already: _ck, balance: bal, jackpot: jp0 }; return; }
             var jp1 = (opt.jackpotTarget != null) ? Math.max(0, Math.floor(opt.jackpotTarget)) : jp0;
             if (opt.jpPay > 0) jp1 = Math.max(0, Math.floor(opt.jpBase || 0));   /* 整池派发 → 重置池底 */
@@ -729,7 +732,7 @@ window.CasinoCore = window.CasinoCore || {};
             acc.get("jackpot").onsuccess = function (je) {
               var jp0 = (je.target.result === undefined) ? 0 : Math.max(0, Math.floor(je.target.result));
               /* P1-A（R8）：有注金流水分支同口径 + 校验交易所属世代 */
-              var _ck = claimCheck(jp0, t.jpepoch);
+              var _ck = claimCheck(jp0, t.jpepoch, true);   /* 有注金交易：世代必须合法且等于当前 */
               if (_ck) { result = { ok: false, already: _ck, balance: bal, jackpot: jp0 }; return; }
               t.status = "SETTLED"; t.payout = payout; t.closedAt = now;
               txns.put(t);

@@ -234,7 +234,10 @@ window.CasinoCore = window.CasinoCore || {};
   };
 
   Wallet.prototype._notifyLegacy = function () {
-    notifyOthers(this.game, { credits: this.balance(), card: this.cardBalance() });
+    var st = this._st;
+    /* P2（R10）：legacy 广播同样带奖池状态（广播只是刷新信号） */
+    notifyOthers(this.game, { credits: this.balance(), card: this.cardBalance(),
+                              jackpot: st && st.jackpot, jpepoch: st && st.jpepoch });
   };
 
   /* 从权威账本刷新镜像与余额视图（视图刷新统一入口；不会回退镜像） */
@@ -249,6 +252,9 @@ window.CasinoCore = window.CasinoCore || {};
                    jackpot: b.jackpot, jpepoch: b.jpepoch };
         });
       }
+      /* P2（R10）：legacy 分支先丢弃缓存重读单键状态——否则收到广播后仍读到
+         本标签页缓存的旧奖池/旧世代（localStorage 无 IDB 事务，广播只是刷新信号）。 */
+      self._sync();
       var st = self._legacyEnsure();
       return { credits: self.balance(), card: self.cardBalance(),
                jackpot: st.jackpot, jpepoch: Math.max(0, Math.floor(st.jpepoch || 0)) };
@@ -430,13 +436,24 @@ window.CasinoCore = window.CasinoCore || {};
     var self = this;
     value = Math.max(0, Math.floor(value || 0));
     return this.ready.then(function () {
-      if (self.backend === "idb") return self._store.setJackpot(value);
+      if (self.backend === "idb") {
+        return self._store.setJackpot(value).then(function () {
+          /* P2（R10）：统一走 _afterIdb 广播奖池状态（无 seq 时快照刷新） */
+          return self._afterIdb({ jackpot: value }).then(function () { return value; });
+        });
+      }
       return self._locked(function () {
+        /* P2（R10）：锁内先重读单键状态再推进世代，避免基于旧 _st 缓存递增 */
+        self._sync();
         var st = self._legacyEnsure();
         st.jackpot = value;
         st.jpepoch = Math.max(0, Math.floor(st.jpepoch || 0)) + 1;
+        self._commitLegacy();
         self._notifyLegacy();
         return value;
+      }).then(function (r) {
+        if (r === undefined) throw new Error("setJackpot: legacy 锁获取失败");   /* 锁失败明确报错，不假装成功 */
+        return r;
       });
     });
   };
@@ -890,7 +907,9 @@ window.CasinoCore = window.CasinoCore || {};
     if (opt.jpPay > 0) {
       if (opt.expectedEpoch == null || ep0 !== Math.floor(opt.expectedEpoch))
         return { ok: false, already: "epoch_stale", balance: bal, jackpot: jp0 };
-      if (e && e.jpepoch != null && e.jpepoch !== ep0)
+      /* P1（R10）：有注金交易必须带合法 jpepoch 且等于当前世代；缺字段的旧交易
+         禁止认领新奖池（免费转无 id 仅靠 expectedEpoch 校验）。 */
+      if (e && !(e.jpepoch != null && e.jpepoch === ep0))
         return { ok: false, already: "epoch_stale", balance: bal, jackpot: jp0 };
       if (Math.floor(opt.jpPay) !== jp0)
         return { ok: false, already: "epoch_stale", balance: bal, jackpot: jp0 };
