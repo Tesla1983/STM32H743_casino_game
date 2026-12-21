@@ -484,6 +484,121 @@ try {
     s.won === 600 && s.maxwin === 600 && s.bonus && s.bonus.paid === 600,
     JSON.stringify({ won: s.won, maxwin: s.maxwin, paid: s.bonus && s.bonus.paid }));
 
+  /* FI-48（R16）：真双页面混合后端同时认领同一免费转序号——IDB 页 vs 强制 legacy 页并发，
+     仅一个成功（Web Locks / 跨页锁覆盖检查+认领+镜像全流程）。 */
+  log("FI-48");
+  const t48 = await fetch(`http://127.0.0.1:${DBG}/json/new?${encodeURIComponent(HARNESS)}`, { method: "PUT" }).then(r => r.json());
+  const tabB48 = makeConn(t48.webSocketDebuggerUrl);
+  await tabB48.ready;
+  conns.push(tabB48);
+  await tabB48.send("Runtime.enable");
+  await tabB48.send("Page.enable");
+  await sleep(600);
+  await navWait(HARNESS, "/tools/verify/e2e_harness.html");
+  await tabB48.send("Page.navigate", { url: HARNESS });
+  await sleep(700);
+  await page.evaluate(`(async function(){
+    await CasinoCore.IdbStore._resetForTest();
+    Object.keys(localStorage).forEach(function(k){ localStorage.removeItem(k); });
+    localStorage.setItem("slot_seed_done", "1");
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    await w.setTo(50000, "TOPUP");
+    return true;
+  })()`);
+  /* B 页：强制 IDB 打开失败 → legacy 后端 */
+  const b48pre = await tabB48.evaluate(`(async function(){
+    CasinoCore.IdbStore.open = function () { return Promise.reject(new Error("IDB down for tabB")); };
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    return { backend: w.backend };
+  })()`);
+  /* 屏障同时发起认领（同一并集 bonus|fbfi48#3） */
+  const claim48 = `(async function(){
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    await new Promise(function(r){ setTimeout(r, 150); });
+    var r = await w.claimBonusSpin("fbfi48", 3);
+    return { ok: r.ok, already: r.already || null, backend: w.backend, tok: r.tok || null };
+  })()`;
+  const [c48a, c48b] = await Promise.all([page.evaluate(claim48), tabB48.evaluate(claim48)]);
+  const won48 = [c48a, c48b].filter(x => x && x.ok === true).length;
+  t("FI-48 混合后端真并发认领：仅一成功、另一 claimed（无双所有权）",
+    b48pre && b48pre.backend === "legacy" && won48 === 1 &&
+    [c48a, c48b].some(x => x && x.ok === false && x.already === "claimed"),
+    JSON.stringify([c48a, c48b]));
+  await fetch(`http://127.0.0.1:${DBG}/json/close/${t48.id}`).catch(() => {});
+  try { tabB48.ws.close(); } catch {}
+  await sleep(300);
+
+  /* FI-50（R16）：中奖统计事件账本多阶段崩溃——
+     (a) 事件账本已写（marks 命中）但 pending 未清 → 刷新恢复不重复计统计、paid 仍补齐；
+     (b) 事件账本未写但 pending 未清（已结算）→ 刷新恢复补计一次且只补一次。 */
+  log("FI-50");
+  await navWait(HARNESS, "/tools/verify/e2e_harness.html");
+  await page.evaluate(`(async function(){
+    await CasinoCore.IdbStore._resetForTest();
+    Object.keys(localStorage).forEach(function(k){ localStorage.removeItem(k); });
+    localStorage.setItem("slot_credits", "50000");
+    localStorage.setItem("slot_jackpot", "1250000");
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    await w.setTo(50000, "E2E");
+    await w.setJackpot(1250000);
+    localStorage.setItem("slot_seed_done", "1");
+    localStorage.setItem("slot_bonus", JSON.stringify({ v: 1, id: "fbfi50", left: 0, lines: 9, coin: 1, denom: 1,
+      idx: 4, settledIdx: 3, paid: 0, pending: { idx: 4, win: 600, jp: 0 } }));
+    localStorage.removeItem("slot_hb_slot");
+    return true;
+  })()`);
+  const r50pre = await page.evaluate(`(async function(){
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    var c = await w.claimBonusSpin("fbfi50", 4);
+    var r = await w.slotSettle(null, 600, "fbfi50#4",
+      { jpPay: 0, jpBase: 1250000, claimTok: c.tok, claimTab: w._tabId });
+    /* 模拟崩溃在「事件账本已写、pending 未清」之间：直接写入账本标记+金额 */
+    localStorage.setItem("slot_winledger", JSON.stringify({ won: 600, maxwin: 600, marks: { "fbfi50#4": 600 } }));
+    return { ok: r.ok, bal: w.balance() };
+  })()`);
+  await navWait(SLOT, "/slot_machine.html");
+  await sleep(1600);
+  s = await readState();
+  t("FI-50a 事件账本已写 + pending 未清刷新：统计不重复（won=600）、paid 补齐 600",
+    r50pre && r50pre.ok === true && s.credits === 50600 && s.bonus && s.bonus.pending === null &&
+    s.bonus.paid === 600 && s.won === 600 && s.maxwin === 600,
+    JSON.stringify({ credits: s.credits, paid: s.bonus && s.bonus.paid, won: s.won }));
+
+  /* (b) 事件账本未写：恢复补计一次且再刷新不重复 */
+  log("FI-50b");
+  await navWait(HARNESS, "/tools/verify/e2e_harness.html");
+  await page.evaluate(`(async function(){
+    await CasinoCore.IdbStore._resetForTest();
+    Object.keys(localStorage).forEach(function(k){ localStorage.removeItem(k); });
+    localStorage.setItem("slot_credits", "50000");
+    localStorage.setItem("slot_jackpot", "1250000");
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    await w.setTo(50000, "E2E");
+    await w.setJackpot(1250000);
+    localStorage.setItem("slot_seed_done", "1");
+    localStorage.setItem("slot_bonus", JSON.stringify({ v: 1, id: "fbfi50b", left: 0, lines: 9, coin: 1, denom: 1,
+      idx: 4, settledIdx: 3, paid: 0, pending: { idx: 4, win: 700, jp: 0 } }));
+    localStorage.removeItem("slot_hb_slot");
+    return true;
+  })()`);
+  const r50bpre = await page.evaluate(`(async function(){
+    var w = new CasinoCore.Wallet("slot"); await w.ready;
+    var c = await w.claimBonusSpin("fbfi50b", 4);
+    var r = await w.slotSettle(null, 700, "fbfi50b#4",
+      { jpPay: 0, jpBase: 1250000, claimTok: c.tok, claimTab: w._tabId });
+    return { ok: r.ok, ledger: localStorage.getItem("slot_winledger") };
+  })()`);
+  await navWait(SLOT, "/slot_machine.html");
+  await sleep(1600);
+  s = await readState();
+  const eff50a = s.won === 700 && s.maxwin === 700 && s.bonus && s.bonus.paid === 700 && r50bpre && r50bpre.ok === true && r50bpre.ledger === null;
+  await page.send("Page.reload", { ignoreCache: true });
+  await sleep(1400);
+  s = await readState();
+  t("FI-50b 事件账本未写刷新：补计一次（700）且再刷新不重复",
+    eff50a && s.won === 700 && s.maxwin === 700 && s.bonus && s.bonus.paid === 700,
+    JSON.stringify({ won: s.won, maxwin: s.maxwin, paid: s.bonus && s.bonus.paid, pre: r50bpre && r50bpre.ledger }));
+
   /* FI-24：__jackpot.payout 认领失败（epoch_stale）时不得通过 adjust 派发整池 */
   log("FI-24");
   await page.send("Page.navigate", { url: SLOT });

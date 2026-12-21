@@ -170,7 +170,7 @@ window.CasinoCore = window.CasinoCore || {};
           var t = e2.target.result;
           if (!t) { result = { ok: false, already: "missing", balance: bal }; return; }
           if (expectedGame && t.game !== expectedGame) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
-          if (t.status !== "PENDING") { result = { ok: false, already: t.status, balance: bal }; return; }
+          if (t.status !== "PENDING") { result = { ok: false, already: String(t.status || "").toLowerCase(), balance: bal }; return; }
           var after = bal + payout, now = Date.now();
           t.status = "SETTLED"; t.payout = payout; t.closedAt = now;
           acc.put(after, "credits");
@@ -199,7 +199,7 @@ window.CasinoCore = window.CasinoCore || {};
           var t = e2.target.result;
           if (!t) { result = { ok: false, already: "missing", balance: bal }; return; }
           if (expectedGame && t.game !== expectedGame) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
-          if (t.status !== "PENDING") { result = { ok: false, already: t.status, balance: bal }; return; }
+          if (t.status !== "PENDING") { result = { ok: false, already: String(t.status || "").toLowerCase(), balance: bal }; return; }
           var after = bal + t.amount, now = Date.now();
           t.status = "REFUNDED"; t.closedAt = now;
           acc.put(after, "credits");
@@ -760,7 +760,7 @@ window.CasinoCore = window.CasinoCore || {};
           var t = e2.target.result;
           if (!t) { result = { ok: false, already: "missing", balance: bal }; return; }
           if (game && t.game !== game) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
-          if (t.status !== "PENDING") { result = { ok: false, already: t.status, balance: bal }; return; }
+          if (t.status !== "PENDING") { result = { ok: false, already: String(t.status || "").toLowerCase(), balance: bal }; return; }
           acc.get("jackpot").onsuccess = function (je) {
             var jp0 = (je.target.result === undefined) ? 0 : Math.max(0, Math.floor(je.target.result));
             acc.get("jpepoch").onsuccess = function (pe) {
@@ -855,7 +855,7 @@ window.CasinoCore = window.CasinoCore || {};
             var t = e2.target.result;
             if (!t) { result = { ok: false, already: "missing", balance: bal }; return; }
             if (game && t.game !== game) { result = { ok: false, already: "wrong_game", balance: bal }; return; }
-            if (t.status !== "PENDING") { result = { ok: false, already: t.status, balance: bal }; return; }
+            if (t.status !== "PENDING") { result = { ok: false, already: String(t.status || "").toLowerCase(), balance: bal }; return; }
             var now = Date.now();
             /* P1-C（R7）修复：先读池做派发校验，**校验通过才改交易状态**——
                否则 epoch_stale 拒绝会把交易置成 SETTLED 而派彩没入账（资金丢失）。 */

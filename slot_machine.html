@@ -1510,10 +1510,8 @@
                        : (typeof bonus.pending.win === "number" ? bonus.pending.win : 0);
           bonus.paid = (bonus.paid || 0) + _credRec;
           /* P2（R15）：崩溃在写全局统计前 → 这里按权威金额补齐一次（statSettledIdx 去重） */
-          if (bonus.statSettledIdx !== bonus.pending.idx){
-            applyWinStats(_credRec);
-            bonus.statSettledIdx = bonus.pending.idx;
-          }
+          applyWinStats(_credRec, bonus.id + "#" + bonus.pending.idx);   /* 事件账本去重（重复恢复只计一次） */
+          bonus.statSettledIdx = bonus.pending.idx;
           bonus.settledIdx = bonus.pending.idx;
           bonus.idx = bonus.pending.idx + 1;
           bonus.left = Math.max(0, bonus.left);
@@ -1565,10 +1563,8 @@
             bonus.paid += _prCred;
           }
           /* P2（R15）：全局统计同样补齐一次（崩溃发生在统计写入前） */
-          if (bonus.statSettledIdx !== _pw.idx){
-            applyWinStats(_prCred);
-            bonus.statSettledIdx = _pw.idx;
-          }
+          applyWinStats(_prCred, bonus.id + "#" + _pw.idx);
+          bonus.statSettledIdx = _pw.idx;
           bonus.left = Math.max(0, bonus.left);   /* 该转已在减后计数中，不再归还 */
           if (_pr.ok === true){
             credits = _pr.balance;
@@ -1603,10 +1599,8 @@
           var _r2Cred = (_r2 && _r2.ok === true) ? _nw
                       : ((_r2.settlement && typeof _r2.settlement.total === "number") ? _r2.settlement.total : _nw);
           bonus.paid += _r2Cred;
-          if (bonus.statSettledIdx !== _pw.idx){
-            applyWinStats(_r2Cred);
-            bonus.statSettledIdx = _pw.idx;
-          }
+          applyWinStats(_r2Cred, bonus.id + "#" + _pw.idx);
+          bonus.statSettledIdx = _pw.idx;
           bonus.pending = null;
           bonus.settledIdx = _pw.idx; bonus.idx = _pw.idx + 1;
           bonus.left = Math.max(0, bonus.left);
@@ -2544,13 +2538,36 @@
   var statBroke = Math.max(0, Math.floor(lsLoad(LS_BROKE, 0)));
   var statMaxWin = Math.max(0, Math.floor(lsLoad(LS_MAXWIN, 0)));   // 单次最高中奖（含 jackpot，仅统计单局实际派彩）
   var statWon    = Math.max(0, Math.floor(lsLoad(LS_WON, 0)));      // 累计赢分（所有派彩之和）
-  /* P2（R15）：全局中奖统计统一入口——正常派奖与崩溃恢复补齐共用，配合 bonus.statSettledIdx 保证只计一次 */
-  function applyWinStats(amount){
+  /* P2-A（R16）：中奖统计事件账本——{won,maxwin,marks} 单键单次 setItem 原子提交；
+     幂等标识 eventId（bonusId#idx / 注金交易 id）保证正常派奖与崩溃恢复重复调用只计一次。
+     slot_won / slot_maxwin 仅作兼容镜像（HUD/旧读取方）。 */
+  var LS_WINLEDGER = "slot_winledger";
+  var winLedger = (function(){
+    try {
+      var o = JSON.parse(localStorage.getItem(LS_WINLEDGER));
+      if (o && typeof o.won === "number" && typeof o.maxwin === "number"){
+        o.marks = (o.marks && typeof o.marks === "object") ? o.marks : {};
+        return o;
+      }
+    } catch(e){}
+    return { won: statWon, maxwin: statMaxWin, marks: {} };
+  })();
+  statWon = winLedger.won; statMaxWin = winLedger.maxwin;
+  lsSave(LS_WON, statWon); lsSave(LS_MAXWIN, statMaxWin);   /* 兼容镜像与事件账本对齐 */
+  function applyWinStats(amount, eventId){
     amount = Math.max(0, Math.floor(amount || 0));
-    if (!(amount > 0)) return;
-    statWon += amount;
-    if (amount > statMaxWin){ statMaxWin = amount; lsSave(LS_MAXWIN, statMaxWin); }
-    lsSave(LS_WON, statWon);
+    if (!(amount > 0)) return false;
+    if (eventId && winLedger.marks[eventId]){
+      statWon = winLedger.won; statMaxWin = winLedger.maxwin;   /* 已计入：不重复累计 */
+      return false;
+    }
+    winLedger.won += amount;
+    if (amount > winLedger.maxwin) winLedger.maxwin = amount;
+    if (eventId) winLedger.marks[eventId] = amount;
+    try { localStorage.setItem(LS_WINLEDGER, JSON.stringify(winLedger)); } catch(e){}
+    statWon = winLedger.won; statMaxWin = winLedger.maxwin;
+    lsSave(LS_MAXWIN, statMaxWin); lsSave(LS_WON, statWon);
+    return true;
   }
   var statLost   = Math.max(0, Math.floor(lsLoad(LS_LOST, 0)));     // 累计输分（＝累计投注额，免费转不计）
   var brokeFlag = (credits < 1);   // 加载时若已是破产状态（上次没点重新开始），本次不重复计数
@@ -3839,6 +3856,7 @@
          奖池认领被拒（epoch_stale）只结算 normalWin 时为 normalWin；统计/显示/累计一律用它，
          避免「真实到账 normalWin、统计却记 totalWin（含未派发奖池）」的不一致。 */
       var creditedWin = 0;
+      var statsApplied = false;   /* P2-A（R16）：本转统计已由事件账本计入 */
       var jpClaimed = false;   /* P2/R11：账本认领成功标记——庆祝演出只在此为真时触发 */
       /* P1-A（R7）：RESULT_READY——结果已算出但未入账，落盘。崩溃恢复按此直接
          走账本幂等入账（键 bonusId#idx），不重转、不重复派彩。 */
@@ -3940,7 +3958,10 @@
              此处只推进本地序号/派彩。 */
           bonus.settledIdx = bonus.idx;
           bonus.paid += creditedWin;   /* P2/R14：按实际入账金额累计（被拒的奖池金额不计） */
-          bonus.statSettledIdx = bonus.idx;   /* P2/R15：本转全局统计已计入（恢复去重依据） */
+          /* P2-A（R16）：先写事件账本（单键原子）再清 pending——任何时刻崩溃都不漏计、不重复计 */
+          if (creditedWin > 0) applyWinStats(creditedWin, bonus.id + "#" + bonus.idx);
+          statsApplied = true;
+          bonus.statSettledIdx = bonus.idx;
           bonus.idx = (bonus.idx || 0) + 1;
           bonus.pending = null;
           /* P2（R12）：无论认领成败，本转结束后同步权威世代到下一转（不覆盖进行中 pending） */
@@ -3949,7 +3970,7 @@
         }
       }
       if (creditedWin > 0){
-        applyWinStats(creditedWin);
+        if (!statsApplied) applyWinStats(creditedWin, spinTx ? spinTx.id : null);
         setWin(creditedWin);
         highlightLines(res.winLines);
         winMeter.classList.add("win");
