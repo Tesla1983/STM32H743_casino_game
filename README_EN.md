@@ -133,4 +133,4 @@ Under strict mode `/status` reports `"strict": true`; when the game's random fet
 | Firmware protocol version | `RNGDONGLE-1.1` (query via `$?VER`); compatible with legacy `RNGDONGLE-1.0` |
 | Prebuilt images | `firmware/prebuilt/rng_dongle-1.0.{bin,elf}` (historical filename, contains 1.1 firmware; SHA-256 in `SHA256SUMS.txt`) |
 
-> This project is a hardware entropy-source engineering demo. It does not constitute any gambling regulatory certification, SP 800-90B certification, or third-party security certification. 16 KB sample entropy/chi-square statistics only show that the supply chain and health latch work; they **do not prove min-entropy**. Hardware acceptance details and boundaries are in `docs/HARDWARE_ACCEPTANCE_RNG.md`.
+> This project is a hardware entropy-source engineering demo. It does not constitute any gambling regulatory certification, SP 800-90B certification, or third-party security certification. 16 KB sample entropy/chi-square statistics only show that the supply chain and health latch work; they **do not prove min-entropy**.
