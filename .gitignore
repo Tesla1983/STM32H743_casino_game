@@ -58,8 +58,7 @@ tune_math.py
 test_*.js
 test_dual_source.py
 
-# 长稳公平性流水线本地报告（生成物，不入库）
-reports/
+# 长稳公平性流水线报告归档于 reports/（入库）；临时/中间报告请勿长期堆放
 
 # 随机源审计脚本的运行产物（报告 / 中间数据，按需重生成，不入库）
 audit_random_raw.json
