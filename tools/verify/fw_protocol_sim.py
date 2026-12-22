@@ -96,7 +96,20 @@ class LineRX:
 
 
 def parse_rnd(line: bytes):
-    """复刻 rng_service.c 严格解析。返回 ("RND", n) / ("ERR", None) / (None, None)"""
+    """复刻 rng_service.c 严格解析。返回 ("RND", n[, seq]) / ("ERR", None) / (None, None)。
+
+    RNG 可靠性 1.0：新增 $?RND1,<n>,<seq>（v1.1 带序号 + 负载 CRC32）。
+    与固件一致：合法命令不增加 bad（计数由调用方按返回值模拟）。
+    """
+    if line.startswith(b"$?RND1,"):
+        body = line[7:]
+        parts = body.split(b",")
+        if len(parts) != 2 or any(not p or not all(0x30 <= c <= 0x39 for c in p) for p in parts):
+            return ("ERR", None)
+        n, seq = int(parts[0]), int(parts[1])
+        if n < 1 or n > MAX_REQ or seq > 0xFFFFFFFF:
+            return ("ERR", None)
+        return ("RND", n, seq)
     if line.startswith(b"$?RND,"):
         body = line[6:]
         if not body or not all(0x30 <= c <= 0x39 for c in body):

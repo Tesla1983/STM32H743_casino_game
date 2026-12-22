@@ -499,3 +499,45 @@ Release 1.0**（wallet_idb 141 + FI 214 + 全量回归绿，CI 全绿）。此�
   不防拥有数据并重算指纹的主动攻击者（该威胁模型已由 R31/R32 的 Ed25519 签名覆盖）。
 - RNG_SIGNER=ON 业务链路仍未接入；CI 已加 ON 配置编译检查防漂移。
 - 备份页面 UI 入口延后（见 §四）。
+
+## 十五、里程碑 B：RNG & Serial Supply Reliability 1.0
+
+审计确认里程碑 A（钱包）已冻结于 R35.6（4cd1114 + f974b58 维护修复），
+本轮按独立里程碑 B 修复 TRNG / 串口供数链路的三个 P2 与一项传输保护增强。
+
+### 修复清单
+
+- **P2-1 固件错误计数**（rng_service.c）：`g_rng_bad++` 从函数末尾移入
+  "未知命令" 分支——合法 `$?PING` / `$?RND[,1]` 不再计协议错误；硬件 RNG
+  故障仍由 `g_rng_err` 单独统计，两者正交。`$?STAT` 错误字段恢复可信。
+- **P2-2 主机严格响应校验**（slot/entropy.py）：`H743Link.read()` 强制
+  "设备声明长度 m == 请求长度 n"（不再 `max(1,min(m,REQ_CAP))` 静默钳制）；
+  头帧必须严格 `$!RND[1],...*HH\r\n`（无多余字符、恰一个 CRLF）；v1.1 校验
+  序号回显 + 负载 CRC32，任一不符整批丢弃；每轮异常后 `reset_input_buffer()`
+  清理残帧。旧固件不认识 v1.1 请求（回 `$!ERR` 或 v1.0 头）自动降级 1.0。
+- **P2-3 HTTP 并发取数**（trng_server.py）：`/rnd` 改为原子预留——同一把
+  `_lock` 内判断 `len(_buf) >= n` 并一次性取整块，不足则等待；超时仍不足
+  返回 **503**，绝不以 200 返回短数据。
+- **协议 1.1 负载完整性**：请求 `$?RND1,<n>,<seq>` → 响应头回显序号 +
+  负载后附 4 字节 CRC32 LE（标准 0xEDB88320，与 Python zlib 同口径）；
+  固件内本地 CRC 实现避免依赖 RNG_SIGNER 条件编译模块。v1.0 路径完全兼容。
+
+### 测试：rng_reliability_test.py（RNG-01..08，11 项全绿）
+
+RNG-01 合法命令不计数；RNG-02 非法命令准确计数；RNG-02b 旧版本对照
+（合法命令曾被误计）；RNG-03 请求512/响应报256 拒绝；RNG-04 头校验错误
+拒绝重试；RNG-05a/b 负载 CRC 正确交付 / 错误丢弃重试；RNG-07 残帧清理；
+RNG-06/06b 并发原子预留 / 旧版本对照；RNG-08 缓冲不足 503。已加入 CI
+python-tests job。fw_protocol_sim 的 parse_rnd 同步支持 v1.1 解析。
+
+### 固件构建产物
+
+固件源码改动后已用 CI 同版工具链（Arm GNU 14.3.Rel1）重编译，
+`firmware/prebuilt/rng_dongle-1.0.bin` 更新为 SHA-256 `7ef14583...`，
+`SHA256SUMS.txt` 同步更新；本地校验 CI 的 actual/expected 比对逻辑通过，
+RNG_SIGNER=ON 配置亦编译通过。
+
+### 边界
+
+CRC 只保证传输完整性，不证明 TRNG 熵质量；随机源健康仍依赖 H743 硬件
+状态、健康门闩与独立熵审计。CI 不能替代真实 H743/CH340 物理链路验收。

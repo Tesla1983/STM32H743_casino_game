@@ -447,18 +447,25 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(503, json.dumps({"err": "board not connected"}).encode(),
                                "application/json")
                     return
-                out = bytearray()
+                # RNG-06/08：原子预留——必须在同一把锁内判断"缓冲足够 n 字节"并
+                # 一次性取整块。旧实现按 min(剩余, len(_buf)) 增量取，多个并发
+                # 请求会各自拿到部分字节，串口断开后超时仍以 200 返回短数据。
+                out = None
                 deadline = time.time() + 2.0
-                while len(out) < n and time.time() < deadline:
+                while out is None and time.time() < deadline:
                     with _lock:
-                        take = min(n - len(out), len(_buf))
-                        if take > 0:
-                            out += _buf[:take]
-                            del _buf[:take]
-                    if len(out) < n:
+                        if len(_buf) >= n:
+                            out = bytes(_buf[:n])
+                            del _buf[:n]
+                    if out is None:
                         time.sleep(0.02)
+                if out is None or len(out) != n:
+                    # 不足 n 字节一律 503，绝不返回短数据 + 200
+                    self._send(503, json.dumps({"err": "entropy buffer insufficient (timeout)"}).encode(),
+                               "application/json")
+                    return
                 # 双源混流：⊕ H743 熵播种的白化流（熵没到时原样放行，单源可用）
-                data = _whiten.apply(bytes(out)) if _whiten else bytes(out)
+                data = _whiten.apply(out) if _whiten else out
                 self._send(200, data, "application/octet-stream")
                 return
             finally:

@@ -10,15 +10,18 @@
 协议（固件实现见 firmware/rng_dongle/vendor/src/rng_service.c）：
     主机 → 板子： $?PING
                      探测
-                 $?RND,<n>
-                  请求 n 字节（1..4096）
+                 $?RND,<n>               v1.0：请求 n 字节（1..4096）
+                 $?RND1,<n>,<seq>        v1.1：带序号（默认，固件不支持时自动降级）
     板子 → 主机： $!PONG
 
-                 $!RND,<n>*HH
- + n 字节裸随机
+                 $!RND,<n>*HH            v1.0 头 + n 字节裸随机
+                 $!RND1,<seq>,<n>*HH     v1.1 头 + n 字节负载 + 4 字节 CRC32 LE
                  $!ERR
 
-  校验：XOR 覆盖 `"$!RND,<n>"` **全串（含 `$`）**，别按"只算 payload"去实现。
+  校验：XOR 覆盖头帧 ASCII **全串（含 `$`）**，别按"只算 payload"去实现。
+  RNG 可靠性 1.0：v1.1 严格校验「序号回显 == 请求序号」「声明长度 == 请求长度」
+  「负载 CRC32 == zlib.crc32(payload)」，任一不符整批丢弃并重试；v1.0 也强制
+  m==n，不再静默钳制设备声明的长度。异常帧一律 reset_input_buffer 后重试。
 
 串口线序（以固件实现为准）：
     DTR 高 = BOOT0 低 = 正常运行；DTR 低 = 停在 bootloader（不应答）
@@ -99,6 +102,10 @@ class H743Link:
         self.ser = None
         self.port = None
         self.last_error = ""
+        # RNG 可靠性 1.0：协议版本（"1.1" 带序号+负载 CRC32；"1.0" 旧格式）。
+        # 默认先试 1.1；旧固件不认识 $?RND1 会回 $!ERR，read() 自动降级 1.0。
+        self.proto = "1.1"
+        self._seq = 0
 
     # ---------------- 打开 / 识别 ----------------
     @staticmethod
@@ -207,49 +214,108 @@ class H743Link:
 
     # ---------------- 取数 ----------------
     def read(self, n: int, retries: int = 3) -> bytes:
-        """向 H743 要 n 字节硬件真随机（阻塞，但每次都有串口超时上限）。"""
+        """向 H743 要 n 字节硬件真随机（阻塞，但每次都有串口超时上限）。
+
+        RNG-03/04/05/07（RNG 可靠性 1.0）：
+          · 响应长度必须与请求 n 完全一致——不接受设备报小/报大后钳制；
+          · 头帧必须严格符合 `$!RND[1],...*HH\r\n`，无多余字符；
+          · v1.1 校验序号回显与负载 CRC32，任一不符整批丢弃；
+          · 异常时清理串口残帧后重试，绝不把不完整数据交给上层。
+        """
         if self.ser is None:
             raise EntropyUnavailable("H743 链路未打开")
         n = max(1, min(int(n), REQ_CAP))
         last = "unknown"
-        for _ in range(max(1, retries)):
+        for attempt in range(max(3, retries)):
             try:
                 self.ser.reset_input_buffer()
-                self.ser.write(b"$?RND,%d\r\n" % n)
+                v11 = (self.proto == "1.1")
+                seq = self._seq & 0xFFFFFFFF
+                self._seq = (self._seq + 1) & 0xFFFFFFFF
+                if v11:
+                    self.ser.write(b"$?RND1,%d,%d\r\n" % (n, seq))
+                else:
+                    self.ser.write(b"$?RND,%d\r\n" % n)
                 hdr = self.ser.read_until(b"\r\n")
-                if b"$!ERR" in hdr:
-                    last = "device RNG error"
+                # 旧固件不认识 v1.1 请求 → $!ERR：降级 v1.0 并立即重试（不计入正常失败）
+                if v11 and (hdr.startswith(b"$!ERR") or hdr.startswith(b"$!RND,")):
+                    self.proto = "1.0"
+                    self.log("[entropy] H743 固件为 v1.0（无序号/CRC），降级兼容取数")
+                    last = "v1.1 unsupported, downgraded"
                     continue
-                star = hdr.rfind(b"*")
-                if not hdr.startswith(b"$!RND,") or star < 0 or len(hdr) < star + 3:
-                    last = f"bad header {hdr!r}"
+                if not hdr.endswith(b"\r\n") or hdr.count(b"\r\n") != 1:
+                    last = f"bad header framing {hdr!r}"
                     continue
-                prefix = hdr[:star]
+                body = hdr[:-2]
+                star = body.rfind(b"*")
+                if star < 0 or len(body) != star + 3:
+                    last = f"bad header format {hdr!r}"
+                    continue
+                prefix = body[:star]
                 try:
-                    given = int(hdr[star + 1:star + 3], 16)
+                    given = int(body[star + 1:], 16)
+                    if len(body[star + 1:]) != 2:
+                        raise ValueError("checksum length")
                 except ValueError:
                     last = "bad checksum hex"
                     continue
                 if _xor(prefix) != given:          # H743 口径：含 '$'
                     last = "checksum mismatch"
                     continue
-                try:
-                    m = int(prefix[len(b"$!RND,"):])
-                except ValueError:
-                    last = "bad length field"
+                # 严格头格式与长度：v1.1 = $!RND1,<seq>,<n>，v1.0 = $!RND,<n>
+                got_seq = None
+                if v11:
+                    if not prefix.startswith(b"$!RND1,"):
+                        last = f"unexpected v1.1 header {prefix!r}"
+                        continue
+                    fields = prefix[len(b"$!RND1,"):].split(b",")
+                    if len(fields) != 2 or not all(f.isdigit() for f in fields):
+                        last = f"bad v1.1 fields {prefix!r}"
+                        continue
+                    got_seq = int(fields[0])
+                    m = int(fields[1])
+                    if got_seq != seq:
+                        last = f"seq mismatch {got_seq}/{seq}"
+                        continue
+                else:
+                    if not prefix.startswith(b"$!RND,"):
+                        last = f"unexpected v1.0 header {prefix!r}"
+                        continue
+                    m_raw = prefix[len(b"$!RND,"):]
+                    if not m_raw.isdigit():
+                        last = f"bad length field {prefix!r}"
+                        continue
+                    m = int(m_raw)
+                # RNG-03：设备声明长度必须精确等于请求长度，不再静默钳制
+                if m != n:
+                    last = f"length mismatch {m}/{n}"
                     continue
-                m = max(1, min(m, REQ_CAP))
+                want = n + (4 if v11 else 0)
                 buf = bytearray()
-                while len(buf) < m:
-                    chunk = self.ser.read(m - len(buf))
+                while len(buf) < want:
+                    chunk = self.ser.read(want - len(buf))
                     if not chunk:
                         break
                     buf.extend(chunk)
-                if len(buf) == m:
-                    return bytes(buf)
-                last = f"short payload {len(buf)}/{m}"
+                if len(buf) != want:
+                    last = f"short payload {len(buf)}/{want}"
+                    continue
+                payload = bytes(buf[:n])
+                if v11:
+                    import zlib
+                    crc_given = int.from_bytes(buf[n:n + 4], "little")
+                    crc_calc = zlib.crc32(payload) & 0xFFFFFFFF
+                    if crc_given != crc_calc:
+                        last = f"payload crc mismatch {crc_given:08x}/{crc_calc:08x}"
+                        continue
+                return payload
             except Exception as e:
                 last = f"{type(e).__name__}: {e}"
+            # 异常帧后的残帧清理：避免下一轮读到上一批的尾巴
+            try:
+                self.ser.reset_input_buffer()
+            except Exception:
+                pass
         raise EntropyUnavailable(f"H743 取熵失败（{last}）")
 
     def alive(self) -> bool:

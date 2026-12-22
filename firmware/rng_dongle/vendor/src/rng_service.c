@@ -6,11 +6,16 @@
  * 协议（行式，CRLF 结束；命令来自主机，响应回 USART1）：
  *
  *   主机 → 板子：   $?RND,<n>\r\n       请求 n 字节真随机（1 ≤ n ≤ RNG_MAX_REQ）
+ *                   $?RND1,<n>,<seq>\r\n  v1.1：带主机请求序号（回显 + 负载 CRC32）
  *                   $?PING\r\n          探测（用于主机按行为识别本设备）
  *
- *   板子 → 主机：   $!RND,<n>*<HH>\r\n   头帧（HH = 头帧 ASCII 的 XOR 校验，2 位 hex）
- *                   <n 字节裸随机>        紧跟其后的定长二进制负载（避免 $/CRLF 歧义）
- *                   $!ERR\r\n            RNG 持续出错 / 健康门闩未开（自检失败或FAULT）
+ *   板子 → 主机：   $!RND,<n>*<HH>\r\n   v1.0 头帧（HH = 头帧 ASCII 的 XOR 校验）
+ *                   $!RND1,<seq>,<n>*<HH>\r\n
+ *                                       v1.1 头帧（回显序号 + 同样的 XOR 校验）
+ *                   <n 字节裸随机>        头帧后的定长二进制负载
+ *                   <4 字节 CRC32 LE>     v1.1 专有：负载 CRC32（标准 0xEDB88320，
+ *                                       与 Python zlib.crc32 同口径，小端序）
+ *                   $!ERR\r\n            RNG 持续出错 / 健康门闩未开
  *                   $!PONG\r\n           对 $?PING 的应答
  *
  *   （$?VER / $?STAT 由 main_dongle.c 处理：$!STAT,<总字节>,<错误数>,<健康0/1>）
@@ -345,6 +350,26 @@ static void byte_to_hex(uint8_t v, char *out, int *len)
     out[(*len)++] = HEXC[v & 0xF];
 }
 
+/* RNG-05（RNG 可靠性 1.0）：v1.1 负载 CRC32（标准反射多项式 0xEDB88320，
+ * 与 Python zlib.crc32 同口径）。本地实现避免依赖 signer_crypto（RNG_SIGNER
+ * 条件编译会移除它）。返回小端序写入的 4 字节。 */
+static uint32_t rng_crc32(const uint8_t *p, uint32_t len)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < len; i++)
+    {
+        crc ^= p[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+static void put_u32_le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
 /* ---------------------------------------------------------------------------
  * 在 main 循环轮询：收到一行 USART1 命令时处理并回送。
  * ------------------------------------------------------------------------- */
@@ -364,9 +389,56 @@ void rng_service_poll(void)
 
     g_usart_rx_sta = 0;   /* 消费：允许 ISR 接收下一行 */
 
+    /* ---- $?RND1,<n>,<seq> ---- RNG 可靠性 1.0：v1.1 带序号 + 负载 CRC32。
+     * 严格解析：n∈[1,RNG_MAX_REQ]、seq∈[0,2^32-1]、三段数字完整到行尾、
+     * 无尾随字符；任何畸形一律 $!ERR + g_rng_bad，绝不静默修正。 */
+    if (len >= 8 && strncmp(line, "$?RND1,", 7) == 0)
+    {
+        uint32_t n = 0u, seq = 0u;
+        int i = 7, nd = 0, comma = 0;
+        while (i < (int)len)
+        {
+            if (line[i] == ',' && comma == 0 && nd > 0) { comma = 1; i++; nd = 0; continue; }
+            if (line[i] < '0' || line[i] > '9') break;
+            uint32_t *dst = (comma == 0) ? &n : &seq;
+            if (*dst > 429496729u) { nd = -1; break; }
+            *dst = (*dst * 10u) + (uint32_t)(line[i] - '0');
+            nd++; i++;
+        }
+        if (nd <= 0 || comma != 1 || i != (int)len || n < 1u || n > RNG_MAX_REQ)
+        {
+            g_rng_bad++;
+            uart1_send((const uint8_t *)"$!ERR\r\n", 7);
+            return;
+        }
+        if (rng_service_bytes(s_obuf, n) == 0)
+        {
+            char hdr[56];
+            int hl = 0;
+            hdr[hl++] = '$'; hdr[hl++] = '!'; hdr[hl++] = 'R'; hdr[hl++] = 'N'; hdr[hl++] = 'D'; hdr[hl++] = '1';
+            hdr[hl++] = ',';
+            u32_to_ascii(seq, hdr, &hl);
+            hdr[hl++] = ',';
+            u32_to_ascii(n, hdr, &hl);
+            uint8_t x = 0;
+            for (int k = 0; k < hl; k++) x ^= (uint8_t)hdr[k];
+            hdr[hl++] = '*';
+            byte_to_hex(x, hdr, &hl);
+            hdr[hl++] = '\r'; hdr[hl++] = '\n';
+            uart1_send((const uint8_t *)hdr, (uint32_t)hl);
+            uart1_send(s_obuf, n);
+            uint8_t tail[4];
+            put_u32_le(tail, rng_crc32(s_obuf, n));
+            uart1_send(tail, 4);
+        }
+        else
+        {
+            uart1_send((const uint8_t *)"$!ERR\r\n", 7);
+        }
+    }
     /* ---- $?RND,<n> ---- P1-2：严格解析——数字必须完整到行尾、n∈[1,RNG_MAX_REQ]，
      * 空数字 / 非数字 / 尾随字符 / 溢出超上限一律 $!ERR + 计数，绝不静默修正。 */
-    if (len >= 6 && strncmp(line, "$?RND,", 6) == 0)
+    else if (len >= 6 && strncmp(line, "$?RND,", 6) == 0)
     {
         uint32_t n = 0;
         int i = 6;
@@ -414,6 +486,11 @@ void rng_service_poll(void)
     {
         uart1_send((const uint8_t *)"$!PONG\r\n", 8);
     }
-    /* 未知命令：计数（P1-2 错误可观测），仍不回显避免干扰主机解析 */
-    g_rng_bad++;
+    /* RNG-01/02（RNG 可靠性 1.0）：未知命令才计协议错误——合法 PING / 合法 RND
+     * 绝不能增加 g_rng_bad（此前末尾无条件 ++ 把成功命令也算成错误，STAT 失真）。
+     * 硬件 RNG 故障仍由 g_rng_err 单独统计，与协议错误正交。 */
+    else
+    {
+        g_rng_bad++;
+    }
 }
