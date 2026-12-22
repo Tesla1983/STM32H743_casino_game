@@ -43,6 +43,7 @@ _dongle_sample.bin
 
 # 开发文档与开发记录（不随公开仓库分发；审计/验收过程文档也不入库）
 docs/*
+AUDIT_*.md
 random_raw_hist.csv
 wallet_seed.json
 
