@@ -237,11 +237,16 @@ class H743Link:
                 else:
                     self.ser.write(b"$?RND,%d\r\n" % n)
                 hdr = self.ser.read_until(b"\r\n")
-                # 旧固件不认识 v1.1 请求 → $!ERR：降级 v1.0 并立即重试（不计入正常失败）
-                if v11 and (hdr.startswith(b"$!ERR") or hdr.startswith(b"$!RND,")):
+                # 旧固件不认识 v1.1 请求：未知命令**静默无应答**（不回 $!ERR）——
+                # 空帧/超时判定为旧固件并降级 v1.0 重试；收到 v1.0 头同理。
+                # 注意：$!ERR 是设备真实 RNG 错误（门闩关闭），不降级、不丢 v1.1 保护。
+                if v11 and (hdr == b"" or hdr.startswith(b"$!RND,")):
                     self.proto = "1.0"
                     self.log("[entropy] H743 固件为 v1.0（无序号/CRC），降级兼容取数")
                     last = "v1.1 unsupported, downgraded"
+                    continue
+                if hdr.startswith(b"$!ERR"):
+                    last = "device RNG error"
                     continue
                 if not hdr.endswith(b"\r\n") or hdr.count(b"\r\n") != 1:
                     last = f"bad header framing {hdr!r}"

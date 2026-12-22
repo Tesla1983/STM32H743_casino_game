@@ -172,6 +172,15 @@ def test_rng_07_stale_frame():
         f"resets={link.ser.reset_count}")
 
 
+def test_rng_09_legacy_silent_downgrade():
+    # 真机发现：旧固件对未知命令 $?RND1 静默无应答（空帧，不回 $!ERR）。
+    # 主机必须据此判定为 v1.0 并降级重试，而不是把空帧当成普通坏帧反复失败。
+    link = build_link([b"", hdr_v10(16), b"S" * 16], proto="1.1")
+    data = link.read(16)
+    rec("RNG-09 旧固件静默无应答 → 自动降级 v1.0 并取数成功",
+        data == b"S" * 16 and link.proto == "1.0", f"proto={link.proto}")
+
+
 # ---------------------------------------------------------------------------
 # RNG-06/08：HTTP 原子预留取数（复刻 trng_server.py /rnd 缓冲模型）
 # ---------------------------------------------------------------------------
@@ -240,6 +249,7 @@ def main():
     test_rng_04_bad_header()
     test_rng_05_payload_crc()
     test_rng_07_stale_frame()
+    test_rng_09_legacy_silent_downgrade()
     test_rng_06_concurrent()
     test_rng_08_short_data_503()
     fails = [n for n, ok in results if not ok]

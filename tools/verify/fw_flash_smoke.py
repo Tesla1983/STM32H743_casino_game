@@ -64,8 +64,10 @@ c = Counter(buf)
 ent = -sum(v / n * math.log2(v / n) for v in c.values())
 chi = sum((c[v] - n / 256) ** 2 / (n / 256) for v in range(256))
 z = (chi - 255) / math.sqrt(510)
-print(f"熵: {ent:.4f} bits/byte (理想 8.0000)")
+print(f"熵: {ent:.4f} bits/byte (理想 8.0000；有限样本 N={n} 的 MLE 期望约 {(8 - 255 / (2 * n * math.log(2))):.4f})")
 print(f"卡方: {chi:.1f} (期望 255±22.6), z={z:+.2f}")
-ok = errs == 0 and abs(z) < 3 and ent > 7.99
+# 有限样本 MLE 熵有负偏置 ≈(K-1)/(2N·ln2)（K=256）；拿 7.99 卡 16KB 样本会误报。
+exp_ent = 8 - 255 / (2 * n * math.log(2))
+ok = errs == 0 and abs(z) < 3 and ent > exp_ent - 0.005
 print("结论:", "PASS" if ok else "需复查")
 link.ser.close()

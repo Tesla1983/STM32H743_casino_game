@@ -83,8 +83,16 @@ def rnd_bytes(link, n, timeout=3.0):
 
 
 def probe_rs_reset():
-    subprocess.run(["probe-rs", "reset", "--chip", CHIP, "--probe", PROBE],
-                   capture_output=True, timeout=60)
+    """执行 SWD 复位，返回 (ok, detail)。probe 打不开时如实失败，不静默当成复位成功。"""
+    try:
+        r = subprocess.run(["probe-rs", "reset", "--chip", CHIP, "--probe", PROBE],
+                           capture_output=True, timeout=60)
+    except Exception as e:
+        return False, f"probe-rs 异常: {e}"
+    if r.returncode != 0:
+        tail = (r.stderr or b"").decode(errors="replace").strip().splitlines()
+        return False, (tail[-1] if tail else f"exit={r.returncode}")
+    return True, ""
 
 
 # ---------------- A 矩阵：串口异常注入 ----------------
@@ -227,13 +235,14 @@ def matrix_c(link):
     print("\n===== C 矩阵：SWD 复位恢复 =====")
     link.ser.close()
     time.sleep(0.5)
-    probe_rs_reset()
+    rst_ok, rst_detail = probe_rs_reset()
+    record("C0 SWD 复位已执行（probe-rs reset）", rst_ok, rst_detail)
     time.sleep(0.6)
     link2 = open_link()
     st = stat_fields(link2)
-    record("C1 复位后自检重跑健康=1", st is not None and st[2] == 1, f"STAT={st}")
+    record("C1 复位后自检重跑健康=1", rst_ok and st is not None and st[2] == 1, f"STAT={st}")
     p = rnd_bytes(link2, 128)
-    record("C2 复位后取数正常", p is not None and len(p) == 128)
+    record("C2 复位后取数正常", rst_ok and p is not None and len(p) == 128)
     link2.ser.close()
 
 
