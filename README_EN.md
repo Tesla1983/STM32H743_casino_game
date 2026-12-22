@@ -163,7 +163,33 @@ py -3.12 rng_audit.py audit/last.csv --source game --game dice --json audit/repo
 
 ---
 
-## 7. Current Version & Frozen Baselines
+## 7. Long-Run Fairness Pipeline (100k–1M Hands: RTP / Variance / Max Drawdown)
+
+`fairness_pipeline.py` runs all five games under the same random-consumption semantics and reports per game: **RTP (with 95% CI)**, **house edge**, **per-hand net variance/std**, **max drawdown of the player equity curve**, and fairness checks (RTP z-test, distribution chi-square, lag-1 autocorrelation, runs, entropy), written to both JSON and Markdown:
+
+```bash
+# Offline seed pool: consumes the next 256 B segment (table name/SHA-256/segment index recorded)
+py -3.12 fairness_pipeline.py --hands 100000 --source seedpool \
+  --json reports/fairness_100k.json --md reports/fairness_100k.md
+# Fixed seed (fully deterministic; reproduce with --seed-hex from source.segment_hex)
+py -3.12 fairness_pipeline.py --hands 20000 --source fixed --seed ci-fairness-v1 --alpha 0.001
+# Real H743 serial stream (strict protocol 1.1/1.0, 4096 B batches; ~minutes for 100k hands)
+py -3.12 fairness_pipeline.py --hands 20000 --source h743 --games dice
+```
+
+- **Game semantics**
+  - Blackjack: 6 decks, 75% cut, S17, basic strategy (double any two / DAS / re-split to 4); theory RTP 99.5974% (house edge 0.4026%).
+  - Slot: 9 lines, full free-spin chain; stops = `byte % 64`; reference RTP 93.98% (mean of 3×1M calibration runs, not analytic).
+  - Baccarat: 8 decks (416 cards), reshuffle under 26, standard drawing; RTP reported for Player / Banker commission / Banker commission-free (default) / Tie, with commission-free Banker as the financial headline.
+  - Sic Bo: 3 dice, 15 bet spots (big/small/odd/even/triple/sums/single) compared against analytic RTP from the 216 equiprobable outcomes; headline bet is Big.
+  - Texas Hold'em: no house RTP; only 7-card hand-category frequencies vs exact `C(52,7)` probabilities, rank/suit uniformity and serial independence.
+- **Checks & verdict**: default `--alpha 0.001` (conservative for 40+ tests); any `p<α` is `FAIL` with exit code 1. `WARN/LOW` appears only in details and does not fail.
+- **CI**: `tools/verify/fairness_pipeline_test.py` checks rejection sampling / analytic Sic Bo RTP / 7-card categories / fixed-seed determinism; CI also runs a 20k-hands-per-game fixed-seed smoke pipeline.
+- **Boundary**: this report only verifies mapping-layer statistical fairness and long-run convergence; it **is not a min-entropy assessment and does not constitute SP 800-90B or any gambling regulatory certification**. Seed-pool/fixed modes are deterministic and reproducible; unpredictability depends on keeping seed material secret and rotating segments per session. Local reports go to `reports/` (ignored, not committed).
+
+---
+
+## 8. Current Version & Frozen Baselines
 
 | Item | Value |
 |---|---|

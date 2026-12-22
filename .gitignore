@@ -11,6 +11,7 @@ __pycache__/
 seedpool_state.json
 seedpool_state.json.tmp
 seedpool_audit.jsonl
+seedpool.lock
 seedpool_*.bin
 
 # 临时提交消息文件
@@ -52,11 +53,13 @@ analyze_bin.py
 calibrate_pay.py
 contrib.py
 rng_tests.py
-rtp_sim.py
 source_parity.py
 tune_math.py
 test_*.js
 test_dual_source.py
+
+# 长稳公平性流水线本地报告（生成物，不入库）
+reports/
 
 # 随机源审计脚本的运行产物（报告 / 中间数据，按需重生成，不入库）
 audit_random_raw.json

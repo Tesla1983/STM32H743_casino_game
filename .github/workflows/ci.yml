@@ -67,7 +67,12 @@ jobs:
       - name: 语法检查
         run: |
           python -m py_compile rng_audit.py trng_server.py start_casino.py \
-            slot/entropy.py slot/drbg_py.py slot/seedpool.py slot/analyze.py
+            slot/entropy.py slot/drbg_py.py slot/seedpool.py slot/analyze.py \
+            fairness_pipeline.py tools/verify/fairness_pipeline_test.py
+      - name: 长稳公平性流水线口径自测（拒绝采样/骰宝解析RTP/7张牌型/固定种子确定性）
+        run: python tools/verify/fairness_pipeline_test.py
+      - name: 长稳公平性流水线 CI 小规模（五游戏 2 万手固定种子 + 统计检验）
+        run: python fairness_pipeline.py --hands 20000 --source fixed --seed ci-fairness-v1 --alpha 0.001 --json /tmp/ci_fairness.json --md /tmp/ci_fairness.md --quiet
       - name: 固件协议模拟桩 fuzz（行状态机 + 严格解析 + 签名器命令，4000 轮）
         run: python tools/verify/fw_protocol_sim.py
       - name: RNG 供数可靠性故障注入（RNG-01..13：错误计数/长度/CRC/并发/短数据/能力协商/溢出边界）
