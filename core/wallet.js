@@ -70,9 +70,10 @@ window.CasinoCore = window.CasinoCore || {};
      一律拒绝（防幽灵幂等），余额只读保留。键缺失 = 旧版本钱包/正常降级 → 视为有效
      （向后兼容，不阻断既有降级场景）。 */
   var MIRRORVALID_KEY = "slot_mirrorvalid";
+  var _mvSeq = 0;   /* 进程内单调代次：避免同毫秒多次写标记产生相同原文 */
   function _mvWrite(state) {
     try {
-      var v = JSON.stringify({ v: 1, s: state, t: Date.now() });
+      var v = JSON.stringify({ v: 1, s: state, t: Date.now(), g: ++_mvSeq });
       localStorage.setItem(MIRRORVALID_KEY, v);
       return localStorage.getItem(MIRRORVALID_KEY) === v;
     } catch (eMV) { return false; }
@@ -2236,20 +2237,35 @@ window.CasinoCore = window.CasinoCore || {};
     this.journal = loadJournal();
   };
 
+  /* R35.4 P1-2：每次 legacy 操作前实时重读持久化镜像标记（代次 = 标记原文）。
+     代次变化 → 重算 _mirrorBlocked 并废弃 _st/差分缓存：
+       · 进入 rebuilding/invalid：已运行的旧 Legacy 实例立即阻断资金与幂等操作；
+       · 回到 ready：旧实例丢弃旧内存 _st，下次 _legacyEnsure 从最新镜像重载，
+         绝不用旧内存状态覆盖刚恢复的快照。
+     未变化时代次命中（一次 getItem），开销可忽略。标记缺失 = 旧钱包兼容放行。 */
+  Wallet.prototype._mvCheck = function () {
+    var raw = null;
+    try { raw = localStorage.getItem(MIRRORVALID_KEY); } catch (eMV3) { raw = "invalid"; }
+    var gen = (raw === null) ? "absent" : raw;
+    if (this._mvGen === gen) return !!this._mirrorBlocked;
+    this._mvGen = gen;
+    var s = _mvRead();
+    this._mirrorBlocked = (s === "rebuilding" || s === "invalid");
+    if (this._st) {
+      this._st = null;
+      this.journal = loadJournal();
+      this._pendSynced = null;
+      this._ssSynced = null;
+      this._qSynced = null;
+    }
+    if (this._mirrorBlocked && typeof console !== "undefined" && console.warn)
+      console.warn("[wallet] legacy 镜像有效性标记为 " + s + "（恢复未完成/不一致），资金变更与幂等判定已阻断");
+    return !!this._mirrorBlocked;
+  };
+
   /* legacy 内存状态懒加载：优先单键原子状态；缺失/损坏回退旧三键（升级兼容） */
   Wallet.prototype._legacyEnsure = function () {
-    if (this._st) return this._st;
-    /* R35.3：镜像有效性门禁——恢复时镜像重建未完成（rebuilding/invalid 标记持久化）
-       → 本 legacy 钱包置 _mirrorBlocked：资金变更 fail-closed、幂等证据查询拒绝。
-       键缺失（absent）= 旧版本钱包/正常降级场景 → 视为有效（向后兼容）。
-       每次进入 legacy 状态时重读（_legacyEnsure 在 _sync 后被反复调用，此处在
-       _st 缓存建立前只执行一次，blocked 判定固化到本实例生命周期）。 */
-    if (this._mirrorBlocked === undefined) {
-      var mv353 = _mvRead();
-      this._mirrorBlocked = (mv353 === "rebuilding" || mv353 === "invalid");
-      if (this._mirrorBlocked && typeof console !== "undefined" && console.warn)
-        console.warn("[wallet] legacy 镜像有效性标记为 " + mv353 + "（恢复未完成/不一致），资金变更与幂等判定已阻断");
-    }
+    this._mvCheck();   /* 代次变化即废弃 _st（见上）——不能再无条件早退 */
     if (this._st) return this._st;
     var raw = null;
     try { raw = JSON.parse(localStorage.getItem(STATE_KEY)); } catch (e) {}
@@ -3724,7 +3740,20 @@ window.CasinoCore = window.CasinoCore || {};
         return { ok: false, error: "bad_backup" };
       }
       if (self.backend === "idb" && self._store && self._store.restoreFullBackup) {
+        /* R35.4 P1-1：rebuilding 标记前移到 IDB 破坏性恢复事务**之前**。
+           此前标记在 _rebuildLegacyMirrorAfterRestore 内才写，若 restoreFullBackup
+           已提交但 snapshot()/镜像刷新失败，旧 Legacy 独立镜像仍会被当作有效账本。
+           现在：标记写不进 → 直接拒绝恢复（DB 未触碰）；仅当 restoreFullBackup
+           确认失败（预校验失败/事务 abort，DB 原库不变）才还原原标记；一旦恢复
+           事务提交成功，后续 snapshot/镜像重建的任何失败都保持 rebuilding。 */
+        var prevMv354 = null;
+        try { prevMv354 = localStorage.getItem(MIRRORVALID_KEY); } catch (eMv0) {}
+        if (!_mvWrite("rebuilding")) {
+          return { ok: false, error: "mirror_marker_unwritable" };
+        }
+        var dbCommitted354 = false;
         return self._store.restoreFullBackup(backup).then(function (counts) {
+          dbCommitted354 = true;   /* 单事务已提交：此后任何失败都不得还原标记 */
           /* R34-1：预校验（store 双向一致 + sha + 行数）已前置到写库之前，
              写库本身是单事务原子操作（失败 abort 原库不变），此处只剩读回计数复核 */
           var mismatch = [];
@@ -3762,11 +3791,20 @@ window.CasinoCore = window.CasinoCore || {};
                        detail: eRb && eRb.message ? eRb.message : "rebuild_failed" };
             });
           }).catch(function (eSnap) {
-            /* 快照刷新失败不掩盖恢复成功——钱包数据已一致，镜像下次操作时自愈 */
+            /* R35.4 P1-1：DB 已回到旧备份，但快照刷新失败 → 保持 rebuilding 标记，
+               旧 Legacy 镜像不得被当作有效账本（返回 warn 不掩盖恢复成功） */
             return { ok: true, restored: true, backend: "idb", counts: counts, warn: "mirror_refresh_skipped",
-                     detail: eSnap && eSnap.message ? eSnap.message : "" };
+                     detail: eSnap && eSnap.message ? eSnap.message : "", mirrorValid: "rebuilding" };
           });
         }).catch(function (e) {
+          /* 仅在确认 DB 恢复事务未提交（预校验失败/事务 abort）时还原原标记；
+             还原失败也保持 rebuilding（fail-closed，宁可阻断不可放行）。 */
+          if (!dbCommitted354) {
+            try {
+              if (prevMv354 === null) localStorage.removeItem(MIRRORVALID_KEY);
+              else localStorage.setItem(MIRRORVALID_KEY, prevMv354);
+            } catch (eMvR) {}
+          }
           return _mapRestoreError(e && e.message ? e.message : "");
         });
       }
@@ -4055,7 +4093,7 @@ window.CasinoCore = window.CasinoCore || {};
       Wallet.prototype[name] = function () {
         var self = this, args = arguments;
         return this.ready.then(function () {
-          if (self.backend === "legacy" && self._mirrorBlocked) {
+          if (self.backend === "legacy" && self._mvCheck()) {
             return Promise.resolve().then(function () { return DENY[name].call(self); });
           }
           return orig.apply(self, args);
@@ -4069,7 +4107,7 @@ window.CasinoCore = window.CasinoCore || {};
     Wallet.prototype.setTo = function (target, type) {
       var self = this, args94 = arguments;
       return this.ready.then(function () {
-        if (self.backend === "legacy" && self._mirrorBlocked) {
+        if (self.backend === "legacy" && self._mvCheck()) {
           return Promise.reject(new Error("setTo: mirror_invalid"));
         }
         return origSetTo.apply(self, args94);

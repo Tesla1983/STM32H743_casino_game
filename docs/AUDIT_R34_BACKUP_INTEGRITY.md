@@ -301,7 +301,75 @@ legacy 并发 10 次下注）：10 笔下注全成功、10 条唯一 PENDING、c
 40×50ms→100×120ms（12s），真实数据丢失不会收敛（链守恒断言兜底）。加固提交
 （740a668）CI run #61 全绿。
 
-## 十一、已知限制（如实记录）
+## 十一、R35.4 追加（外部复审最后收尾：恢复时序保护与旧实例动态门禁）
+
+### 评审采纳结论
+
+R35.3 复审确认镜像有效性标记方向正确，但仍发现两个 P1 恢复时序边界：
+
+- **P1-1：snapshot() 失败时标记尚未生效**——`importWalletBackup` 原顺序为
+  `restoreFullBackup → snapshot → _rebuildLegacyMirrorAfterRestore`（标记在重建
+  函数内部才写）。若 IDB 恢复事务已提交但紧接的 `snapshot()` 失败，旧 Legacy
+  独立镜像仍在、`_mirrorFrom` 未执行、标记仍是 ready/absent → 降级后旧镜像被
+  当有效账本，重新引入幽灵幂等/错误资金操作。
+- **P1-2：已运行的 Legacy 钱包实例不会重读标记**——`_legacyEnsure` 首行
+  `if (this._st) return this._st` 早退，`_mirrorBlocked` 只在 `_st` 建立前读取
+  一次；拒绝层检查的是实例缓存字段。跨标签页场景中，标签页 B 开始恢复写
+  `rebuilding`，已运行的标签页 A 仍以缓存 `_st` 继续下注/结算，绕过新保护；且
+  `ready` 后旧实例不会丢弃旧内存态，可能用旧 `_st` 覆盖新恢复快照。
+
+### 实现（core/wallet.js）
+
+1. **标记前移到 IDB 恢复事务之前**：`importWalletBackup` IDB 分支入口先读旧标记
+   `prevMv354` → `_mvWrite("rebuilding")`（写不进直接返回
+   `{ok:false, error:"mirror_marker_unwritable"}`，**不触碰 DB**）→ 再调用
+   `restoreFullBackup`。仅当 `restoreFullBackup` 确认失败（`dbCommitted354=false`，
+   预校验失败或事务 abort，DB 原库不变）才还原原标记；一旦恢复事务提交成功，
+   后续 `count_mismatch` / `balance_invalid` / `snapshot()` 失败 /
+   `_mirrorFrom` 失败 / 镜像重建失败**一律保持 rebuilding**。snapshot 失败返回
+   `warn: "mirror_refresh_skipped"` 并附 `mirrorValid: "rebuilding"`。
+2. **标记单调代次 + 动态门禁 + 缓存失效**：`_mvWrite` 增加进程内单调 `g` 字段
+   （避免同毫秒重写产生相同原文）；新增 `Wallet.prototype._mvCheck()`——每次
+   legacy 操作前实时重读 `slot_mirrorvalid` 原文作为**代次**，与 `this._mvGen`
+   比对：
+   - 代次未变 → 复用 `this._mirrorBlocked`（一次 getItem，开销可忽略）；
+   - 代次变化 → 重算 `_mirrorBlocked` 并**废弃 `_st` / journal / 差分缓存**
+     （`_pendSynced`/`_ssSynced`/`_qSynced`）；`rebuilding/invalid` 时旧实例
+     立即阻断资金与幂等操作，`ready` 后下次 `_legacyEnsure` 从最新镜像重载，
+     绝不沿用旧内存态覆盖恢复快照。
+   - `_legacyEnsure` 入口改调 `_mvCheck()`（不再无条件早退）；
+     `installMirrorBlockedGuards` 与 `setTo` 包装器的判定改为实时 `_mvCheck()`。
+   - 标记缺失 = absent = 视为有效（向后兼容旧钱包与正常降级）。
+
+### 测试（FI-95 / FI-96 组，FI 200→207）
+
+- **FI-95 / 95b**：注入 `snapshot()` 失败（DB 已提交）→ 返回
+  `mirror_refresh_skipped` 且 `slot_mirrorvalid=rebuilding` → 模拟 IDB 不可用
+  新建 legacy → round-B 幽灵幂等阻断、下注 fail-closed、余额只读保留。
+- **FI-95c 对照组**：正常恢复写 `ready` → 降级后 round-A 幂等证据完整、
+  round-B 不复活、可下注。
+- **FI-95d**：注入标记键写失败 → 恢复前终止（`mirror_marker_unwritable`）、
+  IDB 余额与注入前完全一致（未触碰 DB）。
+- **FI-96a**：前置——已运行 Legacy 实例缓存 `_st`、`_mirrorBlocked=false`，
+  round-B 可查且可下注。
+- **FI-96b**：外部写 `rebuilding` → 同一旧实例下注/结算 fail-closed、
+  `settlementByKey` 拒绝（旧实例实时感知标记变化）。
+- **FI-96c**：外部完成恢复写 `ready` 且镜像更新到备份时点 → 同一旧实例废弃旧
+  `_st` 重载最新镜像（round-A 可查、round-B 不复活、余额=50500、可下注）。
+
+### 实现注记
+
+- FI-95d 首版断言写死 `51000`，但 FI-95c 对照组已正常恢复使 DB 回到 `50500`——
+  改为动态读取注入前基线余额比对「DB 原库不变」，测试先于提交修正。
+
+### Release 1.0 状态
+
+R35.4 通过后正式冻结 **STM32H743 Casino Game — Core & Wallet Reliability
+Release 1.0**（wallet_idb 141 + FI 207 + 全量回归绿，CI 全绿）。冻结后只接受
+实际发现的 Bug、兼容性修复与必要维护；硬件验收（真机 TRNG/串口供数/断电测试）、
+RNG_SIGNER 业务接入、备份页面 UI 保持独立记录，不阻塞软件里程碑。
+
+## 十二、已知限制（如实记录）
 
 - 真机断电恢复测试未做（用户指示）；H743 真机 flash 寄存器序列未实测。
 - dice_browser_smoke 本机 3/7 既有失败（R32 起即存在，CI 环境通过；非本轮引入）。

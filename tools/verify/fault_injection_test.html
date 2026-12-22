@@ -4275,6 +4275,129 @@ window.runFaultTests = async function () {
       JSON.stringify({ be: be94d, total: legD94 && legD94.total, bet: betD94 != null }));
   }
 
+  /* FI-95（R35.4 评审 P1-1）：IDB 恢复事务已提交，但 snapshot() 失败 →
+     rebuilding 标记必须已在恢复事务之前写入并保持（不能只 warn mirror_refresh_skipped
+     而放行旧 Legacy 独立镜像）；随后 IDB 不可用新建 legacy Wallet → 旧镜像不得被
+     当作有效账本（幽灵幂等 round-B 阻断、下注 fail-closed、余额只读）。
+     对照组：正常恢复 → ready → 降级后 round-A 幂等证据完整、round-B 不复活。 */
+  await reset();
+  {
+    var w95 = new CC.Wallet("slot"); await w95.ready;
+    await w95.setTo(50000, "TOPUP");
+    var bet95a = await w95.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    await w95.slotSettle(bet95a.txn.id, 1500, "round-A");
+    var bk95 = await w95.exportWalletBackup();
+    /* 备份后新结算 round-B（恢复前旧镜像与 IDB 都含 round-B） */
+    var bet95b = await w95.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    await w95.slotSettle(bet95b.txn.id, 1500, "round-B");
+    var origSnap95 = w95._store.snapshot;
+    w95._store.snapshot = function () { return Promise.reject(new Error("simulated snapshot failure")); };
+    var rs95 = null;
+    try { rs95 = await w95.importWalletBackup(bk95.backup); }
+    finally { w95._store.snapshot = origSnap95; }
+    var mvSt95 = (function () { try { return JSON.parse(localStorage.getItem("slot_mirrorvalid")).s; } catch (e) { return null; } })();
+    t("FI-95 snapshot 失败但 DB 已提交 → 恢复带 warn 且 rebuilding 标记已生效",
+      rs95 && rs95.ok === true && rs95.warn === "mirror_refresh_skipped" && mvSt95 === "rebuilding",
+      JSON.stringify({ warn: rs95 && rs95.warn, mv: mvSt95, mirrorValid: rs95 && rs95.mirrorValid }));
+    /* 降级：IDB 不可用 → 旧镜像不得被当有效账本 */
+    var origOpen95 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("simulated idb failure")); };
+    var wLeg95 = new CC.Wallet("slot");
+    var be95 = await wLeg95.ready;
+    var legB95 = null;
+    try { legB95 = await wLeg95.settlementByKey("slot|round-B"); } catch (eB95) {}
+    var betBlock95 = await wLeg95.slotBet(100, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    var bal95 = wLeg95.balance();
+    CC.IdbStore.open = origOpen95;
+    t("FI-95b 降级后旧镜像不被放行：round-B 幽灵幂等阻断、下注 fail-closed、余额只读",
+      be95 === "legacy" && legB95 == null && betBlock95 == null && bal95 > 0,
+      JSON.stringify({ be: be95, roundB: legB95 && "LEAKED", bet: betBlock95 && "ALLOWED", bal: bal95 }));
+    /* 对照组：正常恢复 → ready → 降级后 round-A 可查、round-B 不复活 */
+    var rs95b = await w95.importWalletBackup(bk95.backup);
+    var mvSt95b = (function () { try { return JSON.parse(localStorage.getItem("slot_mirrorvalid")).s; } catch (e) { return null; } })();
+    var wLeg95b = null;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("simulated idb failure")); };
+    wLeg95b = new CC.Wallet("slot");
+    var be95b = await wLeg95b.ready;
+    var legA95b = null, legB95b = null;
+    try { legA95b = await wLeg95b.settlementByKey("slot|round-A"); } catch (eA95b) {}
+    try { legB95b = await wLeg95b.settlementByKey("slot|round-B"); } catch (eB95b) {}
+    var betOk95b = await wLeg95b.slotBet(100, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    CC.IdbStore.open = origOpen95;
+    t("FI-95c 对照组：正常恢复写 ready、降级后 round-A 可查、round-B 不复活、可下注",
+      rs95b && rs95b.ok === true && !rs95b.warn && mvSt95b === "ready" &&
+      be95b === "legacy" && legA95b && legA95b.total === 1500 &&
+      (legB95b == null || legB95b.archived !== true) && betOk95b != null,
+      JSON.stringify({ mv: mvSt95b, a: legA95b && legA95b.total, c: legB95b ? "present" : "gone", bet: betOk95b != null }));
+    /* FI-95d：标记本身写不进 → 必须在 IDB 恢复事务之前终止（DB 原库不变） */
+    var balBefore95d = (await w95._store.balances()).credits;
+    var origSet95d = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k) === "slot_mirrorvalid") throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      return origSet95d.call(this, k, v);
+    };
+    var rs95d = null;
+    try { rs95d = await w95.importWalletBackup(bk95.backup); }
+    finally { Storage.prototype.setItem = origSet95d; }
+    var balAfter95d = (await w95._store.balances()).credits;
+    t("FI-95d 标记写不进 → 恢复前终止（mirror_marker_unwritable）、IDB 原库不变",
+      rs95d && rs95d.ok === false && rs95d.error === "mirror_marker_unwritable" && balAfter95d === balBefore95d,
+      JSON.stringify({ err: rs95d && rs95d.error, before: balBefore95d, after: balAfter95d }));
+  }
+
+  /* FI-96（R35.4 评审 P1-2）：已运行 Legacy 实例不会重读标记 → 跨标签页恢复绕过保护。
+     场景：先创建已初始化 Legacy Wallet（_st 已缓存、_mirrorBlocked=false）；
+     另一标签页模拟恢复写 rebuilding → 旧实例必须立即拒绝下注/结算/幂等查询；
+     恢复完成写 ready 且镜像更新到备份时点 → 旧实例必须废弃旧 _st、重载最新镜像，
+     不得用旧内存状态覆盖恢复快照。 */
+  await reset();
+  {
+    var w96 = new CC.Wallet("slot"); await w96.ready;
+    await w96.setTo(50000, "TOPUP");
+    var bet96a = await w96.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    await w96.slotSettle(bet96a.txn.id, 1500, "round-A");
+    var bk96 = await w96.exportWalletBackup();
+    var bet96b = await w96.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    await w96.slotSettle(bet96b.txn.id, 1500, "round-B");
+    var origOpen96 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("simulated idb failure")); };
+    var wLeg96 = new CC.Wallet("slot");
+    var be96 = await wLeg96.ready;
+    /* 旧实例已缓存 _st 与 _mirrorBlocked=false，确认正常运行（round-B 可查、可下注） */
+    var preLegB96 = await wLeg96.settlementByKey("slot|round-B");
+    var preBet96 = await wLeg96.slotBet(100, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    t("FI-96a 前置：已运行 Legacy 实例缓存 _st、round-B 可查且可下注",
+      be96 === "legacy" && preLegB96 && preLegB96.total === 1500 && preBet96 != null,
+      JSON.stringify({ be: be96, b: preLegB96 && preLegB96.total, bet: preBet96 != null }));
+    /* 模拟另一标签页开始恢复：写 rebuilding 标记（不改本页实例内存） */
+    localStorage.setItem("slot_mirrorvalid", JSON.stringify({ v: 1, s: "rebuilding", t: Date.now(), g: 9601 }));
+    var blockedBet96 = await wLeg96.slotBet(100, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    var blockedSettle96 = await wLeg96.slotSettle(null, 100, "round-96-blocked");
+    var blockedLeg96 = await wLeg96.settlementByKey("slot|round-B");
+    t("FI-96b 旧实例实时感知 rebuilding：下注/结算 fail-closed、幂等查询拒绝",
+      blockedBet96 == null && blockedSettle96 && blockedSettle96.ok === false &&
+      blockedSettle96.already === "mirror_invalid" && blockedLeg96 == null,
+      JSON.stringify({ bet: blockedBet96 && "ALLOWED", settle: blockedSettle96 && blockedSettle96.already,
+                       idemp: blockedLeg96 && "LEAKED" }));
+    /* 模拟另一标签页完成恢复：写 IDB 备份 + 镜像与标记 ready（保持 IDB 不可用） */
+    CC.IdbStore.open = origOpen96;
+    var w96b = new CC.Wallet("slot"); await w96b.ready;
+    var rs96 = await w96b.importWalletBackup(bk96.backup);
+    CC.IdbStore.open = function () { return Promise.reject(new Error("simulated idb failure")); };
+    /* 旧实例继续操作：必须废弃旧 _st、重载最新镜像（round-A 可查、round-B 不复活） */
+    var freshLegA96 = await wLeg96.settlementByKey("slot|round-A");
+    var freshLegB96 = await wLeg96.settlementByKey("slot|round-B");
+    var freshBal96 = wLeg96.balance();
+    var freshBet96 = await wLeg96.slotBet(100, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    CC.IdbStore.open = origOpen96;
+    t("FI-96c 恢复 ready 后旧实例重载最新镜像（round-A 可查、round-B 不复活、余额一致、可下注）",
+      rs96 && rs96.ok === true && !rs96.warn && freshLegA96 && freshLegA96.total === 1500 &&
+      (freshLegB96 == null || freshLegB96.archived !== true) &&
+      freshBal96 === 50500 && freshBet96 != null,
+      JSON.stringify({ a: freshLegA96 && freshLegA96.total, b: freshLegB96 ? "present" : "gone",
+                       bal: freshBal96, bet: freshBet96 != null }));
+  }
+
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");
   return results;
