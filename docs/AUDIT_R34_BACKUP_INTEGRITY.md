@@ -180,7 +180,52 @@ R35.1 后正式冻结核心功能：**STM32H743 Casino Game — Core & Wallet Re
 Release 1.0**。此后只接受错误修复、兼容性修复与必要维护。硬件验收与真机断电测试
 独立记录，不作为软件冻结阻塞项。
 
-## 九、已知限制（如实记录）
+## 九、R35.2 追加（外部复审三点收尾：封存混合分块 + 读失败误判 + 排序假设）
+
+外部复审确认 R35.1 方向正确但暂缓封版，指出两个 P1 与两个 P2，本轮全部修复：
+
+| 复审意见 | 落地 |
+| --- | --- |
+| **P1-1** 封存混合分块清理误删有效指纹：某分块同时含有效历史指纹（hash_A）与备份后新增指纹（hash_B）时，R35.1 的增量式写法跳过已在 `curMap` 的 hash_A → 不进 writes → 清理阶段发现 hash_B 过期 → **整块删除连 hash_A 一起丢**；反之进入 writes 的混合分块又留下过期指纹。指纹粒度处理在冻结段语义下不可行（段元数据/布隆/链覆盖整个分块） | **段协议整体采纳**：恢复成功后 IDB 的封存台账（sealManifest/sealSegments）已随备份回到备份时点（权威状态）。重建 = 按台账段号逐段重写本地分块（每段一个 `slot_settleseal_<seq-1>`，保持「分块序号 = 段序号-1」协议不变量；记录按段号 `s` 分组、`cleanValue` 去内嵌段号）+ **本地台账整体替换**为 IDB 内容（单体/分页两种格式，`_sealPageDigest` 分页摘要 + Root Marker 重算，off 只增不减）。offloaded 段本地分块不动（记录已外置，台账布隆恢复到备份时点，过期指纹查询经台账 miss）。IDB 无台账但有封存行（`archiveHistory` 直写未触发台账同步）→ 构造单 open 段台账并入全部无段号记录。写入全部成功才清协议外旧键，任一失败整体回滚（undo 链） |
+| **P1-2** IDB 读取失败被当空数据清空旧镜像：`listWinEvents`/`listArchivedSettlements` 出错 resolve 空数组（真值）→ 重建函数继续 `delKeys` 清光镜像；`exportSettleSeals` 出错 resolve null 被静默跳过且整体仍返回 ok:true（伪装成功） | ①四张权威表读取函数全部改 **reject**（与空表严格区分）；②`exportSealManifest`（新增 IDB 只读导出：台账 + 段头）并入**前置并行读取**——任意一张（含台账）读取失败即整体短路返回 `{ok:false, reason:"mirror_read_failed", missing:[...]}`，不做任何镜像重建与清理，杜绝「hot 失败但 arc 成功」的混合半更新；③写入阶段两阶段提交：分块+台账+Root Marker 全部写入并读回成功才清理，任一失败整体回滚且恢复结果带 `mirror_rebuild_skipped` |
+| **P2** `_sealChunkState` 排序假设：调用传入 `_lsKeys()` 原始结果（枚举序）而其假定已按序号排序；仓库已有 `_sealChunkKeys()` 排序函数未使用 | 已随 P1-1 重写消除（新实现不依赖 `_sealChunkState` 的当前分块游标语义；台账段号直接确定分块键位） |
+| **P2** 补充封存恢复及故障测试 | 见下方 R35.2 测试 |
+
+### R35.2 测试（+14 项）
+
+- `wallet_idb_test.html` **R35.2-a0~a5（评审测试 A：混合封存分块恢复）**：备份时点
+  round-A/round-B 归档（冷表 cap=1 溢出封存 hash_A）→ 备份 → 新增 round-C 归档封存
+  → 恢复较早备份 → 模拟 IDB 不可用新建 Wallet 进 legacy → 断言：恢复成功无 warn、
+  IDB 权威状态正确（round-A/B 封存可查、round-C 不复活）、**降级后 hash_A/hash_B
+  均可查（混合分块有效历史不丢失——P1-1 核心）**、过期指纹 round-C 不可查、
+  legacy 台账格式合法且段数与 IDB 一致。本页 134 → 141 项通过。
+- `fault_injection_test.html` **FI-92a~d（评审测试 B/C：权威表读取失败）**：
+  归档表读失败 / 统计队列读失败 / 封存台账导出失败 → 三者均返回
+  `mirror_rebuild_skipped`（detail `mirror_read_failed`）且旧镜像**逐键不变**
+  （含 `slot_arcsettle_` / `slot_winq_` / 分块与台账）；FI-92d 对照组证明注入真实
+  改变行为（无注入恢复成功、过期键被清）。
+- `fault_injection_test.html` **FI-93/93b（评审测试 D：写失败）**：注入封存分块键
+  配额写失败 → 整体回滚，旧分块与台账**逐键保留**（fail-closed）、恢复结果带 warn；
+  FI-93b 对照组：回滚不破坏后续正常恢复（降级后幂等证据 total=1500 可查）。
+  本页 189 → 195 项通过。
+
+### R35.2 全量回归
+
+core 14 + bj 36 + baccarat 11 + fairness 18 + seal_auth 15 + wallet_idb 141 + FI 195
++ e2e 48 + pages_load + capacity 2 + fw_sim 4000 轮 + py_compile + signer host test（ALL OK）
++ rng_audit（demo/reseed 层）全绿。dice_browser_smoke 本机 3/7 失败为既有环境差异
+（stash 对照 0d443cb 同样失败；CI Chrome 通过），非本轮引入。
+
+### 实现注记（R35.2 落地过程中发现并修复的次生缺陷）
+
+①分组首版 `pend352[sk] = {}` 再写 `grp0[sk] = rec` 产生 `{hash: {hash: rec}}` 双重
+嵌套（诊断 3 `chunk0Raw` 暴露），修正为 pend 值 = 记录本体；②IDB 无台账分支首版
+只改了 `man352.segments` 而下游循环/写入读的是旧 `segs352`（空数组）→ 分块没写、
+台账被写成空段，修正为同步更新 `segs352`。两处均未进入提交，测试先于提交发现。
+③测试修复：R35.1 遗留的 `delete CC.IdbStore.open` 会把 IdbStore 原型 open 删掉
+（后续用例崩溃），改为保存/恢复引用。
+
+## 十、已知限制（如实记录）
 
 - 真机断电恢复测试未做（用户指示）；H743 真机 flash 寄存器序列未实测。
 - dice_browser_smoke 本机 3/7 既有失败（R32 起即存在，CI 环境通过；非本轮引入）。

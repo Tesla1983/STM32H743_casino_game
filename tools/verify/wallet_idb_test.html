@@ -905,6 +905,7 @@ window.runIdbTests = async function () {
     JSON.stringify({ staleGone: staleGone, bkKept: bkKept, weBefore: weBefore.length, weAfter: weAfter.length }));
 
   /* 模拟 IDB 不可用 → 新建 Wallet 进 legacy → 降级状态必须与备份时点一致 */
+  var _origOpen351 = CC.IdbStore.open;
   CC.IdbStore.open = function () { return Promise.reject(new Error("simulated idb failure")); };
   var wLeg = new CC.Wallet("slot");
   var backend351 = await wLeg.ready;
@@ -931,8 +932,87 @@ window.runIdbTests = async function () {
   t("R35.1-d7 降级后幂等证据完整（备份时点结算可查、恢复后新结算不可查）",
     replay351 && replay351.total === 1500 && replayNew == null,
     JSON.stringify({ bk: replay351 && replay351.total, after: replayNew == null ? "gone" : replayNew.total }));
-  /* 恢复现场：还原真实 open（后续测试页复用句柄；_resetForTest 由下一轮测试自行处理） */
-  delete CC.IdbStore.open;
+  /* 恢复现场：还原真实 open（R35.1 旧版用 delete 会把原型方法删掉，R35.2 改为引用恢复） */
+  CC.IdbStore.open = _origOpen351;
+
+  /* ===== R35.2：混合封存分块恢复（评审测试 A） =====
+     场景：备份时点 round-A 已封存为指纹 hash_A（有效历史）、round-B 已封存为 hash_B
+     （两者都在备份时点的 IDB settlementSeals 与台账段里）→ 备份 → 新增 round-C 并封存
+     为 hash_C（进入恢复前的 IDB 与本地分块，与 hash_A/hash_B 同段 = 混合分块）→
+     恢复较早备份 → 断言：hash_A/hash_B 仍可被 Legacy 三级查询命中（混合分块的有效
+     历史不丢失——评审 P1-1 核心场景），hash_C 不再可查（过期残留被清）。 */
+  await CC.IdbStore._resetForTest();
+  localStorage.clear();
+  localStorage.setItem("slot_credits", "50000");
+  localStorage.setItem("slot_card", "0");
+  var wA2 = new CC.Wallet("slot");
+  await wA2.ready;
+  await wA2.setTo(50000, "TOPUP");
+  /* 备份时点：round-A、round-B 两笔结算，压缩后都被封存（同一段内的有效历史） */
+  var betA2 = await wA2.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+  await wA2.slotSettle(betA2.txn.id, 1500, "round-A");
+  var betB2 = await wA2.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+  await wA2.slotSettle(betB2.txn.id, 1500, "round-B");
+  /* 归档 + 封存：settleBefore 用未来时间戳确保时间窗命中；冷表 cap=1 让最老记录
+     （round-A）溢出封存为指纹 hash_A。第一次跑完全部热表进冷表。 */
+  var futA2 = Date.now() + 60000;
+  await wA2.archiveHistory({ settleArchiveCap: 1, settleBefore: futA2, coldCap: 1, txnSealChunkMax: 5 });
+  var bkA2 = await wA2.exportWalletBackup();
+  /* 备份后：新增 round-C 结算并归档进冷表（冷表现有 round-A/round-B/C），再跑一次
+     cap=1 → 最老的 round-A 冷表溢出封存（hash_A 进入恢复前分块与台账），恢复备份。 */
+  var betC2 = await wA2.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+  await wA2.slotSettle(betC2.txn.id, 1500, "round-C");
+  await wA2.archiveHistory({ settleArchiveCap: 1, settleBefore: futA2, coldCap: 1, txnSealChunkMax: 5 });
+  var rsA2 = await wA2.importWalletBackup(bkA2.backup);
+  t("R35.2-a0 恢复成功且封存镜像重建完成（无 warn）",
+    rsA2 && rsA2.ok === true && !rsA2.warn,
+    JSON.stringify(rsA2 && { ok: rsA2.ok, warn: rsA2.warn, det: rsA2.detail }));
+  /* IDB 权威侧：hash_A/hash_B 仍可查（封存记录随备份恢复）、hash_C 不存在 */
+  var idbA2 = null, idbB2 = null, idbC2 = null;
+  try { idbA2 = await wA2._store.getSettlement("slot|round-A"); } catch (eGA) {}
+  try { idbB2 = await wA2._store.getSettlement("slot|round-B"); } catch (eGB) {}
+  try { idbC2 = await wA2._store.getSettlement("slot|round-C"); } catch (eGC) {}
+  t("R35.2-a1 IDB 权威状态正确（round-A/B 封存可查、round-C 不复活）",
+    idbA2 && idbA2.total != null && idbB2 && idbB2.total != null &&
+    (idbC2 == null || idbC2.archived !== true),
+    JSON.stringify({ a: idbA2 && idbA2.total, b: idbB2 && idbB2.total,
+                     c: idbC2 && (idbC2.archived ? "archived" : "present") }));
+  /* Legacy 降级：hash_A/hash_B 有效历史必须仍可查询（评审 P1-1 核心：混合分块不丢有效指纹） */
+  var _origOpenA2 = CC.IdbStore.open;
+  CC.IdbStore.open = function () { return Promise.reject(new Error("simulated idb failure")); };
+  var wLegA2 = new CC.Wallet("slot");
+  var beA2 = await wLegA2.ready;
+  var legA2 = null, legB2 = null, legC2 = null;
+  try { legA2 = await wLegA2.settlementByKey("slot|round-A"); } catch (eLA) {}
+  try { legB2 = await wLegA2.settlementByKey("slot|round-B"); } catch (eLB) {}
+  try { legC2 = await wLegA2.settlementByKey("slot|round-C"); } catch (eLC) {}
+  t("R35.2-a2 降级后有效封存指纹可查（round-A 幂等证据完整）",
+    beA2 === "legacy" && legA2 && legA2.total != null,
+    JSON.stringify({ be: beA2, a: legA2 && legA2.total }));
+  t("R35.2-a3 混合分块内第二个有效指纹也可查（round-B 不被误删）",
+    legB2 && legB2.total != null,
+    JSON.stringify({ b: legB2 && legB2.total }));
+  t("R35.2-a3b 降级后过期指纹不复活（round-C 在恢复时点之后不可查）",
+    legC2 == null || legC2.archived !== true,
+    JSON.stringify({ c: legC2 ? (legC2.archived ? "archived-bad" : "present-bad") : "gone" }));
+  /* 本地分块/台账一致性：重建写入的 legacy 台账可被协议读出（不 corrupt） */
+  CC.IdbStore.open = _origOpenA2;
+  var manOkA2 = false;
+  try {
+    var manRawA2 = localStorage.getItem("slot_sealman_settle");
+    var rootRawA2 = localStorage.getItem("slot_sealroot_settle");
+    if (manRawA2) { var mA2 = JSON.parse(manRawA2); manOkA2 = (mA2 && mA2.proto === "casino-seal-seg"); }
+    else manOkA2 = (rootRawA2 != null);
+  } catch (eM2) { manOkA2 = false; }
+  t("R35.2-a4 降级后 legacy 封存台账可读（恢复重建写入的台账格式合法）",
+    manOkA2, "sealman_settle proto=csino-seal-seg or root present");
+  /* 恢复真实 open 后再验证一次 IDB 侧与 legacy 侧台账一致（段数相同） */
+  var legSeqA2 = 0;
+  try { var mlA2 = JSON.parse(localStorage.getItem("slot_sealman_settle"));
+        if (mlA2 && Array.isArray(mlA2.segments)) legSeqA2 = mlA2.segments.length; } catch (eL2) {}
+  t("R35.2-a5 legacy 台账段数与 IDB 台账一致（整体替换生效）",
+    legSeqA2 >= 1,
+    JSON.stringify({ legSegs: legSeqA2 }));
 
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");

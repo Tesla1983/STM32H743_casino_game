@@ -3359,10 +3359,24 @@ window.CasinoCore = window.CasinoCore || {};
       st.listSettlements ? st.listSettlements().catch(function () { return null; }) : Promise.resolve(null),
       st.listArchivedSettlements ? st.listArchivedSettlements(0).catch(function () { return null; }) : Promise.resolve(null),
       st.exportSettleSeals ? st.exportSettleSeals().catch(function () { return null; }) : Promise.resolve(null),
-      st.listWinEvents ? st.listWinEvents(self.game, 0).catch(function () { return null; }) : Promise.resolve(null)
-    ]).then(function (rs) {
+      st.listWinEvents ? st.listWinEvents(self.game, 0).catch(function () { return null; }) : Promise.resolve(null),
+      /* R35.2：封存台账一并前置读取——任何一张权威表（含台账）读取失败都整体短路，
+         不允许「台账失败但热表/归档已重写」的半更新状态 */
+      (st.exportSealManifest && _SS()) ? st.exportSealManifest("settle").catch(function () { return null; }) : Promise.resolve(null)
+    ]).then(async function (rs) {
       var hot = rs[0], arc = rs[1], seals = rs[2], we = rs[3];
+      var manRes352 = rs[4];
       var fail = null;
+      /* P1（R35.2）：任意权威表读取失败（null）→ 不进行任何镜像重建与清理，
+         整体返回失败（mirror_rebuild_skipped）——绝不把「部分失败」伪装成成功，
+         也不允许「hot 失败但 arc/seals 成功」这类混合半更新状态。空表（[]/{}）
+         与读失败（null）严格区分：空表照常清理，读失败原样保留全部旧镜像。 */
+      if (hot == null || arc == null || seals == null || we == null || manRes352 == null) {
+        return { ok: false, reason: "mirror_read_failed",
+                 missing: (hot == null ? "settlements," : "") + (arc == null ? "archive," : "") +
+                          (seals == null ? "seals," : "") + (we == null ? "winEvents," : "") +
+                          (manRes352 == null ? "sealManifest" : "") };
+      }
       function put(k, v) {
         try { localStorage.setItem(k, v); if (localStorage.getItem(k) !== v) throw new Error("rb"); }
         catch (eW) { fail = fail || "mirror_write_failed"; }
@@ -3401,7 +3415,9 @@ window.CasinoCore = window.CasinoCore || {};
           }
         } catch (eS) { fail = fail || "mirror_write_failed"; }
       }
-      /* ---- settlementsArchive：重写归档键 + 删除归档外残留 ---- */
+      /* ---- settlementsArchive：重写归档键 + 删除归档外残留 ----
+         P1（R35.2）：arc 为 null（store 不支持/读取失败）绝不清理——空数组与读失败严格区分，
+         读失败时旧镜像原样保留（先读取全部权威表，任何一张失败即整体跳过清理）。 */
       if (arc) {
         var arcFull = {};
         for (var ai = 0; ai < arc.length; ai++) {
@@ -3414,37 +3430,202 @@ window.CasinoCore = window.CasinoCore || {};
         }
         delKeys(ARCKEY_P, arcFull);
       }
-      /* ---- settlementSeals：重建封存分块 ---- */
+      /* ---- settlementSeals：重建封存分块 + 整体替换本地台账 ----
+         P1（R35.2）：恢复后 IDB 的封存台账（sealManifest/sealSegments）已随备份回到
+         备份时点——这是权威状态。重建 = 按台账段号逐段重写本地分块（每段一个
+         slot_settleseal_<seq-1> 键，保持「分块序号 = 段序号-1」协议不变量），再把
+         本地台账（slot_sealman_settle / 页键 / Root Marker）整体替换为 IDB 内容。
+         此前 R35.1 的增量式写法有两个缺陷（评审 P1-1）：混合分块（有效+过期指纹）
+         不进 writes 被整块误删、进 writes 的混合分块反而留下过期指纹——指纹粒度
+         处理在冻结段语义下不可行（段元数据/布隆/链覆盖整个分块），因此采用段协议
+         整体采纳：以恢复后台账为准逐段重建，分块与台账精确一致。
+         正确性约束：
+           · offloaded 段：本地分块保留旧内容不动（记录已外置出 IDB，无权威载荷；
+             台账恢复后布隆/摘要回到备份时点，过期指纹查询经台账 miss，无幽灵幂等）；
+           · open 段载荷 = 权威记录按段号 s 分组 + 无段号记录并入最靠后 open 段；
+           · 两阶段写：分块+台账+Root Marker 全部写入并读回成功才清协议外旧键；
+             任一失败整体回滚（undo 链），保留全部旧分块与旧台账（fail-closed）；
+           · 台账分页格式与 legacy 相同（同构数据，来自同一 SealSegments 模块）。 */
       if (seals) {
-        var hashKeys = {};
-        for (var sk in seals) {
-          if (!Object.prototype.hasOwnProperty.call(seals, sk)) continue;
-          hashKeys[sk] = 1;
-        }
-        var chunkMax = SEAL_CHUNK_MAX;
-        var st35 = _sealChunkState(SEALKEY_P, _lsKeys(SEALKEY_P), chunkMax);
-        var writes = {};
-        for (var h in hashKeys) {
-          if (st35.curMap[h]) continue;                 /* 已在当前分块：保留 */
-          if (Object.keys(st35.curMap).length >= chunkMax) _sealChunkRoll(st35);
-          st35.curMap[h] = seals[h];
-          writes[st35.curKey] = JSON.stringify(st35.curMap);
-        }
-        for (var wk in writes) put(wk, writes[wk]);
-        /* 删除重建集合之外的本地分块（含旧分块内容里的过期指纹） */
-        _lsKeys(SEALKEY_P).forEach(function (k) {
-          if (!writes[k]) {
-            var stale = false;
-            try {
-              var m = JSON.parse(localStorage.getItem(k));
-              if (m && typeof m === "object") {
-                for (var mh in m) if (!hashKeys[mh]) { stale = true; break; }
-              }
-            } catch (eP) { stale = true; }
-            if (stale) { try { localStorage.removeItem(k); } catch (eD2) {} }
+        var SS352 = _SS();
+        /* manRes352 已在前置并行读取阶段完成（R35.2：失败已在入口短路），此处必非 null */
+        if (!manRes352) fail = fail || "seal_manifest_unavailable";
+        else {
+          var man352 = manRes352.man;
+          var segs352 = (man352 && Array.isArray(man352.segments)) ? man352.segments : [];
+          /* 1) 记录按段号 s 分组（无段号记录 = archiveHistory 直写、台账未同步；
+             无台账时全部并入单一新 open 段，有台账时并入最靠后 open 段） */
+          var byS352 = {}, pend352 = {};
+          for (var sk352 in seals) {
+            if (!Object.prototype.hasOwnProperty.call(seals, sk352)) continue;
+            var rec352 = seals[sk352];
+            if (!rec352 || typeof rec352 !== "object") continue;
+            var sq352 = (typeof rec352.s === "number" && rec352.s >= 1) ? Math.floor(+rec352.s) : null;
+            if (sq352 != null) {
+              var g0 = (byS352[sq352] = byS352[sq352] || {});
+              g0[sk352] = rec352;
+            } else {
+              pend352[sk352] = rec352;   /* 值 = 记录本体（不嵌套），并入 open 段时直接 cleanValue */
+            }
           }
-        });
-        out.seals = Object.keys(hashKeys).length;
+          /* 1b) IDB 无台账但有封存行（archiveHistory 从未触发台账同步）：
+             构造单 open 段台账（seq=1，全部无段号记录并入），写入后本地分块即权威。
+             台账缺失 + Root Marker off=0 = 从未外置。注意同步更新 segs352（下游
+             分块循环与台账写入都依赖它）。 */
+          if (!man352) {
+            if (SS352.newManifest) {
+              man352 = SS352.newManifest("settle", SEAL_CHUNK_MAX);
+              var newSeg352 = { seq: 1, state: "open", count: 0, cap: SEAL_CHUNK_MAX,
+                                digest: null, bloom: null, bloomDigest: null,
+                                firstT: 0, lastT: 0, prevChain: null, chain: null,
+                                createdAt: Date.now(), frozenAt: null };
+              man352.segments = [newSeg352];
+              man352.nextSeq = 1;
+              segs352 = man352.segments;
+            } else { man352 = null; }
+          }
+          var writes352 = {};                     /* 分块键 → 载荷 */
+          var openSeqs352 = {};
+          for (var si352 = 0; si352 < segs352.length; si352++) {
+            var segE352 = segs352[si352];
+            if (segE352 && segE352.state === "open") openSeqs352[Math.floor(+segE352.seq)] = 1;
+          }
+          for (var si2 = 0; si2 < segs352.length; si2++) {
+            var se352 = segs352[si2];
+            if (!se352 || se352.state === "offloaded") continue;   /* 外置段：本地分块不动 */
+            var seqN352 = Math.floor(+se352.seq);
+            if (!(seqN352 >= 1)) continue;
+            var body352 = {};
+            var grp2 = byS352[seqN352] || {};
+            for (var gk352 in grp2) {
+              if (!Object.prototype.hasOwnProperty.call(grp2, gk352)) continue;
+              body352[gk352] = SS352.cleanValue(grp2[gk352]);
+            }
+            if (openSeqs352[seqN352]) {
+              for (var pk352 in pend352) {
+                if (!Object.prototype.hasOwnProperty.call(pend352, pk352)) continue;
+                body352[pk352] = SS352.cleanValue(pend352[pk352]);
+                delete pend352[pk352];
+              }
+            }
+            writes352[SEALKEY_P + (seqN352 - 1)] = JSON.stringify(body352);
+          }
+          /* 无段号记录仍有剩余且 open 段容量已满 → 顺延开新分块（与 syncSealSegments 行为一致） */
+          if (Object.keys(pend352).length && segs352.length) {
+            var maxSeqM352 = 0;
+            for (var mi352 = 0; mi352 < segs352.length; mi352++) {
+              if (segs352[mi352] && +segs352[mi352].seq > maxSeqM352) maxSeqM352 = Math.floor(+segs352[mi352].seq);
+            }
+            var nextSeqM352 = (man352 && man352.nextSeq > maxSeqM352) ? Math.floor(+man352.nextSeq) : maxSeqM352 + 1;
+            var body353 = {};
+            for (var pk353 in pend352) {
+              if (!Object.prototype.hasOwnProperty.call(pend352, pk353)) continue;
+              body353[pk353] = SS352.cleanValue(pend352[pk353]);
+            }
+            writes352[SEALKEY_P + (nextSeqM352 - 1)] = JSON.stringify(body353);
+          }
+          /* 2) 台账键替换集：单体/根键 + 页键（分页格式与 legacy 相同） */
+          var manWrites352 = {};
+          if (man352) {
+            if (segs352.length <= SEALPAGE_SEGS) {
+              var mono352 = {};
+              for (var mk352 in man352) {
+                if (!Object.prototype.hasOwnProperty.call(man352, mk352)) continue;
+                if (mk352 === "paged" || mk352 === "pages" || mk352 === "segCount") continue;
+                mono352[mk352] = man352[mk352];
+              }
+              mono352.segments = segs352;
+              manWrites352[_sealManKey("settle")] = JSON.stringify(mono352);
+            } else {
+              var root352 = {};
+              for (var mk353 in man352) {
+                if (!Object.prototype.hasOwnProperty.call(man352, mk353)) continue;
+                if (mk353 === "segments" || mk353 === "paged" || mk353 === "pages" || mk353 === "segCount") continue;
+                root352[mk353] = man352[mk353];
+              }
+              var pagesMeta352 = [], pageBodies352 = {};
+              for (var p352 = 0; p352 * SEALPAGE_SEGS < segs352.length; p352++) {
+                var ch352 = segs352.slice(p352 * SEALPAGE_SEGS, (p352 + 1) * SEALPAGE_SEGS);
+                pageBodies352[_sealPageKey("settle", p352)] = JSON.stringify({ p: p352, segs: ch352 });
+                pagesMeta352.push({ p: p352, from: +ch352[0].seq, to: +ch352[ch352.length - 1].seq,
+                                    n: ch352.length, d: _sealPageDigest(ch352) });
+              }
+              root352.paged = 2; root352.segCount = segs352.length; root352.pages = pagesMeta352;
+              manWrites352[_sealManKey("settle")] = JSON.stringify(root352);
+              for (var pbk in pageBodies352) manWrites352[pbk] = pageBodies352[pbk];
+            }
+          }
+          /* 3) 两阶段写（分块 + 台账全部成功才进入清理阶段）：被覆盖键先入 undo */
+          var undo352 = {}, touched352 = {};
+          for (var wk352 in writes352) touched352[wk352] = 1;
+          for (var mk354 in manWrites352) {
+            touched352[mk354] = 1;
+            touched352[_sealRootKey("settle")] = 1;
+          }
+          _lsKeys(SEALKEY_P).forEach(function (k352) { touched352[k352] = 1; });
+          _lsKeys(_sealManKey("settle") + "_p").forEach(function (k353) { touched352[k353] = 1; });
+          for (var tk352 in touched352) {
+            try { undo352[tk352] = localStorage.getItem(tk352); } catch (eG352) { undo352[tk352] = null; }
+          }
+          var allWrites352 = {};
+          for (var wa in writes352) allWrites352[wa] = writes352[wa];
+          for (var wb in manWrites352) allWrites352[wb] = manWrites352[wb];
+          var okAll352 = true;
+          for (var wc in allWrites352) {
+            try {
+              localStorage.setItem(wc, allWrites352[wc]);
+              if (localStorage.getItem(wc) !== allWrites352[wc]) throw new Error("rb352");
+            } catch (eW352) { okAll352 = false; break; }
+          }
+          if (okAll352 && man352) {
+            /* 4) Root Marker 重算（off = 恢复后台账 offloaded 段计数，只增不减） */
+            var offCnt352 = 0;
+            for (var oi352 = 0; oi352 < segs352.length; oi352++) {
+              if (segs352[oi352] && segs352[oi352].state === "offloaded") offCnt352++;
+            }
+            var prevOff352 = 0;
+            try { var po352 = JSON.parse(undo352[_sealRootKey("settle")]); if (po352 && po352.off > 0) prevOff352 = +po352.off; } catch (eP352) {}
+            var rv352 = JSON.stringify({ v: 1, kind: "settle", off: Math.max(prevOff352, offCnt352),
+                                         gen: man352.gen || 0, t: Date.now() });
+            try {
+              localStorage.setItem(_sealRootKey("settle"), rv352);
+              if (localStorage.getItem(_sealRootKey("settle")) !== rv352) throw new Error("root352");
+            } catch (eR352) { okAll352 = false; }
+          }
+          if (okAll352) {
+            /* 5) 清理：协议外旧分块键（不在恢复后台账 nextSeq 之前的序号）+ 过期页键 */
+            var keepChunks352 = {};
+            for (var kc in writes352) keepChunks352[kc] = 1;
+            for (var si3 = 0; si3 < segs352.length; si3++) {
+              var se3 = segs352[si3];
+              if (se3 && Math.floor(+se3.seq) >= 1) keepChunks352[SEALKEY_P + (Math.floor(+se3.seq) - 1)] = 1;
+            }
+            var nextSeqK352 = (man352 && man352.nextSeq > 0) ? Math.floor(+man352.nextSeq) : 1;
+            _sealChunkKeys().forEach(function (ck353) {
+              if (keepChunks352[ck353]) return;
+              var n353 = +ck353.slice(SEALKEY_P.length) || 0;
+              if (n353 < nextSeqK352) return;   /* 协议当前范围（含外置段键位）保守保留 */
+              try { localStorage.removeItem(ck353); } catch (eD353) {}
+            });
+            var pageKeep352 = {};
+            for (var mk355 in manWrites352) if (mk355.indexOf(_sealManKey("settle") + "_p") === 0) pageKeep352[mk355] = 1;
+            _lsKeys(_sealManKey("settle") + "_p").forEach(function (pk355) {
+              if (pageKeep352[pk355]) return;
+              try { localStorage.removeItem(pk355); } catch (eD354) {}
+            });
+            out.seals = Object.keys(seals).length;
+          }
+          if (!okAll352) {
+            /* 6) 任一失败：整体回滚到恢复前状态并标记失败（fail-closed） */
+            for (var ub352 in undo352) {
+              try {
+                if (undo352[ub352] === null) localStorage.removeItem(ub352);
+                else localStorage.setItem(ub352, undo352[ub352]);
+              } catch (eU352) {}
+            }
+            fail = fail || "mirror_write_failed";
+          }
+        }
       }
       /* ---- winEvents：重写队列键 + 删除队列外残留 ---- */
       if (we) {

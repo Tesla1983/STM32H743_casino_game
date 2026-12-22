@@ -1698,10 +1698,12 @@ window.CasinoCore = window.CasinoCore || {};
     });
   };
 
-  /* P2（R18）：待统计事件队列（与结算同事务写入；统计落盘后按 id ack 删除） */
+  /* P2（R18）：待统计事件队列（与结算同事务写入；统计落盘后按 id ack 删除）
+     R35.2：读取失败改 reject（不再 resolve 部分数据/空数组）——恢复后镜像重建必须
+     严格区分「空表」与「读取失败」，失败绝不当作空表清空旧镜像。 */
   Store.prototype.listWinEvents = function (game, limit) {
     var self = this;
-    return new Promise(function (resolve) {
+    return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["winEvents"], "readonly");
       var out = [];
       tx.objectStore("winEvents").getAll().onsuccess = function (e) {
@@ -1714,7 +1716,7 @@ window.CasinoCore = window.CasinoCore || {};
         if (limit && out.length > limit) out = out.slice(0, limit);
         resolve(out);
       };
-      tx.onerror = function () { resolve(out); };
+      tx.onerror = function () { reject(tx.error || new Error("listWinEvents error")); };
     });
   };
 
@@ -1784,11 +1786,12 @@ window.CasinoCore = window.CasinoCore || {};
   };
 
   /* P2（R25/R27）：归档 settlements 读取——按时间索引 t 反向游标分页（不整表 getAll），
-     返回按时间升序的 {skey, rec} 列表（最近 N 条真正是时间最新的 N 条，与主键字典序无关） */
+     返回按时间升序的 {skey, rec} 列表（最近 N 条真正是时间最新的 N 条，与主键字典序无关）。
+     R35.2：读取失败改 reject（与空表严格区分）。 */
   Store.prototype.listArchivedSettlements = function (limit) {
     var self = this;
     var lim = (limit && +limit > 0) ? Math.floor(+limit) : 0;
-    return new Promise(function (resolve) {
+    return new Promise(function (resolve, reject) {
       var out = [];
       var tx = self.db.transaction(["settlementsArchive"], "readonly");
       var store = tx.objectStore("settlementsArchive");
@@ -1800,15 +1803,16 @@ window.CasinoCore = window.CasinoCore || {};
         out.push({ skey: cur.primaryKey, rec: cur.value });
         cur.continue();
       };
-      tx.onerror = function () { resolve(out.reverse()); };
+      tx.onerror = function () { reject(tx.error || new Error("listArchivedSettlements error")); };
     });
   };
 
   /* R35.1-1：导出 settlementSeals 全表（哈希 → 封存指纹），供恢复后重建 legacy
-     slot_settleseal_ 分块；只读、失败 resolve null（调用方按跳过处理）。 */
+     slot_settleseal_ 分块；只读、失败 resolve null（调用方按跳过处理）。
+     R35.2：失败改 reject（与空表严格区分——读失败不得清空旧镜像）。 */
   Store.prototype.exportSettleSeals = function () {
     var self = this;
-    return new Promise(function (resolve) {
+    return new Promise(function (resolve, reject) {
       var tx = self.db.transaction(["settlementSeals"], "readonly");
       var out = {};
       tx.objectStore("settlementSeals").getAllKeys().onsuccess = function (ke) {
@@ -1820,7 +1824,33 @@ window.CasinoCore = window.CasinoCore || {};
           resolve(out);
         };
       };
-      tx.onerror = function () { resolve(null); };
+      tx.onerror = function () { reject(tx.error || new Error("exportSettleSeals error")); };
+    });
+  };
+
+  /* R35.2：只读导出封存台账 + 段头（恢复后整体替换 legacy 本地台账的权威数据源）。
+     sealManifest 主键 = kind（"settle"/"txn"），sealSegments 主键 = kind:seq。
+     无台账返回 { man: null, segs: [] }（全新/未启用封存协议），失败 reject。 */
+  Store.prototype.exportSealManifest = function (kind) {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var k = (kind === "txn" || kind === "settle") ? kind : "settle";
+      var tx = self.db.transaction(["sealManifest", "sealSegments"], "readonly");
+      var out = { man: null, segs: [] };
+      tx.objectStore("sealManifest").get(k).onsuccess = function (e) {
+        var m = e.target.result;
+        if (m && typeof m === "object") out.man = m;
+      };
+      var rng = null;
+      try { rng = IDBKeyRange.bound(k + ":", k + ":\uffff"); } catch (eR) { rng = null; }
+      if (rng) {
+        tx.objectStore("sealSegments").getAll(rng).onsuccess = function (e) {
+          var rows = e.target.result || [];
+          for (var i = 0; i < rows.length; i++) if (rows[i] && typeof rows[i] === "object") out.segs.push(rows[i]);
+        };
+      }
+      tx.oncomplete = function () { resolve(out); };
+      tx.onerror = tx.onabort = function () { reject(tx.error || new Error("exportSealManifest error")); };
     });
   };
 

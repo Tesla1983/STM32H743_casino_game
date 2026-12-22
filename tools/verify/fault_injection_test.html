@@ -4041,6 +4041,138 @@ window.runFaultTests = async function () {
 
   unpatchAll();
 
+  /* FI-92（R35.2 评审测试 B/C）：IDB 权威表读取失败 → 恢复返回 mirror_rebuild_skipped
+     警告且旧镜像一个键都不被误删（读失败与空表严格区分——旧版 listArchivedSettlements/
+     listWinEvents 出错 resolve 空数组会被当作空表清光镜像）。
+     FI-92a 归档表读取失败；FI-92b 统计队列读取失败；FI-92c 封存台账导出失败。 */
+  await reset();
+  {
+    var w92 = new CC.Wallet("slot"); await w92.ready;
+    await w92.setTo(50000, "TOPUP");
+    /* 造镜像：一笔结算（slot_settle_ 独立键 + slot_winq_ 统计键），归档后 slot_arcsettle_ */
+    var bet92 = await w92.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    await w92.slotSettle(bet92.txn.id, 1500, "round-92");
+    await w92.archiveHistory({ settleArchiveCap: 1, settleBefore: Date.now() + 60000, coldCap: 1, txnSealChunkMax: 5 });
+    var bk92 = await w92.exportWalletBackup();
+    /* 备份后新活动：新结算（会被恢复清掉——恢复成功路径）；镜像键先快照 */
+    var bet92b = await w92.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    await w92.slotSettle(bet92b.txn.id, 1500, "round-92-after");
+    function snapMirror92() {
+      var out = {};
+      ["slot_settle_", "slot_arcsettle_", "slot_winq_", "slot_settleseal_"].forEach(function (p) {
+        Object.keys(localStorage).forEach(function (k) {
+          if (k.indexOf(p) === 0) out[k] = localStorage.getItem(k);
+        });
+      });
+      return out;
+    }
+    function diffMirror92(a, b) {
+      var keys = {}; var i;
+      for (i in a) keys[i] = 1;
+      for (i in b) keys[i] = 1;
+      var d = [];
+      for (i in keys) if (a[i] !== b[i]) d.push(i);
+      return d;
+    }
+    var before92 = snapMirror92();
+    /* FI-92a listArchivedSettlements 读取失败 → mirror_rebuild_skipped + 镜像逐键不变 */
+    var origArc92 = w92._store.listArchivedSettlements;
+    w92._store.listArchivedSettlements = function () { return Promise.reject(new Error("simulated arc read failure")); };
+    var rs92a = await w92.importWalletBackup(bk92.backup);
+    w92._store.listArchivedSettlements = origArc92;
+    var after92a = snapMirror92();
+    var d92a = diffMirror92(before92, after92a);
+    t("FI-92a 归档表读失败 → mirror_rebuild_skipped、旧镜像逐键保留",
+      rs92a && rs92a.ok === true && rs92a.warn === "mirror_rebuild_skipped" &&
+      String(rs92a.detail || "").indexOf("mirror_read_failed") >= 0 && d92a.length === 0,
+      JSON.stringify({ warn: rs92a && rs92a.warn, det: rs92a && rs92a.detail, diff: d92a.length, keys: d92a.slice(0, 3) }));
+    /* FI-92b listWinEvents 读取失败 → slot_winq_ 原样保留 */
+    var before92b = snapMirror92();
+    var origWe92 = w92._store.listWinEvents;
+    w92._store.listWinEvents = function () { return Promise.reject(new Error("simulated we read failure")); };
+    var rs92b = await w92.importWalletBackup(bk92.backup);
+    w92._store.listWinEvents = origWe92;
+    var after92b = snapMirror92();
+    var d92b = diffMirror92(before92b, after92b);
+    t("FI-92b 统计队列读失败 → mirror_rebuild_skipped、slot_winq_ 原样保留",
+      rs92b && rs92b.ok === true && rs92b.warn === "mirror_rebuild_skipped" &&
+      d92b.length === 0,
+      JSON.stringify({ warn: rs92b && rs92b.warn, diff: d92b.length, keys: d92b.slice(0, 3) }));
+    /* FI-92c exportSealManifest 失败 → 封存分块与台账不被破坏（ok:true 无 warn 不成立，
+       必须 mirror_rebuild_skipped） */
+    var before92c = snapMirror92();
+    var origMan92 = w92._store.exportSealManifest;
+    w92._store.exportSealManifest = function () { return Promise.reject(new Error("simulated man read failure")); };
+    var rs92c = await w92.importWalletBackup(bk92.backup);
+    w92._store.exportSealManifest = origMan92;
+    var after92c = snapMirror92();
+    var d92c = diffMirror92(before92c, after92c);
+    t("FI-92c 封存台账导出失败 → mirror_rebuild_skipped、分块/台账不动",
+      rs92c && rs92c.ok === true && rs92c.warn === "mirror_rebuild_skipped" &&
+      d92c.length === 0,
+      JSON.stringify({ warn: rs92c && rs92c.warn, diff: d92c.length, keys: d92c.slice(0, 3) }));
+    /* FI-92d 正常恢复（无注入）→ 无 warn，过期键被清（对照组：证明 92a-c 的注入真的改变了行为） */
+    var rs92d = await w92.importWalletBackup(bk92.backup);
+    var staleGone92 = localStorage.getItem("slot_settle_" + encodeURIComponent("slot|round-92-after")) === null;
+    t("FI-92d 对照组：无注入恢复成功无 warn、过期结算键被清",
+      rs92d && rs92d.ok === true && !rs92d.warn && staleGone92,
+      JSON.stringify({ ok: rs92d && rs92d.ok, warn: rs92d && rs92d.warn, staleGone: staleGone92 }));
+  }
+
+  /* FI-93（R35.2 评审测试 D）：localStorage 写失败（配额）→ 重建未完成前不清理有效镜像。
+     注入封存分块键写失败 → 整体回滚，旧分块与台账原样保留，恢复结果带 warn。 */
+  await reset();
+  {
+    var w93 = new CC.Wallet("slot"); await w93.ready;
+    await w93.setTo(50000, "TOPUP");
+    var bet93 = await w93.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    await w93.slotSettle(bet93.txn.id, 1500, "round-93");
+    await w93.archiveHistory({ settleArchiveCap: 1, settleBefore: Date.now() + 60000, coldCap: 1, txnSealChunkMax: 5 });
+    var bk93 = await w93.exportWalletBackup();
+    var bet93b = await w93.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    await w93.slotSettle(bet93b.txn.id, 1500, "round-93-after");
+    await w93.archiveHistory({ settleArchiveCap: 1, settleBefore: Date.now() + 60000, coldCap: 1, txnSealChunkMax: 5 });
+    /* 恢复前快照（含恢复前分块与台账） */
+    function snapSeal93() {
+      var out = {};
+      ["slot_settleseal_", "slot_sealman_", "slot_sealroot_"].forEach(function (p) {
+        Object.keys(localStorage).forEach(function (k) {
+          if (k.indexOf(p) === 0) out[k] = localStorage.getItem(k);
+        });
+      });
+      return out;
+    }
+    var before93 = snapSeal93();
+    /* 注入：slot_settleseal_0 写失败（重建第一分块即失败） */
+    var origSet93 = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k).indexOf("slot_settleseal_") === 0) throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      return origSet93.call(this, k, v);
+    };
+    var rs93 = null, threw93 = false;
+    try { rs93 = await w93.importWalletBackup(bk93.backup); }
+    catch (e93) { threw93 = true; }
+    finally { Storage.prototype.setItem = origSet93; }
+    var after93 = snapSeal93();
+    var same93 = JSON.stringify(before93) === JSON.stringify(after93);
+    t("FI-93 封存分块写失败 → 整体回滚、旧分块与台账逐键保留（fail-closed）",
+      (rs93 ? (rs93.ok === true && rs93.warn === "mirror_rebuild_skipped") : false) && !threw93 && same93,
+      JSON.stringify({ ok: rs93 && rs93.ok, warn: rs93 && rs93.warn, det: rs93 && rs93.detail,
+                       same: same93, threw: threw93 }));
+    /* 恢复成功（无注入）后降级 → 幂等证据完整（对照组，验证回滚没有永久破坏） */
+    var rs93b = await w93.importWalletBackup(bk93.backup);
+    var origOpen93 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("simulated idb failure")); };
+    var wLeg93 = new CC.Wallet("slot");
+    var be93 = await wLeg93.ready;
+    var leg93 = null;
+    try { leg93 = await wLeg93.settlementByKey("slot|round-93"); } catch (eL93) {}
+    CC.IdbStore.open = origOpen93;
+    t("FI-93b 写失败回滚不破坏后续恢复（对照组：降级后幂等证据可查）",
+      rs93b && rs93b.ok === true && !rs93b.warn && be93 === "legacy" && leg93 && leg93.total === 1500,
+      JSON.stringify({ ok: rs93b && rs93b.ok, be: be93, total: leg93 && leg93.total }));
+  }
+
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");
   return results;
