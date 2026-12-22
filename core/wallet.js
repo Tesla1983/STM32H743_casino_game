@@ -62,6 +62,29 @@ window.CasinoCore = window.CasinoCore || {};
   var SEALKEY_P = "slot_settleseal_";
   var SEAL_CHUNK_MAX = 300;
 
+  /* R35.3：降级镜像有效性标记（持久化生命周期）——恢复时 Legacy 镜像重建未完成前，
+     绝不允许 Legacy 把与恢复快照不一致的旧镜像当有效账本使用。
+     生命周期：恢复入口写 "rebuilding" → 全部分层重建成功读回验证 → 终写 "ready"；
+     任一层写入失败 → 保持 "rebuilding"（fail-closed）。legacy 引导（_legacyEnsure）
+     读到 rebuilding/invalid 即置 _mirrorBlocked：资金变更 fail-closed、幂等证据查询
+     一律拒绝（防幽灵幂等），余额只读保留。键缺失 = 旧版本钱包/正常降级 → 视为有效
+     （向后兼容，不阻断既有降级场景）。 */
+  var MIRRORVALID_KEY = "slot_mirrorvalid";
+  function _mvWrite(state) {
+    try {
+      var v = JSON.stringify({ v: 1, s: state, t: Date.now() });
+      localStorage.setItem(MIRRORVALID_KEY, v);
+      return localStorage.getItem(MIRRORVALID_KEY) === v;
+    } catch (eMV) { return false; }
+  }
+  /* 读取标记状态；键缺失返回 "absent"（视为有效——兼容 R35.2 及更早钱包） */
+  function _mvRead() {
+    try {
+      var m = JSON.parse(localStorage.getItem(MIRRORVALID_KEY));
+      return (m && (m.s === "rebuilding" || m.s === "ready" || m.s === "invalid")) ? m.s : "absent";
+    } catch (eMV2) { return "invalid"; }
+  }
+
   /* P2（R26）：结算键 128-bit 确定性指纹（与 idb_store.js 保持一致） */
   function _settleHash(s) {
     s = String(s);
@@ -2216,6 +2239,18 @@ window.CasinoCore = window.CasinoCore || {};
   /* legacy 内存状态懒加载：优先单键原子状态；缺失/损坏回退旧三键（升级兼容） */
   Wallet.prototype._legacyEnsure = function () {
     if (this._st) return this._st;
+    /* R35.3：镜像有效性门禁——恢复时镜像重建未完成（rebuilding/invalid 标记持久化）
+       → 本 legacy 钱包置 _mirrorBlocked：资金变更 fail-closed、幂等证据查询拒绝。
+       键缺失（absent）= 旧版本钱包/正常降级场景 → 视为有效（向后兼容）。
+       每次进入 legacy 状态时重读（_legacyEnsure 在 _sync 后被反复调用，此处在
+       _st 缓存建立前只执行一次，blocked 判定固化到本实例生命周期）。 */
+    if (this._mirrorBlocked === undefined) {
+      var mv353 = _mvRead();
+      this._mirrorBlocked = (mv353 === "rebuilding" || mv353 === "invalid");
+      if (this._mirrorBlocked && typeof console !== "undefined" && console.warn)
+        console.warn("[wallet] legacy 镜像有效性标记为 " + mv353 + "（恢复未完成/不一致），资金变更与幂等判定已阻断");
+    }
+    if (this._st) return this._st;
     var raw = null;
     try { raw = JSON.parse(localStorage.getItem(STATE_KEY)); } catch (e) {}
     if (raw && raw.v === 2 && isFinite(raw.credits)) {
@@ -3355,6 +3390,13 @@ window.CasinoCore = window.CasinoCore || {};
     var self = this;
     var st = this._store;
     var out = { ok: true, settlements: 0, arcSettlements: 0, seals: 0, winEvents: 0 };
+    /* R35.3：重建前置标记——先把镜像标记为 rebuilding 再动任何数据。若连标记都写不进
+       （配额耗尽），说明 localStorage 已不可写，镜像重建必然失败——直接中止且绝不
+       清理任何旧镜像（fail-closed；旧镜像保持恢复前状态，legacy 引导会读到旧标记或
+       无标记，与既有兼容语义一致）。 */
+    if (!_mvWrite("rebuilding")) {
+      return Promise.resolve({ ok: false, reason: "mirror_marker_unwritable" });
+    }
     return Promise.all([
       st.listSettlements ? st.listSettlements().catch(function () { return null; }) : Promise.resolve(null),
       st.listArchivedSettlements ? st.listArchivedSettlements(0).catch(function () { return null; }) : Promise.resolve(null),
@@ -3370,7 +3412,8 @@ window.CasinoCore = window.CasinoCore || {};
       /* P1（R35.2）：任意权威表读取失败（null）→ 不进行任何镜像重建与清理，
          整体返回失败（mirror_rebuild_skipped）——绝不把「部分失败」伪装成成功，
          也不允许「hot 失败但 arc/seals 成功」这类混合半更新状态。空表（[]/{}）
-         与读失败（null）严格区分：空表照常清理，读失败原样保留全部旧镜像。 */
+         与读失败（null）严格区分：空表照常清理，读失败原样保留全部旧镜像。
+         R35.3：失败路径保持 rebuilding 标记（legacy 引导阻断），不伪装 ready。 */
       if (hot == null || arc == null || seals == null || we == null || manRes352 == null) {
         return { ok: false, reason: "mirror_read_failed",
                  missing: (hot == null ? "settlements," : "") + (arc == null ? "archive," : "") +
@@ -3415,6 +3458,9 @@ window.CasinoCore = window.CasinoCore || {};
           }
         } catch (eS) { fail = fail || "mirror_write_failed"; }
       }
+      /* R35.3：分层 fail-fast——热表写入失败立即中止（保持 rebuilding 标记），
+         绝不继续归档/封存/队列重建，更不做任何 delKeys 清理 */
+      if (fail) { out.ok = false; out.reason = fail; return out; }
       /* ---- settlementsArchive：重写归档键 + 删除归档外残留 ----
          P1（R35.2）：arc 为 null（store 不支持/读取失败）绝不清理——空数组与读失败严格区分，
          读失败时旧镜像原样保留（先读取全部权威表，任何一张失败即整体跳过清理）。 */
@@ -3430,6 +3476,8 @@ window.CasinoCore = window.CasinoCore || {};
         }
         delKeys(ARCKEY_P, arcFull);
       }
+      /* R35.3：归档层写失败同样 fail-fast 中止 */
+      if (fail) { out.ok = false; out.reason = fail; return out; }
       /* ---- settlementSeals：重建封存分块 + 整体替换本地台账 ----
          P1（R35.2）：恢复后 IDB 的封存台账（sealManifest/sealSegments）已随备份回到
          备份时点——这是权威状态。重建 = 按台账段号逐段重写本地分块（每段一个
@@ -3627,6 +3675,8 @@ window.CasinoCore = window.CasinoCore || {};
           }
         }
       }
+      /* R35.3：封存层失败 fail-fast 中止（保持 rebuilding 标记），不继续队列重建 */
+      if (fail) { out.ok = false; out.reason = fail; return out; }
       /* ---- winEvents：重写队列键 + 删除队列外残留 ---- */
       if (we) {
         var qFull = {};
@@ -3643,6 +3693,12 @@ window.CasinoCore = window.CasinoCore || {};
       }
       out.ok = !fail;
       if (fail) out.reason = fail;
+      /* R35.3：全部分层重建成功 → 终写 ready 标记（legacy 引导此后放行）。
+         标记写入失败 = 配额仍异常 → 整体重建判定失败（镜像内容虽已更新，但
+         无 ready 标记时 legacy 会阻断——宁可阻断也不放行未验证状态）。 */
+      if (out.ok) {
+        if (!_mvWrite("ready")) { out.ok = false; out.reason = "mirror_marker_unwritable"; }
+      }
       return out;
     });
   };
@@ -3945,6 +4001,79 @@ window.CasinoCore = window.CasinoCore || {};
     Wallet.prototype.heartbeat = function () {
       if (this.backend === "blocked") return function () {};
       return origHb.apply(this, arguments);
+    };
+  })();
+
+  /* R35.3：镜像无效（_mirrorBlocked）拒层——恢复时 Legacy 镜像重建失败/未完成后，
+     legacy 引导检测 slot_mirrorvalid=rebuilding/invalid，本层保证：
+       · 资金变更（下注/结算/退款/设池/转入转出/调整/恢复）一律 fail-closed，
+         绝不在与恢复快照不一致的镜像上记账（防幽灵余额/幽灵幂等）；
+       · 幂等证据查询（settlementByKey/roundSettlement）返回 null——绝不把旧镜像
+         里的结算记录当有效幂等判定（round-C 类过期记录不得复活）；
+       · 余额/奖池只读保留（页面可显示但不允许资金操作）。
+     与 blocked（IDB 升级占用）的差别：blocked 是双后端互斥问题，mirrorBlocked 是
+     数据有效性问题——恢复入口下次成功重建并写 ready 后，新实例即可正常使用。 */
+  (function installMirrorBlockedGuards() {
+    var DENY = {
+      hasWinMark: function () { return "unavailable"; },
+      putWinMark: function () { return false; },
+      putWinMarks: function () { return false; },
+      roundSettlement: function () { return null; },
+      recentSettled: function () { return []; },
+      listWinEvents: function () { return []; },
+      ackWinEvent: function () { return false; },
+      archiveHistory: function () { return { ok: false, already: "mirror_invalid", logArchived: 0, txnsArchived: 0, settlementsArchived: 0, settlementsSealed: 0 }; },
+      archiveStats: function () { return { logArchive: 0, txnsArchive: 0, settlementsArchive: 0, settlementSeals: 0, txnSeals: 0 }; },
+      listArchivedLog: function () { return []; },
+      getArchivedTxn: function () { return null; },
+      settlementByKey: function () { return null; },
+      listArchivedSettlements: function () { return []; },
+      bet: function () { return null; },
+      stake: function () { return null; },
+      settleTx: function () { return { ok: false, already: "mirror_invalid", balance: this.balance() }; },
+      refundTx: function () { return { ok: false, already: "mirror_invalid", balance: this.balance() }; },
+      closeRoundTx: function () { return { ok: false, already: "mirror_invalid", balance: this.balance(), closedIds: [] }; },
+      adjustTx: function () { return { ok: false, already: "mirror_invalid", balance: this.balance() }; },
+      adjustOnceTx: function () { return { ok: false, already: "mirror_invalid", balance: this.balance() }; },
+      setToTx: function () { return { ok: false, already: "mirror_invalid", balance: this.balance() }; },
+      slotBet: function () { return null; },
+      slotRefund: function () { return null; },
+      slotSettle: function () { return { ok: false, already: "mirror_invalid", balance: this.balance() }; },
+      jackpot: function () { return null; },
+      jackpotState: function () { return { jackpot: null, jpepoch: 0 }; },
+      setJackpot: function () { return Promise.reject(new Error("setJackpot: mirror_invalid")); },
+      ensureJackpot: function () { return Promise.reject(new Error("ensureJackpot: mirror_invalid")); },
+      claimBonusSpin: function () { return { ok: false, already: "mirror_invalid" }; },
+      finishBonusSpin: function () { return { ok: false, already: "mirror_invalid" }; },
+      recoverTx: function () { return { ok: false, already: "mirror_invalid", count: 0, balance: this.balance() }; },
+      byId: function () { return null; },
+      transferCard: function () { return { ok: false, already: "mirror_invalid", credits: this.balance(), card: this.cardBalance() }; }
+    };
+    Object.keys(DENY).forEach(function (name) {
+      var orig = Wallet.prototype[name];
+      if (typeof orig !== "function") return;
+      Wallet.prototype[name] = function () {
+        var self = this, args = arguments;
+        return this.ready.then(function () {
+          if (self.backend === "legacy" && self._mirrorBlocked) {
+            return Promise.resolve().then(function () { return DENY[name].call(self); });
+          }
+          return orig.apply(self, args);
+        });
+      };
+    });
+    /* setTo 非事务包装（内部走 setToTx，已被上面拒绝层覆盖，但 setTo 自身
+       也有独立实现路径——同样拒绝）。注意：与上面拒绝层一致，必须先保存
+       arguments——then 回调内的 arguments 不是包装函数的实参（R35.3 测试发现） */
+    var origSetTo = Wallet.prototype.setTo;
+    Wallet.prototype.setTo = function (target, type) {
+      var self = this, args94 = arguments;
+      return this.ready.then(function () {
+        if (self.backend === "legacy" && self._mirrorBlocked) {
+          return Promise.reject(new Error("setTo: mirror_invalid"));
+        }
+        return origSetTo.apply(self, args94);
+      });
     };
   })();
 

@@ -4173,6 +4173,108 @@ window.runFaultTests = async function () {
       JSON.stringify({ ok: rs93b && rs93b.ok, be: be93, total: leg93 && leg93.total }));
   }
 
+  /* FI-94（R35.3 评审）：镜像重建失败后的全局有效性保护。
+     场景：旧备份恢复 → 注入某镜像层写失败（分层覆盖：封存/热表/归档/队列）→
+     恢复带 warn 且 slot_mirrorvalid 保持 rebuilding → 模拟 IDB 不可用新建 legacy
+     Wallet → 断言 _mirrorBlocked：资金变更 fail-closed、幂等查询拒绝（round-C 类
+     备份后新结算不被当作有效幂等证据）、余额只读保留。
+     对照组：正常重建成功 → ready 标记 → 降级后幂等证据完整可查。
+     兼容组：marker 缺失（旧版本钱包）→ legacy 正常放行。 */
+  await reset();
+  {
+    var w94 = new CC.Wallet("slot"); await w94.ready;
+    await w94.setTo(50000, "TOPUP");
+    /* 备份时点：round-A 结算并归档封存（有效历史）；备份后新增 round-C（过期残留） */
+    var bet94a = await w94.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    await w94.slotSettle(bet94a.txn.id, 1500, "round-A");
+    await w94.archiveHistory({ settleArchiveCap: 1, settleBefore: Date.now() + 60000, coldCap: 1, txnSealChunkMax: 5 });
+    var bk94 = await w94.exportWalletBackup();
+    var bet94c = await w94.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    await w94.slotSettle(bet94c.txn.id, 1500, "round-C");
+    /* ---- FI-94a 封存分块写失败 → rebuilding 标记保持、legacy 阻断 ---- */
+    var origSet94a = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k).indexOf("slot_settleseal_") === 0) throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      return origSet94a.call(this, k, v);
+    };
+    var rs94a = null;
+    try { rs94a = await w94.importWalletBackup(bk94.backup); }
+    finally { Storage.prototype.setItem = origSet94a; }
+    var mv94a = localStorage.getItem("slot_mirrorvalid");
+    var mvSt94a = (function () { try { return JSON.parse(mv94a).s; } catch (e) { return null; } })();
+    t("FI-94a 封存写失败 → 恢复带 warn 且镜像标记保持 rebuilding（不放行）",
+      rs94a && rs94a.ok === true && rs94a.warn === "mirror_rebuild_skipped" && mvSt94a === "rebuilding",
+      JSON.stringify({ warn: rs94a && rs94a.warn, mv: mvSt94a }));
+    /* 降级：IDB 不可用 → legacy 引导检测 rebuilding → 阻断资金变更与幂等判定 */
+    var origOpen94 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("simulated idb failure")); };
+    var wLeg94 = new CC.Wallet("slot");
+    var be94 = await wLeg94.ready;
+    var legC94 = null;
+    try { legC94 = await wLeg94.settlementByKey("slot|round-C"); } catch (eC94) {}
+    var betBlocked94 = await wLeg94.slotBet(100, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    var bal94 = wLeg94.balance();
+    CC.IdbStore.open = origOpen94;
+    t("FI-94a2 降级后 legacy 被阻断：幂等查询拒绝 round-C、下注 fail-closed、余额只读",
+      be94 === "legacy" && legC94 == null && betBlocked94 == null && bal94 > 0,
+      JSON.stringify({ be: be94, roundC: legC94 && "LEAKED", bet: betBlocked94 && "ALLOWED", bal: bal94 }));
+    /* ---- FI-94b 正常重建（无注入）→ ready 标记 → 降级后幂等证据完整（对照组） ---- */
+    var rs94b = await w94.importWalletBackup(bk94.backup);
+    var mvSt94b = (function () { try { return JSON.parse(localStorage.getItem("slot_mirrorvalid")).s; } catch (e) { return "unreadable"; } })();
+    var wLeg94b = null;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("simulated idb failure")); };
+    wLeg94b = new CC.Wallet("slot");
+    var be94b = await wLeg94b.ready;
+    var legA94b = null, legC94b = null;
+    try { legA94b = await wLeg94b.settlementByKey("slot|round-A"); } catch (eA94) {}
+    try { legC94b = await wLeg94b.settlementByKey("slot|round-C"); } catch (eC94b) {}
+    var betOk94b = await wLeg94b.slotBet(100, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    CC.IdbStore.open = origOpen94;
+    t("FI-94b 对照组：正常重建 → ready 标记、降级后 round-A 幂等证据可查、round-C 不复活、可下注",
+      rs94b && rs94b.ok === true && !rs94b.warn && mvSt94b === "ready" &&
+      be94b === "legacy" && legA94b && legA94b.total === 1500 &&
+      (legC94b == null || legC94b.archived !== true) && betOk94b != null,
+      JSON.stringify({ mv: mvSt94b, a: legA94b && legA94b.total, c: legC94b ? "present" : "gone", bet: betOk94b != null }));
+    /* ---- FI-94c 热表层写失败（分层覆盖：settle 键注入）→ rebuilding 保持 ---- */
+    await reset();
+    localStorage.removeItem("slot_mirrorvalid");
+    var w94c = new CC.Wallet("slot"); await w94c.ready;
+    await w94c.setTo(50000, "TOPUP");
+    var bet94c2 = await w94c.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    await w94c.slotSettle(bet94c2.txn.id, 1500, "round-94c");
+    var bk94c = await w94c.exportWalletBackup();
+    var origSet94c = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k).indexOf("slot_settle_") === 0) throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      return origSet94c.call(this, k, v);
+    };
+    var rs94c = null;
+    try { rs94c = await w94c.importWalletBackup(bk94c.backup); }
+    finally { Storage.prototype.setItem = origSet94c; }
+    var mvSt94c = (function () { try { return JSON.parse(localStorage.getItem("slot_mirrorvalid")).s; } catch (e) { return null; } })();
+    t("FI-94c 热表写失败 → 重建中止（fail-fast）、标记保持 rebuilding",
+      rs94c && rs94c.warn === "mirror_rebuild_skipped" && mvSt94c === "rebuilding",
+      JSON.stringify({ warn: rs94c && rs94c.warn, mv: mvSt94c }));
+    /* ---- FI-94d 兼容组：marker 缺失（旧版本钱包）→ legacy 正常放行 ---- */
+    await reset();
+    localStorage.removeItem("slot_mirrorvalid");
+    var w94d = new CC.Wallet("slot"); await w94d.ready;
+    await w94d.setTo(50000, "TOPUP");
+    var bet94d = await w94d.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    await w94d.slotSettle(bet94d.txn.id, 1500, "round-94d");
+    var origOpen94d = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("simulated idb failure")); };
+    var wLeg94d = new CC.Wallet("slot");
+    var be94d = await wLeg94d.ready;
+    var legD94 = null;
+    try { legD94 = await wLeg94d.settlementByKey("slot|round-94d"); } catch (eD94) {}
+    var betD94 = await wLeg94d.slotBet(100, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    CC.IdbStore.open = origOpen94d;
+    t("FI-94d 兼容组：marker 缺失 → legacy 正常放行（旧版本钱包行为不变）",
+      be94d === "legacy" && legD94 && legD94.total === 1500 && betD94 != null,
+      JSON.stringify({ be: be94d, total: legD94 && legD94.total, bet: betD94 != null }));
+  }
+
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");
   return results;

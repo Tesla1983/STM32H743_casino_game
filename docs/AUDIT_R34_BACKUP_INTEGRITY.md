@@ -225,7 +225,72 @@ core 14 + bj 36 + baccarat 11 + fairness 18 + seal_auth 15 + wallet_idb 141 + FI
 ③测试修复：R35.1 遗留的 `delete CC.IdbStore.open` 会把 IdbStore 原型 open 删掉
 （后续用例崩溃），改为保存/恢复引用。
 
-## 十、已知限制（如实记录）
+## 十、R35.3 追加（外部复审最后收尾：镜像重建失败的全局有效性保护）
+
+### 评审采纳结论
+
+R35.2 复审确认两个 P1 正常路径修复全部落地，但发现跨数据层一致性缺口（P1）：
+
+- **镜像重建失败后多数据层处于不同时间点**：封存分块写入失败时（QuotaExceeded），
+  封存区通过 undo352 回滚，但**已重建的热表/归档镜像不回滚**、统计队列重建**仍然
+  继续**——最终 IndexedDB=备份时点、热表/归档=备份时点、封存=恢复前（可能含
+  round-C）、队列=备份时点的混合状态；`importWalletBackup()` 返回
+  `ok:true + warn:mirror_rebuild_skipped`，警告存在但没有阻止后续 legacy 降级
+  使用这些不一致镜像 → IDB 再故障时 round-C 类过期记录可经旧封存分块复活为
+  幽灵幂等证据。且热表/归档写入失败时代码**仍继续 delKeys 清理旧键**——各层
+  均无事务保护。FI-93 只快照了封存前缀，未覆盖跨层。
+- **评审建议**：持久化镜像有效性标记（rebuilding/ready 生命周期）、全部层验证
+  成功才标记 ready、任一关键写入失败不得留下可使用的部分恢复状态、Legacy 初始化
+  检测 invalid 时禁用资金结算与幂等判定、FI-94 关键测试。
+
+### 实现（core/wallet.js）
+
+1. **持久化标记**（`MIRRORVALID_KEY = "slot_mirrorvalid"`，`_mvWrite`/`_mvRead`）：
+   值 `{v:1, s:"rebuilding"|"ready"|"invalid", t}`。生命周期：重建入口先写
+   `rebuilding`（连标记都写不进 → 直接中止返回 `mirror_marker_unwritable`，不碰
+   任何镜像）→ 分层重建 → 全部成功终写 `ready`；**任何失败路径保持
+   `rebuilding`**（fail-closed）。键缺失 = absent = 视为有效（向后兼容 R35.2 及
+   更早钱包、正常降级场景）。
+2. **分层 fail-fast**：热表写失败 → 立即中止（不再归档/封存/队列，不做任何
+   delKeys）；归档层、封存层失败同样立即中止。消除「热表写失败仍清理、封存失败
+   队列照跑」的半更新路径。
+3. **Legacy 阻断层**（`installMirrorBlockedGuards`）：`_legacyEnsure` 首次进入
+   legacy 时读标记，`rebuilding/invalid` → 置 `_mirrorBlocked`。拒层（与 R20
+   blocked 拒层同构）：资金变更（bet/stake/settleTx/refundTx/closeRoundTx/
+   adjustTx/adjustOnceTx/setToTx/slotBet/slotRefund/slotSettle/transferCard/
+   setJackpot/ensureJackpot/bonusSpin/recoverTx）一律 fail-closed；幂等证据查询
+   （settlementByKey/roundSettlement/listArchivedSettlements/byId）返回 null——
+   绝不把旧镜像记录当有效幂等判定；余额只读保留（页面可显示）。`already:"mirror_invalid"`
+   与 `idb_blocked` 语义同级。标记写 ready 后**新实例**即可正常使用。
+
+### 测试（FI-94 组，FI 189→200）
+
+- **FI-94a**：封存分块写失败注入 → 恢复带 warn 且标记保持 `rebuilding` →
+  模拟 IDB 不可用新建 legacy Wallet → 断言 `settlementByKey("slot|round-C")`
+  为 null（幽灵幂等被阻断）、`slotBet` fail-closed 返回 null、余额只读保留。
+- **FI-94a2**：同上场景的降级阻断断言（含于 a 组两断言）。
+- **FI-94b 对照组**：无注入正常重建 → 标记 `ready` → 降级后 round-A 幂等证据
+  完整可查（total=1500）、round-C 不复活、可正常下注。
+- **FI-94c 分层覆盖**：热表键写失败注入 → 重建立即中止（fail-fast）、标记保持
+  `rebuilding`。
+- **FI-94d 兼容组**：marker 键缺失（旧版本钱包）→ legacy 正常放行，幂等可查、
+  可下注（行为与 R35.2 完全一致）。
+
+### 实现注记
+
+- 首版拒层的 `setTo` 包装在 then 回调内直接用 `arguments`（此时已是回调实参而非
+  包装函数实参）→ `target` 变 undefined → wallet_idb 141 项全崩（bet/setTo 全
+  null）。**测试先于提交发现**，与上方拒层一致改为先存 `args94`。
+- `_legacyEnsure` 插入门禁时误删 `var raw = null` 声明，语法检查发现即修复。
+
+### Release 1.0 状态
+
+按评审最终意见：R35.3 通过后正式冻结 **Core & Wallet Reliability Release 1.0**
+（wallet_idb 141 + FI 200 + 全量回归绿，CI 全绿）。冻结后只接受错误修复与必要
+维护；硬件验收（真机 TRNG/串口供数/断电测试）、RNG_SIGNER 业务接入、备份页面
+UI 保持独立记录，不阻塞软件里程碑。
+
+## 十一、已知限制（如实记录）
 
 - 真机断电恢复测试未做（用户指示）；H743 真机 flash 寄存器序列未实测。
 - dice_browser_smoke 本机 3/7 既有失败（R32 起即存在，CI 环境通过；非本轮引入）。
