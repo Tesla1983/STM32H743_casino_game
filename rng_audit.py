@@ -54,7 +54,7 @@ import statistics
 import struct
 import sys
 
-TOOL_VERSION = "2.0"    # 报告元数据用：审计工具版本（改行为口径时递增）
+TOOL_VERSION = "2.1"    # 报告元数据用：审计工具版本（改行为口径时递增）
 
 from collections import Counter
 from dataclasses import dataclass
@@ -1149,7 +1149,13 @@ def t_outcome_chi2(vals: list[int], alpha: float) -> Finding:
         "若不合格：某些结果显著偏高/偏低，结果分布被操纵或随机源偏置。" if sev in ("HIGH", "CRITICAL") else "")
 
 
-def t_outcome_entropy(vals: list[int], alpha: float) -> Finding:
+def t_outcome_entropy(vals: list[int], alpha: float, probs: dict | None = None) -> Finding:
+    """结果分布 Shannon 熵。
+
+    probs=None：按观测区间各档等概率（均匀基准，maxh=log2(档数)）；
+    probs 给出理论分布（如骰宝和值 3..18 的三角分布）时，对照理论熵，
+    避免把非均匀但符合理论分布的结果误判为熵不足。
+    """
     mn, mx = min(vals), max(vals)
     k = mx - mn + 1
     cnt = [0] * k
@@ -1157,8 +1163,16 @@ def t_outcome_entropy(vals: list[int], alpha: float) -> Finding:
         cnt[v - mn] += 1
     n = len(vals)
     h = shannon_entropy(cnt, n)
-    maxh = math.log2(k)
-    defi = maxh - h
+    if probs:
+        maxh = -sum(p * math.log2(p) for p in probs.values() if p > 0)
+        defi = max(0.0, maxh - h)
+        desc = "结果取值的 Shannon 熵；对照理论分布熵，越接近越符合理论随机。"
+        basis = f"理论分布 {len(probs)} 档，Shannon={h:.4f}（理论 {maxh:.3f}）"
+    else:
+        maxh = math.log2(k)
+        defi = maxh - h
+        desc = "结果取值的 Shannon 熵；越接近 log2(档数) 越不可预测。"
+        basis = f"区间 {k} 档，Shannon={h:.4f}（最大 {maxh:.3f}）"
     if defi <= 0.01:
         sev, verdict = "INFO", "PASS"
     elif defi <= 0.05:
@@ -1168,11 +1182,9 @@ def t_outcome_entropy(vals: list[int], alpha: float) -> Finding:
     else:
         sev, verdict = "HIGH", "FAIL"
     return Finding(
-        "GAME-ENT", "游戏公平性", "结果分布熵",
-        "结果取值的 Shannon 熵；越接近 log2(档数) 越不可预测。",
+        "GAME-ENT", "游戏公平性", "结果分布熵", desc,
         f"H={h:.4f}/{maxh:.3f}", f"缺陷={defi:.4f}", "缺陷≤0.01 合格",
-        verdict, sev,
-        f"区间 {k} 档，Shannon={h:.4f}（最大 {maxh:.3f}）",
+        verdict, sev, basis,
         "若熵明显偏低：结果集中于少数取值，存在可预测/操纵风险。" if sev in ("HIGH", "MEDIUM") else "")
 
 
@@ -1189,37 +1201,47 @@ def t_outcome_lag1(vals: list[int], alpha: float) -> Finding:
     num = sum((vals[i] - mean) * (vals[i + 1] - mean) for i in range(n - 1))
     r = num / (var * (n - 1))
     z = r * math.sqrt(n - 1)
-    if abs(r) < 0.02:
-        sev, verdict = "INFO", "PASS"
-    elif abs(r) < 0.05:
-        sev, verdict = "LOW", "WARN"
-    elif abs(r) < 0.1:
-        sev, verdict = "MEDIUM", "WARN"
-    else:
-        sev, verdict = "HIGH", "FAIL"
     p = norm_two_sided_p(z)
+    # 以显著性判定（固定 |r| 阈值会在大样本下把 p≈0.3 的微小波动误报 WARN）
+    sev = severity_from_p(p, alpha)
+    if p >= alpha:
+        verdict = "PASS"
+    elif sev in ("HIGH", "CRITICAL"):
+        verdict = "FAIL"
+    else:
+        verdict = "WARN"
     return Finding(
         "GAME-AC", "游戏公平性", "结果序列 lag-1 自相关",
         "检验相邻两次结果是否存在线性相关（例如'上次中奖→下次必不中'的暗箱调整）。",
-        f"r={r:+.4f}", f"p={p:.3e}", "|r|<0.02 合格",
+        f"r={r:+.4f}", f"p={p:.3e}", f"p≥{alpha} 合格",
         verdict, sev,
-        f"n={n}，lag-1 皮尔逊自相关 r={r:+.4f}",
-        "若 |r| 显著：结果之间存在可建模依赖，可能被人为主控。" if sev in ("HIGH", "MEDIUM") else "")
+        f"n={n}，lag-1 皮尔逊自相关 r={r:+.4f}，z={z:+.3f}",
+        "若 |r| 显著：结果之间存在可建模依赖，可能被人为主控。" if sev in ("HIGH", "MEDIUM", "CRITICAL") else "")
 
 
-def t_outcome_runs(vals: list[int], alpha: float) -> Finding:
+def t_outcome_runs(vals: list[int], alpha: float, theory_mid: float | None = None) -> Finding:
+    """游程检验：以理论中位点把结果切成高/低二值序列。
+
+    多值离散结果（骰宝和值 3..18 等）直接用样本中位数切分会有大量并列
+    （如骰宝中位数 3，>=3 占 68%），前置 50/50 永远不满足。改为：
+      · theory_mid 给出时（骰宝=10.5）按 v > theory_mid 切分，理论对称分布
+        两侧概率各 50%，且整数结果无并列；
+      · 否则用观测取值区间中点 (min+max)/2 作理论中位点，同样按 v > mid。
+    """
     n = len(vals)
     if n < 20:
         return Finding("GAME-RUN", "游戏公平性", "结果序列游程检验", "样本过少。",
                        "0", "1.0", "—", "INFO", "INFO", "样本过少")
-    med = statistics.median(vals)
-    seq = [1 if v >= med else 0 for v in vals]
+    mn, mx = min(vals), max(vals)
+    mid = float(theory_mid) if theory_mid is not None else (mn + mx) / 2.0
+    seq = [1 if v > mid else 0 for v in vals]
     ones = sum(seq)
     pi = ones / n
     if abs(pi - 0.5) >= 2.0 / math.sqrt(n):
-        return Finding("GAME-RUN", "游戏公平性", "结果序列游程检验", "中位数切分前置未满足。",
+        return Finding("GAME-RUN", "游戏公平性", "结果序列游程检验",
+                       f"理论中位点 {mid:g} 切分偏离 50/50。",
                        "nan", "1.0", "—", "WARN", "MEDIUM",
-                       "结果过于集中，无法做游程检验。")
+                       f"高侧占比 pi={pi:.3f}，与理论 0.5 偏离过大，无法做游程检验。")
     v = 1
     prev = None
     for bit in seq:
@@ -1238,10 +1260,11 @@ def t_outcome_runs(vals: list[int], alpha: float) -> Finding:
         sev, verdict = "MEDIUM", "WARN"
     return Finding(
         "GAME-RUN", "游戏公平性", "结果序列游程检验",
-        "以中位数为界把结果转成高/低序列，做 NIST 游程检验，捕捉'成段中奖/成段不中'的异常聚集。",
+        "以理论中位点为界把结果转成高/低序列，做游程检验，捕捉'成段中奖/成段不中'的异常聚集"
+        "（骰宝和值取对称中位点 10.5；其余按取值区间中点）。",
         f"z={z:.3f}", f"p={p:.3e}", "|z|<2 合格",
         verdict, sev,
-        f"游程数={v}，期望≈{2*n*pi*(1-pi):.0f}",
+        f"中位点={mid:g}，高侧>中位点，pi={pi:.3f}，游程数={v}，期望≈{2*n*pi*(1-pi):.0f}",
         "若显著：结果存在成段聚集，可能非独立。" if sev in ("MEDIUM", "LOW") else "")
 
 
@@ -1273,15 +1296,22 @@ def t_dice_sum_vs_theory(vals: list[int], alpha: float) -> Finding:
 
 def run_audit_game(vals: list[int], meta: dict, alpha: float, dice_flag: bool) -> list[Finding]:
     findings = []
-    findings.append(t_outcome_chi2(vals, alpha))
-    findings.append(t_outcome_entropy(vals, alpha))
+    mn, mx = min(vals), max(vals)
+    dice_sum = bool(dice_flag) and mn >= 3 and mx <= 18
+    if dice_sum:
+        # 骰宝和值是三角分布，不是均匀分布：卡方/熵都对照理论分布，
+        # 不再用均匀基准（否则正常骰宝会被误报 CRITICAL/HIGH）。
+        theo = theoretical_sicbo_sum()
+        probs = {s: theo[s] / 216.0 for s in range(3, 19)}
+        findings.append(t_outcome_entropy(vals, alpha, probs))
+    else:
+        findings.append(t_outcome_chi2(vals, alpha))
+        findings.append(t_outcome_entropy(vals, alpha))
     findings.append(t_outcome_lag1(vals, alpha))
-    findings.append(t_outcome_runs(vals, alpha))
+    findings.append(t_outcome_runs(vals, alpha, theory_mid=10.5 if dice_sum else None))
     findings.append(t_reproducibility(meta))
-    if dice_flag:
-        # 仅当结果在区间 3..18 内时按骰宝和分布核对
-        if min(vals) >= 3 and max(vals) <= 18:
-            findings.append(t_dice_sum_vs_theory(vals, alpha))
+    if dice_sum:
+        findings.append(t_dice_sum_vs_theory(vals, alpha))
     return findings
 
 

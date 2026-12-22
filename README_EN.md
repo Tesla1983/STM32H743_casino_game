@@ -123,7 +123,30 @@ Under strict mode `/status` reports `"strict": true`; when the game's random fet
 
 ---
 
-## 5. Current Version & Frozen Baselines
+## 5. Auditing Historical Game Results (`--source game`)
+
+Export the rounds you want to check as CSV / JSONL, then run result-level statistics with `rng_audit.py` (this is **not** a random-stream simulation):
+
+```bash
+# Sic Bo: CSV with only the result column (sum 3..18)
+py -3.12 rng_audit.py audit/last10.csv --source game --game dice \
+  --json audit/last10_report.json --md audit/last10_report.md
+# Other games: omit --game dice for generic integer-result statistics
+py -3.12 rng_audit.py audit/last10.csv --source game --json audit/report.json
+```
+
+- **Input formats**
+  - CSV: a single result column (an optional `result` header is fine). The script treats **every parseable numeric cell** as a result — do not mix in round IDs, bets, timestamps or other numeric columns.
+  - JSONL: one round per line, e.g. `{"round_id":101,"game":"dice","result":8}`; the script reads the `value` / `outcome` / `result` field and ignores the rest, so extra context is fine.
+- **Checks**: generic integer results get frequency chi-square (uniform baseline), Shannon entropy, lag-1 autocorrelation between consecutive rounds and a runs test; with `--game dice` and all values in 3..18 they switch to the Sic Bo theoretical triangular distribution: entropy against the theoretical entropy (3.599 bits) and sum-distribution chi-square (`GAME-SUM`), so normal Sic Bo is no longer falsely flagged against a uniform baseline. Autocorrelation is judged by significance (`p≥α`); the runs test splits high/low at the **theoretical median** (10.5 for Sic Bo; the range midpoint otherwise). Lag-1 / runs need `n≥20`, the sum-distribution check needs `n≥100`; below that they are reported as `INFO 样本过少` (too few samples) and skipped.
+- **Scope & limitations**
+  - `--game` currently supports `dice` only; other games get generic integer-result statistics, which cannot directly validate slot payout tables, baccarat payouts or Texas Hold'em hand distributions.
+  - `--sim-rounds` only affects random-stream simulation (raw / snapshot / mapping layer), not `--source game`; there is no `--last 10` option — export or slice the last 10 rounds yourself.
+  - **10 rounds is far too small**: it can only check log format, obvious anomalies and consecutive repeats, not prove randomness fairness; chi-square and entropy on 10 samples have very limited value (and if some bins in the observed range never appear, it may even report a stricter FAIL). The process exits non-zero if any `HIGH`/`CRITICAL` finding is raised, but on tiny samples that should not be treated directly as a fairness problem.
+
+---
+
+## 6. Current Version & Frozen Baselines
 
 | Item | Value |
 |---|---|
