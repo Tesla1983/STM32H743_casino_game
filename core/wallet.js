@@ -1289,7 +1289,12 @@ window.CasinoCore = window.CasinoCore || {};
              遍历退款 → 幽灵退款。journal 与 pending 用同一份权威快照，并按
              _trimJournalSplit 语义保留全部 PENDING + 最近 JCAP 条终态。 */
           journal: (force && Array.isArray(snap.txns))
-                     ? _trimJournal(snap.txns.filter(function (t) { return t && t.id; }), JCAP)
+                     ? _trimJournal(
+                         snap.txns.filter(function (t) { return t && t.id; }).sort(function (a, b) {
+                           /* 维护：IDB txns 主键是 UUID，getAll() 按主键升序 ≠ 时间序；
+                              _trimJournal 从末尾保留最近 cap 条，必须先按 closedAt||t 升序 */
+                           return (+a.closedAt || +a.t || 0) - (+b.closedAt || +b.t || 0);
+                         }), JCAP)
                      : ((curState && Array.isArray(curState.journal)) ? curState.journal : []),
           /* P1（R13）：在途 PENDING 交易镜像——降级到 legacy 后仍能 recover 退款并回滚奖池份额 */
           pending: (function () {

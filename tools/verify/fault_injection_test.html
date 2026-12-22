@@ -4565,6 +4565,45 @@ window.runFaultTests = async function () {
       JSON.stringify({ warn: rs100 && rs100.warn, jpKey: jpKey100, be: be100, jp: jp100 }));
   }
 
+  /* FI-101（维护）：IDB txns 主键是 UUID，getAll() 按主键升序 ≠ 交易时间序。
+     构造 202 条终态交易（JCAP=200）：id 升序但 t 降序——旧实现按主键序取末尾
+     200 条（实际是时间最老的），新实现按 closedAt||t 排序后保留时间最新的 200 条。 */
+  await reset();
+  {
+    var w101 = new CC.Wallet("slot"); await w101.ready;
+    await w101.setTo(100000, "TOPUP");
+    var N101 = 202;
+    await new Promise(function (res101, rej101) {
+      var tx101 = w101._store.db.transaction(["txns"], "readwrite");
+      var os101 = tx101.objectStore("txns");
+      for (var i101 = 0; i101 < N101; i101++) {
+        os101.put({ id: "fi101-" + ("0000" + i101).slice(-4), game: "slot", type: "BET",
+                    amount: 10, before: 100000, after: 99990, status: "SETTLED",
+                    t: (N101 - i101) * 1000, closedAt: (N101 - i101) * 1000 });
+      }
+      tx101.oncomplete = res101;
+      tx101.onerror = function () { rej101(tx101.error || new Error("write txns failed")); };
+    });
+    var bk101 = await w101.exportWalletBackup();
+    var rs101 = await w101.importWalletBackup(bk101.backup);
+    var st101 = (function () { try { return JSON.parse(localStorage.getItem("slot_wallet_state") || "{}"); } catch (e) { return {}; } })();
+    var j101 = Array.isArray(st101.journal) ? st101.journal : [];
+    /* 最新交易 id=fi101-0000（t=202000，主键序最前）；最老 id=fi101-0201（t=1000，主键序末尾） */
+    var newest101 = j101.some(function (x) { return x && x.id === "fi101-0000"; });
+    var oldest101 = j101.some(function (x) { return x && x.id === "fi101-0201"; });
+    var sorted101 = true;
+    var prevT101 = -1;
+    for (var ji101 = 0; ji101 < j101.length; ji101++) {
+      var curT101 = +j101[ji101].closedAt || +j101[ji101].t || 0;
+      if (curT101 < prevT101) { sorted101 = false; break; }
+      prevT101 = curT101;
+    }
+    t("FI-101 journal 裁剪按时间序保留最新 JCAP 条（UUID 主键序 ≠ 时间序）",
+      rs101 && rs101.ok === true && !rs101.warn && j101.length === 200 &&
+      newest101 && !oldest101 && sorted101,
+      JSON.stringify({ n: j101.length, newest: newest101, oldest: oldest101, sorted: sorted101 }));
+  }
+
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");
   return results;

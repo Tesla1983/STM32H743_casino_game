@@ -486,6 +486,13 @@ Release 1.0**（wallet_idb 141 + FI 214 + 全量回归绿，CI 全绿）。此�
 
 ## 十四、已知限制（如实记录）
 
+- **维护项（已处理）**：R35.6 审计指出的 journal 裁剪时间序问题（IDB txns 主键
+  UUID 升序 ≠ 时间序）——Release 1.0 冻结后按维护模式修复：force 恢复路径对
+  `snap.txns` 按 `closedAt||t` 升序排序后再 `_trimJournal`，`_commitLegacy`
+  路径不变（其 journal 按时间追加，顺序天然正确）。FI-101 构造 202 条终态交易
+  （id 升序、t 降序，JCAP=200）验证保留时间最新的 200 条；R35.6 版本对照
+  `newest:false/oldest:true/sorted:false` 失败、修复版全绿。非资金安全问题，
+  不影响 Release 1.0 冻结基线。
 - 真机断电恢复测试未做（用户指示）；H743 真机 flash 寄存器序列未实测。
 - dice_browser_smoke 本机 3/7 既有失败（R32 起即存在，CI 环境通过；非本轮引入）。
 - `sha` 为 hash128（完整性校验，非抗碰撞认证）——备份可检测**意外损坏**与**无意篡改**，
