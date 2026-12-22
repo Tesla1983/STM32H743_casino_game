@@ -898,10 +898,14 @@ try {
     return { credits: st.credits, n: pend.length, uniq: Object.keys(uniq).length, bal: window.__wl66.balance(), chainOk: chainOk };
   })()`;
   let st66 = null;
-  for (let i66 = 0; i66 < 40; i66++) {
+  /* 收敛窗口 40×50ms=2s 在 CI 慢机上偶发不足（run #60 FI-66 假失败：10 笔下注全成功、
+     10 条唯一 PENDING、chainOk，仅跨进程合并视图晚到一笔扣款 9100/10——148b893 注释
+     记载的既有竞态形态）。窗口加大到 100×120ms=12s；真实数据丢失不会收敛（链守恒
+     断言兜底），假失败概率显著下降。本机 Chrome/Edge 累计 18 连跑全绿。 */
+  for (let i66 = 0; i66 < 100; i66++) {
     st66 = await page.evaluate(read66);
     if (st66 && st66.credits === 9000 && st66.n === 10 && st66.bal === 9000 && st66.chainOk) break;
-    await sleep(50);
+    await sleep(120);
   }
   const all66 = (idsA66 || []).concat(idsB66 || []);
   t("FI-66 双页面 legacy 并发 10 次下注全部成功且余额/流水守恒（10000→9000，10 条唯一 PENDING）",
