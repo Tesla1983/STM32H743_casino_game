@@ -607,4 +607,6 @@ CRC 只保证传输完整性，不证明 TRNG 熵质量；随机源健康仍依�
   硬件验收独立记录见 `docs/HARDWARE_ACCEPTANCE_RNG.md`（首轮真机 v1.0 已通过；
   探针恢复后第二轮已烧录新固件：`$?VER` → `RNGDONGLE-1.1`、主机 `proto=1.1`、
   v1.1 序号/CRC32 取数通过、溢出请求 `$!ERR` 且 g_rng_bad 精确 +3、
-  C 矩阵 SWD 复位 3/3 通过；仅 B 矩阵因生产构建无 `$?FI` 跳过）。
+  C 矩阵 SWD 复位 3/3 通过；第三轮烧录 `-DRNG_FAULT_INJECTION=ON` 测试固件后
+  B 矩阵 15/15 通过（注入失败/门闩关闭/重自检恢复/RNGEN 停摆/恢复），
+  完整 A+B+C 共 26/26 通过，跑完已回刷生产固件）。

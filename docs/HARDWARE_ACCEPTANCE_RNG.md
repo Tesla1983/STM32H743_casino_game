@@ -59,16 +59,39 @@
 | P2-1 溢出拒绝 | PASS | `$?RND,4294967297`、`$?RND1,4294967297,0`、`$?RND1,1,4294967296` 均回 `$!ERR`；g_rng_bad 恰好 +3（合法请求不计数） |
 | `fw_flash_smoke.py` | PASS | 16384 B、0 错帧、9.6 KB/s；熵 7.9885（期望 7.9888）、卡方 z=+0.29 |
 | `fw_fault_injection.py` A 矩阵 | PASS 8/8 | 同首轮全部通过 |
-| `fw_fault_injection.py` B 矩阵 | SKIP | 板上为生产构建（无 `$?FI`），需 `-DRNG_FAULT_INJECTION=ON` 测试固件 |
+| `fw_fault_injection.py` B 矩阵 | PASS（第三轮） | 生产构建无 `$?FI` 跳过；改用 `-DRNG_FAULT_INJECTION=ON` 测试固件后 15/15 全过，见「第三轮」 |
 | `fw_fault_injection.py` C 矩阵（SWD 复位） | PASS 3/3 | C0 reset 成功；C1 复位后自检健康=1；C2 复位后取数正常 |
 | 主机 `H743Link.read()` | PASS | 1/7/64/256/1024/4096 B 全精确、20×256 全过，`proto=1.1` |
 | 在线桥 `/rnd`（v1.1 路径） | PASS | `/status` ok（H743:COM9）；单发 1/256/4096 精确；10 并发×4096 全部 200 且长度 4096 |
+
+## 第三轮真机验收（B 矩阵：RNG 故障注入测试固件）
+
+> 时间：2026-12-22 22:28（GMT+8）。本地构建 `-DRNG_FAULT_INJECTION=ON`
+> 测试固件（FLASH 4568 B，源码与 `98d0bfc` 相同仅多 `$?FI` 钩子），
+> 烧录后跑完整 `fw_fault_injection.py`：**A 8/8 + B 15/15 + C 3/3 = 26/26 通过**。
+> 跑完已回刷生产预编译镜像（`RNGDONGLE-1.1`，`$?FI` 无应答确认钩子已移除）。
+
+| 项 | 结果 | 细节 |
+| --- | --- | --- |
+| 测试固件烧录 | PASS | `$!VER,RNGDONGLE-1.1`；`$?FI,2` 回 `$!FI,2` |
+| B0 FI 钩子在位 | PASS | `$?FI,2` 有应答 |
+| B0c/B0d/B0e 非法注入码 | PASS | `$?FI,0` / `$?FI,9` / `$?FI,22` 均无应答（严格单数字 1-4） |
+| B0b 基线健康 | PASS | STAT=(34752,0,1)：门闩 1、RNG 错误 0 |
+| B1 注入下一次取数失败 | PASS | 回 `$!ERR`，不吐可疑字节 |
+| B1b/B1c fail-safe 门闩 | PASS | STAT 门闩变 0；FAULT 期间连续 3 次请求均 `$!ERR` |
+| B2/B2b 重自检恢复 | PASS | `$?FI,2` 后门闩回 1，128 B 取数正常 |
+| B3/B3b/B3c RNGEN 停摆 | PASS | 回 `$!ERR`、门闩 0；期间 `$?PING` 仍通（板子在线≠熵源健康） |
+| B4/B4b 重新使能恢复 | PASS | `$?FI,4` 后自检通过、门闩 1、128 B 取数正常 |
+| A 矩阵 | PASS 8/8 | 与第二轮一致 |
+| C 矩阵（SWD 复位） | PASS 3/3 | C0 复位成功；C1 复位后自检健康=1；C2 取数正常 |
+| 回刷生产固件 | PASS | `flash_dongle.sh --prebuilt` 后 `proto=1.1`、256 B 取数正常、`$?FI,2` 无应答 |
 
 ## 边界与待办（不阻塞软件里程碑）
 
 - ~~真机协议 1.1（序号回显 + 负载 CRC32）与新 g_rng_bad 计数尚未真机验证~~：
   **第二轮已实测通过**（见上表）。首轮遗留的探针问题由重新拔插 FireDAP 解决。
-- B 矩阵 RNG 故障注入（`$?FI`）需 `-DRNG_FAULT_INJECTION=ON` 测试构建。
+- ~~B 矩阵 RNG 故障注入（`$?FI`）需 `-DRNG_FAULT_INJECTION=ON` 测试构建~~：
+  **第三轮已用测试固件实测 15/15 通过**，跑完已回刷生产固件。
 - CI 覆盖模拟侧（`fw_protocol_sim 4000 轮` + `rng_reliability_test 31 项` +
   `rng_parse_host_test 32 项` + `rng_audit`）；本记录覆盖真实 H743/CH340 串口链路。
 - 串口吞吐约 9.6 KB/s、门闩开启、无错帧；连续性（长稳/断电）未做，按用户范围另立。
