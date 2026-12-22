@@ -39,6 +39,7 @@ set(YMGUI_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/vendor" CACHE PATH "共享源码根�
 foreach(need
         "${YMGUI_ROOT}/src/rng_service.c"
         "${YMGUI_ROOT}/src/rng_service.h"
+        "${YMGUI_ROOT}/src/rng_parse.h"
         "${YMGUI_ROOT}/src/startup_gcc.s"
         "${YMGUI_ROOT}/third_party/CMSIS/Device/ST/STM32H7xx/Include/stm32h7xx.h")
     if(NOT EXISTS "${need}")

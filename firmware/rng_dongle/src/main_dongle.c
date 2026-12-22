@@ -19,9 +19,11 @@
  *
  * 协议（与 GUI 固件完全一致，另有两条只读诊断命令）：
  *   $?PING            -> $!PONG
- *   $?RND,<n>         -> $!RND,<n>*HH\r\n + n 字节裸随机
- *   $?VER             -> $!VER,RNGDONGLE-1.0        （GUI 固件不答这条，可据此区分固件）
- *   $?STAT            -> $!STAT,<总字节>,<错误数>,<健康门闩 0/1>
+ *   $?RND,<n>         -> $!RND,<n>*HH\r\n + n 字节裸随机                    （v1.0 兼容）
+ *   $?RND1,<n>,<seq>  -> $!RND1,<seq>,<n>*HH\r\n + n 字节负载 + CRC32 LE  （v1.1）
+ *   $?VER             -> $!VER,RNGDONGLE-1.1  （P2-2：主机据此能力协商；旧固件
+ *                       不答这条，主机按 $!PONG 在线 + VER 无应答判定 v1.0）
+ *   $?STAT            -> $!STAT,<总字节>,<错误数>,<健康门闩 0/1>,<协议错误数>
  *
  * 健康门闩：自检通过才置 1；自检失败或运行期不可恢复故障清 0，此后 $?RND 一律回 $!ERR。
  * PING 仍可应答（只表示"板子在线"，不代表熵源健康）——主机必须读 STAT 才能区分。
@@ -36,7 +38,7 @@
 #include "signer_service.h"           /* R32-3：段包签名器（$?PUB/$?SIG） */
 #endif
 
-#define FW_TAG        "RNGDONGLE-1.0"
+#define FW_TAG        "RNGDONGLE-1.1"  /* P2-2：$?VER 能力协商标识（支持 $?RND1 + CRC32） */
 #define PCLK2_HZ      64000000u       /* 复位默认：HSI 64 MHz，APB2 分频 /1 */
 #define UART_BAUD     115200u
 

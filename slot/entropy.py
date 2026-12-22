@@ -10,18 +10,25 @@
 协议（固件实现见 firmware/rng_dongle/vendor/src/rng_service.c）：
     主机 → 板子： $?PING
                      探测
+                 $?VER
+                     版本/能力查询 → $!VER,RNGDONGLE-1.1（支持 v1.1）或
+                     $!VER,RNGDONGLE-1.0（仅 v1.0）；旧固件不答这条
+                 $?RND1,<n>,<seq>        v1.1：带序号（P2-2：连接时协商明确
+                                         支持才启用）
                  $?RND,<n>               v1.0：请求 n 字节（1..4096）
-                 $?RND1,<n>,<seq>        v1.1：带序号（默认，固件不支持时自动降级）
     板子 → 主机： $!PONG
 
-                 $!RND,<n>*HH            v1.0 头 + n 字节裸随机
                  $!RND1,<seq>,<n>*HH     v1.1 头 + n 字节负载 + 4 字节 CRC32 LE
+                 $!RND,<n>*HH            v1.0 头 + n 字节裸随机
                  $!ERR
 
   校验：XOR 覆盖头帧 ASCII **全串（含 `$`）**，别按"只算 payload"去实现。
   RNG 可靠性 1.0：v1.1 严格校验「序号回显 == 请求序号」「声明长度 == 请求长度」
   「负载 CRC32 == zlib.crc32(payload)」，任一不符整批丢弃并重试；v1.0 也强制
   m==n，不再静默钳制设备声明的长度。异常帧一律 reset_input_buffer 后重试。
+  P2-2 能力协商：协议版本只在 open() 阶段由 $?VER 决定——明确 RNGDONGLE-1.1
+  才启用 v1.1；旧固件（$!PING 在线但 $?VER 无应答）才用 v1.0；运行中空帧/超时
+  只当通信异常重试，绝不因一次丢包把 v1.1 降级丢掉 CRC 保护。
 
 串口线序（以固件实现为准）：
     DTR 高 = BOOT0 低 = 正常运行；DTR 低 = 停在 bootloader（不应答）
@@ -102,8 +109,8 @@ class H743Link:
         self.ser = None
         self.port = None
         self.last_error = ""
-        # RNG 可靠性 1.0：协议版本（"1.1" 带序号+负载 CRC32；"1.0" 旧格式）。
-        # 默认先试 1.1；旧固件不认识 $?RND1 会回 $!ERR，read() 自动降级 1.0。
+        # RNG 可靠性 1.0 + P2-2：协议版本（"1.1" 带序号+负载 CRC32；"1.0" 旧格式）。
+        # open() 时由 $?VER 能力协商写入；协商前默认按最严格 1.1 处理（不会误用 1.0）。
         self.proto = "1.1"
         self._seq = 0
 
@@ -163,6 +170,61 @@ class H743Link:
             return False, f"STAT 应答格式异常: {line!r}"
         return False, f"无 $!STAT 应答（固件过旧或异常）: {line!r}"
 
+    # ---------------- 协议能力协商（P2-2） ----------------
+    @staticmethod
+    def _parse_ver(line: bytes) -> str | None:
+        """解析 `$!VER,RNGDONGLE-<maj>.<min>` → "1.1"/"1.0"；其余返回 None。
+
+        只认明确版本号：major=1 且 minor>=1 → 支持序号+CRC32 的 v1.1；
+        major=1 minor=0 → 旧版 v1.0；其他一律视为未知（不猜）。
+        """
+        if not line.startswith(b"$!VER,"):
+            return None
+        tag = line[6:].strip().decode("ascii", errors="replace")
+        if not tag.startswith("RNGDONGLE-"):
+            return None
+        ver = tag[len("RNGDONGLE-"):]
+        parts = ver.split(".")
+        if len(parts) != 2 or not all(p.isdigit() for p in parts):
+            return None
+        major, minor = int(parts[0]), int(parts[1])
+        if major != 1:
+            return None
+        return "1.1" if minor >= 1 else "1.0"
+
+    def _negotiate_proto(self, ser, tries: int = 3) -> tuple[str | None, str]:
+        """连接期协议能力协商（P2-2）。返回 (proto 或 None, 说明)。
+
+        · `$!VER,RNGDONGLE-1.1` → 明确支持 v1.1；
+        · `$!VER,RNGDONGLE-1.0` → 明确旧版 v1.0；
+        · VER 连续空帧但 `$!PING` 仍在线 → 旧固件不实现 VER → v1.0；
+        · VER 有应答但不可解析 / 空帧且 PING 也不在线 → 通信异常返回 None，
+          由调用方放弃本次连接（重连后重新协商）——绝不因一次超时把
+          支持 1.1 的固件悄悄降级成无 CRC 的 v1.0。
+        """
+        detail = "$!VER 无应答"
+        saw_reply = False
+        for _ in range(max(1, tries)):
+            try:
+                ser.reset_input_buffer()
+                ser.write(b"$?VER\r\n")
+                line = ser.read_until(b"\r\n")
+            except Exception as e:
+                return None, f"$?VER 读取出错: {e}"
+            proto = self._parse_ver(line)
+            if proto is not None:
+                return proto, line.strip().decode("ascii", errors="replace")
+            if line:
+                saw_reply = True
+                detail = f"无法识别的 $!VER 应答: {line!r}"
+            time.sleep(0.05)
+        if saw_reply:
+            return None, f"版本协商失败（{detail}）"
+        # VER 全部空帧：再用 PING 判活，区分「旧固件不实现 VER」与「链路异常」
+        if self._ping(ser, min(0.6, self.ping_wait)):
+            return "1.0", "旧固件（$!PING 在线但无 $?VER，v1.0 兼容模式）"
+        return None, f"版本协商失败（{detail}，且 $!PING 无应答）"
+
     def open(self) -> bool:
         """探测并打开；成功返回 True。失败不抛异常（由调用方退避重试）。
 
@@ -194,13 +256,23 @@ class H743Link:
                 if self._ping(ser, self.ping_wait):
                     healthy, why = self._stat_health(ser)
                     if healthy:
-                        self.ser, self.port = ser, dev
-                        self.last_error = ""
-                        self.log(f"[entropy] H743 RNG 就绪：{dev}（$!PONG 应答，{why}）")
-                        return True
-                    # 板子在线但熵源不健康：绝不当作可用随机源
-                    self.last_error = f"{dev} 在线但不健康：{why}"
-                    self.log(f"[entropy] {self.last_error}")
+                        # P2-2：连接期能力协商，明确版本后才决定用 v1.1 还是 v1.0
+                        proto, pdetail = self._negotiate_proto(ser)
+                        if proto is not None:
+                            self.proto = proto
+                            self._seq = 0
+                            self.ser, self.port = ser, dev
+                            self.last_error = ""
+                            self.log(f"[entropy] H743 RNG 就绪：{dev}（$!PONG 应答，"
+                                     f"{why}；协议 v{proto}：{pdetail}）")
+                            return True
+                        # 版本协商遇到通信异常：不把板子当旧固件降级，放弃本次连接
+                        self.last_error = f"{dev} 版本协商失败：{pdetail}"
+                        self.log(f"[entropy] {self.last_error}")
+                    else:
+                        # 板子在线但熵源不健康：绝不当作可用随机源
+                        self.last_error = f"{dev} 在线但不健康：{why}"
+                        self.log(f"[entropy] {self.last_error}")
                 else:
                     self.last_error = f"{dev} 无 $!PONG 应答（不是 RNG 狗 / 未跑固件 / 在 bootloader）"
             except Exception as e:
@@ -237,14 +309,10 @@ class H743Link:
                 else:
                     self.ser.write(b"$?RND,%d\r\n" % n)
                 hdr = self.ser.read_until(b"\r\n")
-                # 旧固件不认识 v1.1 请求：未知命令**静默无应答**（不回 $!ERR）——
-                # 空帧/超时判定为旧固件并降级 v1.0 重试；收到 v1.0 头同理。
+                # P2-2：运行期空帧/超时/错帧一律按通信异常重试，**不改变协议版本**。
+                # 版本只在 open() 由 $?VER 协商决定：旧固件不再走 v1.0 猜测路径；
+                # v1.1 固件即便偶发丢帧也必须保持序号+CRC32 保护，绝不悄悄降级。
                 # 注意：$!ERR 是设备真实 RNG 错误（门闩关闭），不降级、不丢 v1.1 保护。
-                if v11 and (hdr == b"" or hdr.startswith(b"$!RND,")):
-                    self.proto = "1.0"
-                    self.log("[entropy] H743 固件为 v1.0（无序号/CRC），降级兼容取数")
-                    last = "v1.1 unsupported, downgraded"
-                    continue
                 if hdr.startswith(b"$!ERR"):
                     last = "device RNG error"
                     continue
@@ -381,7 +449,7 @@ class EntropyManager:
             "mode": mode, "state": "off" if mode == MODE_OFF else "connecting",
             "available": False, "port": "", "bytes_total": 0, "pulls": 0,
             "last_error": "", "last_ok_ts": None, "connect_failures": 0,
-            "reservoir": 0,
+            "reservoir": 0, "proto": "",
         }
 
     # ---------------- 生命周期 ----------------
@@ -465,7 +533,7 @@ class EntropyManager:
                 if link.open():
                     self._link = link
                     self._set(available=True, state="ready", port=link.port or "",
-                              last_error="", last_ok_ts=time.time())
+                              proto=link.proto, last_error="", last_ok_ts=time.time())
                     backoff = 0.5
                 else:
                     with self._lock:

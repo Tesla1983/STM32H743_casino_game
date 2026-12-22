@@ -2,6 +2,12 @@
 
 > 独立记录（与软件里程碑 Release 1.0 分开归档，不阻塞也不替代 CI）。
 > 记录日期：2026-12-22（GMT+8）· 验收人：本机（Windows）自动化脚本实跑结果。
+>
+> **后续变更（RNG 1.0 收尾，P2-1/P2-2）**：预编译镜像已更新为协议 1.1 固件
+> （`$!VER,RNGDONGLE-1.1`，`rng_parse.h` 严格溢出解析，prebuilt SHA-256 见
+> `firmware/prebuilt/SHA256SUMS.txt`）。本记录中的真机数据仍来自板上旧构建
+> `RNGDONGLE-1.0`；新固件因 FireDAP 探针 USB 打不开**尚未烧录**，烧录后需按
+> 本记录第 3~6 项补测（`$?VER` 应返回 `RNGDONGLE-1.1`，主机 `proto=1.1`）。
 
 ## 环境
 

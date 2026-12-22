@@ -554,3 +554,55 @@ CRC 只保证传输完整性，不证明 TRNG 熵质量；随机源健康仍依�
 - 新固件（协议 1.1 + g_rng_bad 修正）因探针打不开未能烧录，真机 v1.1 路径待验证；
   新主机代码对旧固件 1~4096 B 取数全精确、自动降级 v1.0；新桥 `/rnd` 10 并发×4096
   全部 200 且长度精确、无短数据。
+
+## 十六、RNG & Serial Supply Reliability 1.0 收尾（P2-1 / P2-2）
+
+评审确认里程碑 A 已冻结、里程碑 B 接近交付，仅两项边界问题在正式冻结 RNG 1.0
+前处理（无资金安全级 P1，不推翻架构）。
+
+### P2-1 固件十进制解析 32 位溢出
+
+- 问题：`rng_service.c` 旧实现只判 `value > 429496729`，当 `value == 429496729`
+  且下一位 > 5 时 `value*10+digit` 在 uint32 上回绕——`$?RND,4294967297` 得 1、
+  `$?RND1,1,4294967296` 序号回绕为 0，非法输入可能被接受。Python 桩用任意精度
+  整数，CI 全绿却无法暴露 C 侧溢出。
+- 修复：新增 `firmware/rng_dongle/vendor/src/rng_parse.h`，v1.0 / v1.1 共用同一份
+  严格解析 `rng_parse_u32_dec()` / `rng_parse_request()`；乘 10 前同时检查
+  `v > UINT32_MAX/10 || (v == UINT32_MAX/10 && d > UINT32_MAX%10)`，溢出即失败、
+  绝不推进或回绕。`rng_service.c` 两个命令分支改用该解析器，行为（空数字/非数字/
+  尾随字符/越界/多余字段一律 `$!ERR + g_rng_bad++`）保持不变。
+- 测试：`tools/verify/rng_parse_host_test.c` 直接编译固件同一份 `rng_parse.h`
+  （32 项断言，`-Wall -Werror`），覆盖 RNG-10（旧协议长度溢出）、RNG-11（v1.1 长度
+  溢出）、RNG-12（v1.1 序号 > UINT32_MAX）与合法边界 `seq=4294967295`、前导零等；
+  `rng_reliability_test.py` 同步增加 Python 桩断言及旧实现回绕对照（4294967297 → 1）。
+  该主机测试已加入 CI `python-tests` job。
+
+### P2-2 协议 1.1 能力协商（替代超时猜测降级）
+
+- 问题：此前 `read()` 遇到空帧/`$!RND,` 头即推断旧固件并**永久**降级 v1.0；
+  若 1.1 固件偶发丢帧，后续所有请求会悄悄失去序号回显 + CRC32 保护。
+- 固件：`main_dongle.c` 的 `FW_TAG` 升级为 `RNGDONGLE-1.1`，`$?VER` 返回
+  `$!VER,RNGDONGLE-1.1`（明确声明支持 `$?RND1` + CRC32）。
+- 主机（`slot/entropy.py`）：协议版本只在 `open()` 阶段由 `_negotiate_proto()`
+  查询 `$?VER` 决定——`RNGDONGLE-1.1`（major=1, minor≥1）→ v1.1；
+  `RNGDONGLE-1.0` → v1.0；VER 连续空帧但 `$!PING` 仍在线 → 旧固件不实现 VER → v1.0；
+  VER 应答畸形或空帧且 PING 也无应答 → 通信异常，放弃本次连接（重连再协商），
+  不猜版本。`read()` 彻底移除自动降级：运行期空帧/错帧/旧格式头只重试至失败，
+  `proto` 保持不变。`/status` 增加 `proto` 字段便于观测。
+- 测试：`rng_reliability_test.py` 的 RNG-09 改为 6 项协商用例（旧固件无 VER 但
+  PING 在线 → 1.0；1.1 标识 → 1.1；1.0 标识 → 1.0；VER 空帧且 PING 无应答 → 拒绝；
+  畸形 VER → 拒绝；协商 1.0 后取数成功），新增 RNG-13（v1.1 运行期空帧 / 收到
+  v1.0 头 → 失败但 `proto` 仍为 1.1，不降级）。
+
+### 交付与验证
+
+- 固件重编译（Arm GNU 14.3.Rel1，与 CI 同版）：默认构建 FLASH 4284 B、
+  `RNG_SIGNER=ON` 构建 FLASH 10100 B 均通过（-Wall -Werror）；更新
+  `firmware/prebuilt/rng_dongle-1.0.{bin,elf}` 与 `SHA256SUMS.txt`
+  （bin SHA-256 `b2c9746c...`），CI 哈希比对逻辑一致。
+- 全量回归：rng_reliability_test 31 项、fw_protocol_sim 4000 轮、rng_parse_host_test
+  32 项、钱包 IDB 141、FI 215、e2e 48、core 14、bj 36、baccarat 11、fairness 18、
+  seal_auth 15、capacity 2、signer host test、rng_audit 全部通过；CI 三 job 全绿。
+- 冻结：**RNG & Serial Supply Reliability 1.0** 以本收尾提交为软件冻结基线；
+  硬件验收独立记录见 `docs/HARDWARE_ACCEPTANCE_RNG.md`（真机 v1.0 已通过；
+  预编译镜像已更新为 1.1，真机 v1.1 路径待探针恢复后补测，不阻塞软件冻结）。

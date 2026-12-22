@@ -10,8 +10,14 @@
   RNG-06 两个并发 HTTP 请求争抢缓冲 → 两边都完整或明确失败
   RNG-07 串口断开/重连残帧 → 异常数据不进入随机缓冲
   RNG-08 HTTP 返回短数据 → 503，不返回 200
+  RNG-09 v1.1 能力协商（$?VER）：旧固件无 VER 但 PING 在线 → v1.0；1.1 固件明确
+         启用；通信异常（有畸形应答/无 PING）→ 拒绝连接，不猜版本
+  RNG-10/11/12 32 位十进制溢出边界（旧协议长度 / v1.1 长度 / v1.1 序号超界）
+  RNG-13 运行期空帧/旧格式头 → 重试失败，绝不把 v1.1 降级成 v1.0（丢 CRC 保护）
 
 另有旧版本对照：用"修复前"的解析口径复现问题，证明测试不是恒定通过。
+注：RNG-10/11/12 同时由 tools/verify/rng_parse_host_test.c 直接编译固件同一份
+   firmware/rng_dongle/vendor/src/rng_parse.h 做真实 C 实现断言（CI 执行）。
 """
 import io
 import json
@@ -172,13 +178,94 @@ def test_rng_07_stale_frame():
         f"resets={link.ser.reset_count}")
 
 
-def test_rng_09_legacy_silent_downgrade():
-    # 真机发现：旧固件对未知命令 $?RND1 静默无应答（空帧，不回 $!ERR）。
-    # 主机必须据此判定为 v1.0 并降级重试，而不是把空帧当成普通坏帧反复失败。
-    link = build_link([b"", hdr_v10(16), b"S" * 16], proto="1.1")
+def test_rng_09_negotiation():
+    # P2-2：协议版本由 open() 的 $?VER 能力协商决定，不再靠运行期 "空帧=旧固件" 猜测。
+    # 旧固件（真机实测：$?RND1 静默无应答，也无 $?VER）：VER 连续空帧但 PING 在线 → v1.0
+    link = build_link([b"", b"", b"", b"$!PONG\r\n"], proto="1.1")
+    proto, detail = link._negotiate_proto(link.ser)
+    rec("RNG-09a 旧固件（无 $?VER 但 PING 在线）→ 协商为 v1.0",
+        proto == "1.0", f"proto={proto} detail={detail}")
+
+    # 新固件明确标识支持 1.1 → 启用 v1.1（序号回显 + CRC32）
+    link = build_link([b"$!VER,RNGDONGLE-1.1\r\n"], proto="1.0")
+    proto, detail = link._negotiate_proto(link.ser)
+    rec("RNG-09b 新固件 $!VER,RNGDONGLE-1.1 → 启用 v1.1",
+        proto == "1.1", f"proto={proto} detail={detail}")
+
+    # 明确的旧版标识 → v1.0
+    link = build_link([b"$!VER,RNGDONGLE-1.0\r\n"], proto="1.1")
+    proto, _ = link._negotiate_proto(link.ser)
+    rec("RNG-09c $!VER,RNGDONGLE-1.0 → v1.0", proto == "1.0", f"proto={proto}")
+
+    # 通信异常：VER 空帧且 PING 也不应答 → 拒绝协商（返回 None），不猜成旧固件
+    link = build_link([b"", b"", b"", b""], proto="1.1")
+    proto, detail = link._negotiate_proto(link.ser)
+    rec("RNG-09d VER 空帧且 PING 无应答 → 拒绝（不降级猜测）",
+        proto is None, f"proto={proto} detail={detail}")
+
+    # 有应答但不可解析 → 通信/协议异常，拒绝，不猜版本
+    link = build_link([b"$!VER,RNGDONGLE-1.1garbage\r\n"], proto="1.1")
+    proto, detail = link._negotiate_proto(link.ser)
+    rec("RNG-09e $!VER 畸形应答 → 拒绝（不猜版本）",
+        proto is None, f"proto={proto} detail={detail}")
+
+    # 协商成 v1.0 后按 v1.0 取数正常
+    link = build_link([b"", b"", b"", b"$!PONG\r\n",
+                       hdr_v10(16), b"S" * 16], proto="1.1")
+    proto, _ = link._negotiate_proto(link.ser)
+    link.proto = proto
     data = link.read(16)
-    rec("RNG-09 旧固件静默无应答 → 自动降级 v1.0 并取数成功",
+    rec("RNG-09f 旧固件协商 v1.0 后取数成功",
         data == b"S" * 16 and link.proto == "1.0", f"proto={link.proto}")
+
+
+def test_rng_10_11_12_overflow():
+    # P2-1：32 位十进制溢出边界（原实现仅 value > 429496729，4294967296/7 会回绕）
+    # 这里断言 Python 协议桩与固件同一口径；真实 C 实现由 rng_parse_host_test.c 覆盖。
+    for line in (b"$?RND,4294967296", b"$?RND,4294967297", b"$?RND,4294967295",
+                 b"$?RND,99999999999"):
+        rec(f"RNG-10 旧协议长度溢出拒绝 {line.decode()}", parse_rnd(line)[0] == "ERR")
+    for line in (b"$?RND1,4294967296,0", b"$?RND1,4294967297,0", b"$?RND1,4294967295,0"):
+        rec(f"RNG-11 v1.1 长度溢出拒绝 {line.decode()}", parse_rnd(line)[0] == "ERR")
+    for line in (b"$?RND1,1,4294967296", b"$?RND1,1,4294967297", b"$?RND1,1,9999999999"):
+        rec(f"RNG-12 v1.1 序号超界拒绝 {line.decode()}", parse_rnd(line)[0] == "ERR")
+    rec("RNG-12b 序号 UINT32_MAX 合法", parse_rnd(b"$?RND1,1,4294967295")[0] == "RND")
+
+    # 旧版本对照：只判 value > 429496729 的 32 位累加在 4294967297 处回绕成 1 → 被接受
+    def old_parse(text: bytes):
+        v = 0
+        for ch in text:
+            d = ch - 0x30
+            if v > 429496729:          # 旧实现的检查：少判等号边界
+                return None
+            v = (v * 10 + d) & 0xFFFFFFFF
+        return v
+
+    rec("RNG-10b 旧版本对照：4294967297 回绕成 1（证明测试有效）",
+        old_parse(b"4294967297") == 1 and old_parse(b"4294967296") == 0,
+        f"old(4294967297)={old_parse(b'4294967297')}")
+
+
+def test_rng_13_no_silent_downgrade():
+    # P2-2：已协商 v1.1 的链路运行中空帧/旧格式头只能是通信异常，
+    # 必须重试直至失败，绝不能把 proto 改成 1.0（否则后续请求会丢 CRC 保护）。
+    link = build_link([b"", b"", b""], proto="1.1")
+    try:
+        link.read(16)
+        ok = False
+    except Exception:
+        ok = True
+    rec("RNG-13a v1.1 运行期空帧 → 失败但不降级", ok and link.proto == "1.1",
+        f"proto={link.proto}")
+
+    link = build_link([hdr_v10(16), b"X" * 16], proto="1.1")
+    try:
+        link.read(16)
+        ok = False
+    except Exception:
+        ok = True
+    rec("RNG-13b v1.1 收到 v1.0 头 → 拒绝且不降级", ok and link.proto == "1.1",
+        f"proto={link.proto}")
 
 
 # ---------------------------------------------------------------------------
@@ -249,7 +336,9 @@ def main():
     test_rng_04_bad_header()
     test_rng_05_payload_crc()
     test_rng_07_stale_frame()
-    test_rng_09_legacy_silent_downgrade()
+    test_rng_09_negotiation()
+    test_rng_10_11_12_overflow()
+    test_rng_13_no_silent_downgrade()
     test_rng_06_concurrent()
     test_rng_08_short_data_503()
     fails = [n for n, ok in results if not ok]

@@ -70,8 +70,13 @@ jobs:
             slot/entropy.py slot/drbg_py.py slot/seedpool.py slot/analyze.py
       - name: 固件协议模拟桩 fuzz（行状态机 + 严格解析 + 签名器命令，4000 轮）
         run: python tools/verify/fw_protocol_sim.py
-      - name: RNG 供数可靠性故障注入（RNG-01..08：错误计数/长度/CRC/并发/短数据）
+      - name: RNG 供数可靠性故障注入（RNG-01..13：错误计数/长度/CRC/并发/短数据/能力协商/溢出边界）
         run: python tools/verify/rng_reliability_test.py
+      - name: 固件严格请求解析主机测试（RNG-10/11/12：32 位十进制溢出边界，编译固件同一份 rng_parse.h）
+        run: |
+          cc -std=c99 -O2 -Wall -Werror -I firmware/rng_dongle/vendor/src \
+            tools/verify/rng_parse_host_test.c -o /tmp/rng_parse_host_test
+          /tmp/rng_parse_host_test
       - name: R32 签名器加密内核主机测试（SHA-512/Ed25519 RFC 8032/密钥记录/JS 黄金向量）
         run: |
           cc -std=c99 -O2 -I firmware/rng_dongle/src \

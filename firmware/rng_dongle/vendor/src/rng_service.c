@@ -18,7 +18,13 @@
  *                   $!ERR\r\n            RNG 持续出错 / 健康门闩未开
  *                   $!PONG\r\n           对 $?PING 的应答
  *
- *   （$?VER / $?STAT 由 main_dongle.c 处理：$!STAT,<总字节>,<错误数>,<健康0/1>）
+ *   （$?VER / $?STAT 由 main_dongle.c 处理：$?VER → $!VER,RNGDONGLE-1.1 表示
+ *     支持序号回显 + 负载 CRC32；$!STAT,<总字节>,<错误数>,<健康0/1>,<协议错误数>）
+ *   主机连接时先 $?VER 能力协商：明确 RNGDONGLE-1.1 才用 v1.1，旧固件（无 VER
+ *   应答但 PING 在线）才用 v1.0；运行中空帧/坏帧只重试，不降级。
+ *
+ * 解析（P2-1）：v1.0 / v1.1 共用 rng_parse.h 的严格 uint32 十进制解析，
+ *   在乘 10 前同时检查 UINT32_MAX/10 与末位边界，4294967296 以上一律拒绝。
  *
  * 校验：主机读头帧到 \r\n，对 "$!RND,<n>" 重算 XOR 比对 HH，再按 n 读定长裸负载。
  *       任何不匹配/超时 → 主机重试。
@@ -35,6 +41,7 @@
 
 #include <string.h>
 #include "rng_service.h"
+#include "rng_parse.h"               /* P2-1：严格 uint32 十进制解析（与主机测试共用） */
 #include "stm32h7xx_hal.h"          /* 设备头：RNG/RCC 寄存器与 __HAL_RCC_* 宏 */
 #include "./SYSTEM/usart/usart.h"   /* USART_UX, USART_REC_LEN */
 
@@ -390,22 +397,13 @@ void rng_service_poll(void)
     g_usart_rx_sta = 0;   /* 消费：允许 ISR 接收下一行 */
 
     /* ---- $?RND1,<n>,<seq> ---- RNG 可靠性 1.0：v1.1 带序号 + 负载 CRC32。
-     * 严格解析：n∈[1,RNG_MAX_REQ]、seq∈[0,2^32-1]、三段数字完整到行尾、
-     * 无尾随字符；任何畸形一律 $!ERR + g_rng_bad，绝不静默修正。 */
+     * 严格解析（P2-1）：共用 rng_parse_request —— n∈[1,RNG_MAX_REQ]、
+     * seq∈[0,2^32-1]、两段数字完整到行尾、无尾随字符、32 位溢出拒绝；
+     * 任何畸形一律 $!ERR + g_rng_bad，绝不静默修正。 */
     if (len >= 8 && strncmp(line, "$?RND1,", 7) == 0)
     {
         uint32_t n = 0u, seq = 0u;
-        int i = 7, nd = 0, comma = 0;
-        while (i < (int)len)
-        {
-            if (line[i] == ',' && comma == 0 && nd > 0) { comma = 1; i++; nd = 0; continue; }
-            if (line[i] < '0' || line[i] > '9') break;
-            uint32_t *dst = (comma == 0) ? &n : &seq;
-            if (*dst > 429496729u) { nd = -1; break; }
-            *dst = (*dst * 10u) + (uint32_t)(line[i] - '0');
-            nd++; i++;
-        }
-        if (nd <= 0 || comma != 1 || i != (int)len || n < 1u || n > RNG_MAX_REQ)
+        if (rng_parse_request(line, (int)len, 1, &n, &seq) != 0)
         {
             g_rng_bad++;
             uart1_send((const uint8_t *)"$!ERR\r\n", 7);
@@ -436,21 +434,12 @@ void rng_service_poll(void)
             uart1_send((const uint8_t *)"$!ERR\r\n", 7);
         }
     }
-    /* ---- $?RND,<n> ---- P1-2：严格解析——数字必须完整到行尾、n∈[1,RNG_MAX_REQ]，
-     * 空数字 / 非数字 / 尾随字符 / 溢出超上限一律 $!ERR + 计数，绝不静默修正。 */
+    /* ---- $?RND,<n> ---- P1-2/P2-1：严格解析——数字必须完整到行尾、n∈[1,RNG_MAX_REQ]、
+     * 空数字 / 非数字 / 尾随字符 / 32 位溢出（含 4294967296+ 边界）一律 $!ERR + 计数。 */
     else if (len >= 6 && strncmp(line, "$?RND,", 6) == 0)
     {
         uint32_t n = 0;
-        int i = 6;
-        int digits = 0;
-        while (i < (int)len && line[i] >= '0' && line[i] <= '9')
-        {
-            if (n > 429496729u) { digits = -1; break; }   /* 10 位溢出防包 */
-            n = n * 10u + (uint32_t)(line[i] - '0');
-            digits++;
-            i++;
-        }
-        if (digits <= 0 || i != (int)len || n < 1u || n > RNG_MAX_REQ)
+        if (rng_parse_request(line, (int)len, 0, &n, 0) != 0)
         {
             g_rng_bad++;
             uart1_send((const uint8_t *)"$!ERR\r\n", 7);
