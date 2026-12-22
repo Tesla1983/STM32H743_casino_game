@@ -18,6 +18,8 @@ PROBE_ARGS=()
 if [[ -n "${PROBE_SELECTOR:-}" ]]; then PROBE_ARGS=(--probe "${PROBE_SELECTOR}"); fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"        # 仓库根目录
 BACKUP="${ROOT}/firmware/backup/full-firmware-backup.bin"   # 回刷用的完整 GUI 固件备份（需自行放置）
+# 预编译文件名 rng_dongle-1.0.bin/.elf 是历史产物名（保留以兼容 CI 校验与既有脚本）；
+# 固件实际协议版本以板上 $?VER 应答为准（当前为 RNGDONGLE-1.1）。
 PREBUILT="${ROOT}/firmware/prebuilt/rng_dongle-1.0.bin"
 PREBUILT_ELF="${ROOT}/firmware/prebuilt/rng_dongle-1.0.elf"
 LOCAL_ELF="${ROOT}/build-dongle/rng_dongle.elf"

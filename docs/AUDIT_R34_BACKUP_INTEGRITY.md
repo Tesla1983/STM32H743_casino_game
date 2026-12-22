@@ -610,3 +610,36 @@ CRC 只保证传输完整性，不证明 TRNG 熵质量；随机源健康仍依�
   C 矩阵 SWD 复位 3/3 通过；第三轮烧录 `-DRNG_FAULT_INJECTION=ON` 测试固件后
   B 矩阵 15/15 通过（注入失败/门闩关闭/重自检恢复/RNGEN 停摆/恢复），
   完整 A+B+C 共 26/26 通过，跑完已回刷生产固件）。
+
+## 十七、RNG 里程碑 B 正式冻结记录（RNG & Serial Supply Reliability 1.0）
+
+评审确认 P2-1 / P2-2 已修复并经真机验证，未发现 P0/P1/新 P2，里程碑 B 可以结束。
+
+- **冻结基线**：`afbbd72b`（98d0bfc 修复 → 58e377a 第二轮真机 → afbbd72 第三轮真机）。
+- **冻结范围**：RNG & Serial Supply Reliability 1.0——固件随机源 → 串口协议
+  （v1.0/v1.1 能力协商 + 序号 + 负载 CRC32）→ 主机严格校验 → HTTP 完整供数 →
+  故障拒绝 → 自检恢复 → 真机验收 → CI 回归，闭环完成。
+- **CI 证据**：Run #71 三个 job 全部 success；固件普通与 `RNG_SIGNER=ON` 均编译
+  通过且产物哈希与预编译镜像一致；fw_protocol_sim 4000 轮、rng_reliability_test
+  31 项、rng_parse_host_test 32 项及钱包/故障注入/端到端/容量测试全绿。
+- **真机证据**：第二轮协议 1.1 取数/溢出拒绝/SWD 复位通过；第三轮
+  `RNG_FAULT_INJECTION=ON` 测试固件 B 矩阵 15/15 通过，A+B+C 共 26/26 通过，
+  跑完回刷生产固件并确认 `$?FI` 无应答。
+- **后续约定**：不再新增 RNG-14/RNG-15 等测试编号，不扩展随机数供数架构；
+  后续若发现问题按维护模式修复，不重新开启 B 里程碑。
+
+### 已如实记录的边界（非阻塞）
+
+1. 预编译文件名 `rng_dongle-1.0.{bin,elf}` 为历史产物名，与固件 `$?VER`
+   （`RNGDONGLE-1.1`）命名不一致；保留文件名以兼容 CI 哈希校验与烧录脚本，
+   版本以 `$?VER` 为准，已在 `CMakeLists.txt` 与 `flash_dongle.sh` 注明。
+2. HTTP `/rnd` 缓冲不足 503 路径目前由模型测试覆盖（RNG-06/08），尚未直接对
+   真实 Handler 做完整失败路径注入，属可继续增强项。
+3. 16 KB 采样熵/卡方统计只验证供数链路与健康门闩，**不等于最小熵评估，也不
+   是 SP 800-90B 认证**；不得将统计结果宣传为随机源安全认证。
+
+### 维护清理（本记录提交）
+
+- `tools/verify/signer_host_test.c` 长消息测试原 `memcpy(..., 87)` 多读字面量
+  末尾 1 字节（gcc `-Wstringop-overread` / `-Warray-bounds`）；改为 `sizeof`
+  推导长度，消除告警并修正越界读取，主机测试结果不变。

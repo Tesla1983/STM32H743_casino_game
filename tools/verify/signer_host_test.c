@@ -97,11 +97,15 @@ int main(void)
 
     /* 3) 更长消息（认证消息量级）+ 确定性 */
     {
+        /* 用 sizeof 推导长度，避免把字面量末尾的 NUL 多读 1 字节（-Wstringop-overread） */
+        static const char long_msg[] =
+            "casino-seal-bundle-auth|v2|txn|1|12|0123456789abcdef|0123456789abcdef0123456789abcdef";
+        const uint32_t long_len = (uint32_t)(sizeof(long_msg) - 1);
         uint8_t seed[32], msg[96], s1[64], s2[64];
         unhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", seed, 32);
-        memcpy(msg, "casino-seal-bundle-auth|v2|txn|1|12|0123456789abcdef|0123456789abcdef0123456789abcdef", 87);
-        ed25519_sign(seed, msg, 87, s1);
-        ed25519_sign(seed, msg, 87, s2);
+        memcpy(msg, long_msg, long_len);
+        ed25519_sign(seed, msg, long_len, s1);
+        ed25519_sign(seed, msg, long_len, s2);
         check("长消息签名确定（两次一致）", memcmp(s1, s2, 64) == 0);
     }
 

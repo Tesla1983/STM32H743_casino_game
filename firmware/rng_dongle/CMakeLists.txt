@@ -20,6 +20,8 @@
 #
 # 产物应与 firmware/prebuilt/rng_dongle-1.0.{bin,elf} 的 SHA256 一致
 # （见 firmware/prebuilt/SHA256SUMS.txt）；不想构建可直接烧录预编译镜像。
+# 注：预编译文件名中的 "1.0" 是历史产物名（沿用以免破坏 CI/烧录脚本引用），
+# 固件实际协议版本由 $?VER 应答给出（当前 RNGDONGLE-1.1）。
 # ===========================================================================
 
 cmake_minimum_required(VERSION 3.20)
