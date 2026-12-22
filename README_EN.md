@@ -2,19 +2,25 @@
 
 中文版：[README.md](README.md)
 
-A standalone project that depends only on a single **STM32H743** (CH340 serial, `$?RND,<n>` protocol); it does not depend on any other dev board or project.
+A standalone project that depends only on a single **STM32H743** (CH340 serial, protocol 1.1 `$?RND1,<n>,<seq>`, compatible with legacy protocol 1.0 `$?RND,<n>`); it does not depend on any other dev board or project.
 
-Core idea: **The STM32H743 on-chip TRNG provides physical true-random entropy**, and the host side expands it into a cryptographically secure byte stream using **ChaCha20 DRBG**; the game programs (`slot_machine.html` slot machine, `baccarat.html` baccarat, `dice.html` Sic Bo, `blackjack.html` blackjack, `texas_holdem.html` Texas Hold'em) use these bytes to drive the complete game logic — reels / dealing, payout, scoring, and rendering all happen on the host. The true-random source only decides "which cell a reel stops on / which card is dealt"; the symbol distribution and payout table determine the long-term probabilities.
+Core idea: **The STM32H743 on-chip TRNG provides physical true-random entropy**. On the **online** path those bytes are supplied directly to the game's random-consumer modules over the serial bridge; on the **offline** path (entropy snapshot / seed pool / explicit OS CSPRNG) a **ChaCha20 DRBG** expands the sample into a random stream. The five games (`slot_machine.html` slot machine, `baccarat.html` baccarat, `dice.html` Sic Bo, `blackjack.html` blackjack, `texas_holdem.html` Texas Hold'em) use these bytes to drive the complete game logic — reels / dealing, payout, scoring, and rendering all happen on the host. The true-random source only decides "which cell a reel stops on / which card is dealt"; the symbol distribution and payout table determine the long-term probabilities.
 
 ---
 
-## 1. STM32H743 Hardware
+## 1. STM32H743 Hardware & Firmware
 
 - **Main MCU**: STM32H743VIT6, with a built-in **TRNG** (True Random Number Generator, based on an analog ring oscillator).
-- **Communication**: CH340 serial (USART1), protocol `$?RND,<n>` to supply bytes; `$?PING` / `$!PONG` for board identification. `$?VER` / `$?STAT` are specific to the minimal firmware.
-- **Firmware** (minimal firmware `firmware/`, RNG dongle): only does RNG + serial — 2,988 B flash, 2.3 s flash time, 3 ms from reset to `$?PING` response, 11.0 KB/s serial throughput.
+- **Communication**: CH340 serial (USART1, 115200 8N1).
+  - Identification / diagnostics: `$?PING` → `$!PONG`; `$?VER` → `$!VER,RNGDONGLE-1.1`; `$?STAT` → `$!STAT,<total bytes>,<errors>,<health latch>,<protocol errors>` (`$?VER`/`$?STAT` are specific to the minimal firmware).
+  - **Protocol 1.1 (current production version)**: `$?RND1,<n>,<seq>` → `$!RND1,<seq>,<n>*HH\r\n` + `n` payload bytes + 4-byte CRC32 (little-endian, standard 0xEDB88320). The header echoes the sequence number; the host verifies header XOR, sequence, length and payload CRC32.
+  - **Protocol 1.0 (legacy firmware compatibility)**: `$?RND,<n>` → `$!RND,<n>*HH\r\n` + `n` raw payload bytes. Used only when `$?VER` gets no response but `$!PING` is alive (old firmware does not implement VER).
+  - **Capability negotiation**: the host queries `$?VER` during `open()` to decide the protocol version. `RNGDONGLE-1.1` enables sequence + CRC32; `RNGDONGLE-1.0` uses v1.0. A malformed VER response, or no VER response and no PING response, aborts that connection attempt (reconnect and renegotiate). At runtime, empty/malformed frames are retried and **never** cause a downgrade that would drop CRC protection.
+- **Firmware** (minimal firmware in `firmware/`, RNG dongle; prebuilt in `firmware/prebuilt/`): RNG + serial only. The current default build uses about **4,284 B** flash; flashing (download + reset) takes about **2.45 s**; measured serial throughput is about **9.6 KB/s** (all figures from the latest hardware acceptance record).
+  - The prebuilt files are still named `rng_dongle-1.0.{bin,elf}` — a **historical artifact name** kept for CI hash verification and flashing-script compatibility. The actual firmware protocol version is reported by `$?VER` and is currently **`RNGDONGLE-1.1`**.
+  - Strict decimal parsing (`rng_parse.h`) is shared by v1.0/v1.1; 32-bit overflow inputs (e.g. `4294967296`/`4294967297`) are rejected with `$!ERR`.
 - **Opening the serial port does not reset the board**: set `dtr=True, rts=False` before `open()`, to avoid the RTS (NRST) low pulse accidentally resetting the board.
-- **Read-only operations**: the bridge only sends `$?PING` / `$?RND,<n>`; it does not write flash, touch option bytes, or toggle BOOT0/NRST.
+- **Read-only operations**: the bridge only sends `$?PING` / `$?VER` / `$?STAT` / `$?RND[,1],<n>[,<seq>]`; it does not write flash, touch option bytes, or toggle BOOT0/NRST.
 - **Serial exclusivity**: the bridge holds the CH340 exclusively while running; other programs cannot open it at the same time.
 
 ---
@@ -31,17 +37,28 @@ This project now includes **five games**, all driven by the same STM32H743 physi
 
 The only difference between the five games is "how they consume the random bytes" (reel distribution / payout table / dealing rules); **the true-random source only decides "where the next outcome lands / which card is dealt", while the long-term probability is determined by the game rules and is independent of the random source**.
 
+### Mapping random bytes to game outcomes
+
+- **Slot machine**: reel stops are mapped with `byte % 64` (5 bytes per spin = 5 reels); 256 is divisible by 64, so every stop has the same number of source bytes — no modulo bias.
+- **The other four games (card games, Sic Bo, etc.)**: all use `rndInt(k)` from `core/random.js` — **16-bit rejection sampling** (read a `u16`, discard the `65536 % k` tail, then take modulo), eliminating modulo bias. Texas Hold'em deals **without replacement** (`rndInt(deck.length)`, then remove the card from the deck).
+- Abnormal stream guard: if rejection sampling fails 512 times in a row (e.g. a stream stuck in the rejected range), it throws `DATA:entropy bias`; the deal/roll flow catches it and **refunds the whole round**. It never loops forever and never falls back to `Math.random()`. `Math.random` is only used for UI/animation jitter or NPC action timing, never for dealing, reel stops or settlement.
+
 ### True-Random Driven: Why the H743 Hardware TRNG
 
-During early development we researched and compared multiple entropy sources (hardware TRNG / host OS CSPRNG / preset random seed tables; the OS CSPRNG was evaluated for comparison only and is not part of the runtime chain), and finally chose the **on-chip TRNG of the STM32H743** as the physical entropy source. Core advantages:
+During early development we evaluated multiple entropy sources (hardware TRNG / host OS CSPRNG / preset random seed tables) and finally chose the **on-chip TRNG of the STM32H743** as the physical entropy source. Core advantages:
 
-- **True physical entropy, not algorithmic pseudo-randomness**: The H743 TRNG is a hardware peripheral sampling an on-chip **analog ring oscillator**; the entropy comes from physical noise and is theoretically **unpredictable and non-reproducible**; this is distinct from browser `Math.random` or any "seed table" (with the seed you can replay the entire stream).
-- **Built-in hardware health self-test + health latch**: At boot the firmware samples 512 bytes for self-test (all-identical / mono-bit frequency / longest run) and only opens the supply latch if all pass. Every sample then checks **SECS / CECS** (seed / clock error) in the status register: seed errors follow the RM0433 sequence (clear SEIS → discard 12 words → re-check), clock errors verify HSI48 → clear CEIS → wait for CECS to clear automatically. Recovery failure or more than 4 retries enters FAULT and closes the latch — **all further requests are refused**. Self-test/fault state is reported via `$?STAT`, which the host must read to judge entropy-source health (`$?PONG` only means the board is online).
-- **Independent of the host**: The TRNG is a dedicated chip peripheral, unaffected by host CPU load, OS state, or process scheduling. **Offline operation does not fall back to the host OS CSPRNG either** — this project uses an **offline sample demo mechanism**: H743 physical entropy is captured into sample files beforehand, and the offline bridge reads only those samples and expands them into a random stream with the ChaCha20 DRBG. It never occupies the serial port, coexists with the online bridge, and runs the full demo with no board attached. A fixed sample means a reproducible sequence, so this path is for demos / auditable replay only, never the sole entropy source for a real draw.
-- **Cryptographically secure expansion**: The physical entropy is expanded into a usable byte stream by a **project-defined DRBG built on the RFC 8439 ChaCha20 algorithm** (RFC 8439 defines the ChaCha20 / ChaCha20-Poly1305 algorithms themselves; the state management and reseeding scheme are specified by this project); each block output is **rekeyed** (having later output does not reveal earlier output), and every 8192 B it reseeds with freshly derived entropy (forward secrecy); **entropy source and expansion responsibilities are separated**.
-- **Statistical quality up to standard**: On 200k–1M bytes, the five tests — 256-bin chi-square / mono-bit / NIST runs / serial correlation / poker — **all pass** (α=0.01), aligned with common items of GLI-11 / NIST SP 800-22.
+- **True physical entropy, not algorithmic pseudo-randomness**: the H743 TRNG is a hardware peripheral sampling an on-chip **analog ring oscillator**; entropy comes from physical noise and is theoretically **unpredictable and non-reproducible**; distinct from browser `Math.random` or any "seed table" (with the seed you can replay the entire stream).
+- **Built-in hardware health self-test + health latch**: at boot the firmware samples 512 bytes for self-test (all-identical / mono-bit frequency / longest run) and only opens the supply latch if all pass. Every sample checks **SECS / CECS** (seed / clock error) in the status register: seed errors follow the RM0433 sequence (clear SEIS → discard 12 words → re-check), clock errors verify HSI48 → clear CEIS → wait for CECS to clear automatically; recovery failure or more than 4 retries enters FAULT and closes the latch — **all further requests are refused**. Self-test/fault state is reported via `$?STAT`, which the host must read to judge entropy-source health (`$?PONG` only means the board is online).
+- **Independent of the host**: the TRNG is a dedicated chip peripheral, unaffected by host CPU load, OS state, or process scheduling. **The default chain does not fall back to the host OS CSPRNG either** — the offline scenario is served by an **offline sample demo mechanism**: H743 physical entropy is captured into sample files beforehand, and the offline bridge reads only those samples and expands them with the ChaCha20 DRBG. It never occupies the serial port, coexists with the online bridge, and runs the full demo with no board attached. A fixed sample means a reproducible sequence, so this path is for demos / auditable replay only, never the sole entropy source for a real draw.
+- **Two random chains, with separated responsibilities**:
+  - **Online (H743 direct supply)**: TRNG → USART1/CH340 → HTTP `/rnd` → game consumer modules. Bytes are passed through **as-is** — no ChaCha20 DRBG and no whitening.
+  - **Offline (snapshot / seed pool / OS CSPRNG)**: sample or seed → KDF / **project-defined DRBG built on RFC 8439 ChaCha20** → HTTP `/rnd` → game. The DRBG **rekeys after each `generate()` call** (not after every internal 64-byte block), giving backtracking resistance (later output cannot reveal earlier output). It reseeds when new external entropy is available (by default attempted every 8192 B; if none is available it only increments `reseed_misses` and never pretends to have reseeded).
+- **Statistical audit tooling (capability vs. actual evidence kept separate)**: the project ships `rng_audit.py` (256-bin chi-square / mono-bit / runs / serial correlation / bit autocorrelation / KS / entropy / compression / game-mapping fairness, etc.) for offline statistical checks of raw streams, entropy snapshots or game logs.
+  - The latest hardware acceptance (H743/CH340, 16 KB serial sample) recorded: 0 bad frames, entropy estimate 7.9885 bits/byte (finite-sample MLE expectation for 16 KB is about 7.9888), chi-square z=+0.29.
+  - The 200 KB audit stream in CI is generated by `os.urandom` for tool self-tests — it is **not** H743 hardware output.
+  - **16 KB statistics do not prove min-entropy and are not NIST SP 800-90B certification**; the project makes no "full entropy certification" claim.
 
-In one sentence: **The H743 provides "real, healthy, independent" physical entropy, and the host-side DRBG expands it into a safely usable random stream** — this is the fundamental reason this architecture chose a hardware TRNG over a pure software solution.
+In one sentence: **the online chain supplies H743 physical random bytes directly; the offline chain expands samples with ChaCha20 DRBG** — the two chains are clearly separated, and neither silently substitutes the host OS CSPRNG by default.
 
 #### Horizontal Selection: The Lottery-Class-Device Perspective
 
@@ -62,22 +79,58 @@ Against this backdrop, re-evaluating four common MCUs with a TRNG:
 - **High cost-performance + system integration** (smart lottery machines needing networking / remote management): **ESP32-S3** is a strong contender — its measured randomness fully meets the need, and the built-in wireless greatly simplifies the design.
 - **Cost-sensitive + needing clear, data-backed reliability**: **RA6E2** fits well — officially recommended for lottery devices, with quantified entropy sufficient to prove fairness.
 
-> **Key reminder**: regardless of the chip, the industry best practice for formal lottery products is to **use the hardware TRNG as a seed to drive a software CSPRNG, and periodically reseed with fresh TRNG data** — guaranteeing randomness quality, uniformity, and generation speed at once. This project's ChaCha20 DRBG is exactly that approach (physical entropy → DRBG expansion → periodic reseeding).
+> **Key reminder**: the common industry practice is "use a hardware TRNG as a seed to drive a software CSPRNG and reseed periodically" to balance throughput and state forward security. In this project the **online path supplies raw hardware bytes directly** (measured throughput about 9.6 KB/s, enough for this game's consumption rate); only the **offline path** uses the ChaCha20 DRBG for expansion.
 
-Two access methods: **Online** — send `$?RND` to the board in real time to fetch physical entropy; **Offline** — the **offline sample demo mechanism**: H743 physical entropy is captured into sample files beforehand, and the offline bridge reads only the file, does not occupy the serial port, and can coexist with the online bridge. Two kinds of samples are available: `random_raw.bin`, shipped with the repository (1 MB of true-random bytes sampled from the H743 hardware TRNG, split into 256-byte segments that feed the seed pool + ChaCha20 DRBG — **a full demo works with no board and no on-site entropy sampling**), and `h743_entropy.json` (an entropy snapshot taken by `h743_snapshot.py` while the serial port is idle; `start_casino.py` keeps it valid and re-samples it while the serial port is idle when missing / older than 30 days / failing verification, otherwise falling back to the `random_raw.bin` seed pool). **The default chain has no OS CSPRNG fallback**: when both the online and offline sources are unavailable, the round is cancelled and the wager refunded in full — the host OS CSPRNG is never silently substituted. Both paths finally converge on the same unbiased mapping (`byte % 64`), making no difference to game probabilities.
+Two access methods: **Online** — the host sends `$?RND1` (or legacy `$?RND`, depending on negotiated protocol) to fetch physical bytes in real time; **Offline** — the **offline sample demo mechanism**: H743 physical entropy is captured into sample files beforehand, and the offline bridge reads only the file, does not occupy the serial port, and can coexist with the online bridge. Two kinds of samples are available: `random_raw.bin`, shipped with the repository (1 MB of true-random bytes sampled from the H743 hardware TRNG, split into 256-byte segments that feed the seed pool + ChaCha20 DRBG — **a full demo works with no board**), and `h743_entropy.json` (an entropy snapshot taken by `h743_snapshot.py` while the serial port is idle; `start_casino.py` keeps it valid and re-samples it while the serial port is idle when missing / older than 30 days / failing verification, otherwise falling back to the `random_raw.bin` seed pool). An **explicit** OS CSPRNG offline mode is also available (`--offline --entropy os`: no board, no file, not reproducible); it is **not a default source**, `start_casino.py` never enables it automatically, and it is never silently substituted when the H743 fails. **The default chain has no OS CSPRNG fallback**: when both the online and offline sources are unavailable, the round is cancelled and the wager refunded in full.
 
 ---
 
 ## 3. Running
 
+Requirements: **Python 3.12+** and the dependencies in `requirements.txt` (`pyserial`):
+
+```bash
+py -3.12 -m pip install -r requirements.txt
+```
+
+> On the development machine the default `python` may not be the interpreter with pyserial, so examples use `py -3.12`; substitute whatever Python 3.12 command your machine provides.
+
 ```bash
 # One-click start (recommended): launch the two H743 random-source bridges + open the game page
-py start_casino.py
-#   —— Double-click to run. Internally: ① ensure h743_entropy.json is available (re-sample during
-#      serial idle if missing / older than 30 days / checksum fails); ② start online bridge 8765
-#      (H743 serial direct supply); ③ start offline bridge 8770 (snapshot + DRBG, no serial port);
+py -3.12 start_casino.py
+#   Internally: ① ensure h743_entropy.json is available (re-sample during serial idle if
+#      missing / older than 30 days / checksum fails); ② start online bridge 8765
+#      (H743 serial direct supply, --entropy off); ③ start offline bridge 8770
+#      (--offline --entropy file snapshot + DRBG; falls back to the seed pool
+#      --offline --entropy off when the snapshot is unavailable, no serial port);
 #      ④ open slot_machine.html; ⑤ act as watchdog (Ctrl+C ends both bridges together).
 #      Optional: --no-browser to start bridges only, without opening the page.
 ```
 
-> System Python 3.12 has pyserial installed (the default `python` is 3.13 and has **no** pyserial), so use 3.12 to run.
+---
+
+## 4. Random-Source Runtime Mode Matrix
+
+| Mode | How to start | Random source | Degradation behaviour | Use case |
+|---|---|---|---|---|
+| Demo (default) | `py -3.12 trng_server.py` (online 8765) or `py -3.12 trng_server.py --offline ...` (offline 8770) | Online: H743 serial direct supply; offline: H743 snapshot + DRBG (seed pool + DRBG when snapshot unavailable) | Degraded state allowed; insufficient buffer / board offline → 503; fetch failure triggers a full round refund in the game | Demo, development |
+| **strict (real draw)** | `py -3.12 trng_server.py --strict` | **Only** online healthy H743 direct supply | Board offline/unhealthy, insufficient buffer, or offline mode → **503 refusal**, never silently degraded | Real draws, regulated scenarios |
+| Offline replay (H743 snapshot) | `py -3.12 trng_server.py --offline --entropy file` | H743 snapshot + ChaCha20 DRBG (reproducible = predictable) | Refused under strict | Offline demo, audit replay |
+| Offline seed pool | `py -3.12 trng_server.py --offline --entropy off` | `random_raw.bin` seed pool + ChaCha20 DRBG (reproducible) | Refused under strict | Board-less demo / comparison |
+| Offline OS CSPRNG (explicit) | `py -3.12 trng_server.py --offline --entropy os` | Host OS CSPRNG seeding + ChaCha20 DRBG (not reproducible) | Refused under strict; never auto-enabled by the default startup flow | No board, no file, non-reproducible stream |
+
+Under strict mode `/status` reports `"strict": true`; when the game's random fetch is refused (`DATA:entropy bias` or HTTP failure) it takes the existing refund path (full round refund) and never falls back to `Math.random()`.
+
+---
+
+## 5. Current Version & Frozen Baselines
+
+| Item | Value |
+|---|---|
+| Wallet reliability | **STM32H743 Casino Game — Core & Wallet Reliability Release 1.0**, frozen at R35.6 + FI-101 maintenance fix |
+| RNG supply reliability | **RNG & Serial Supply Reliability 1.0**, frozen baseline `afbbd72b` (includes P2-1 overflow fix, P2-2 capability negotiation, end-to-end hardware acceptance) |
+| Subsequent maintenance | Documentation/test cleanup from `2d3f5f02` onward is maintenance only; milestones are not reopened |
+| Firmware protocol version | `RNGDONGLE-1.1` (query via `$?VER`); compatible with legacy `RNGDONGLE-1.0` |
+| Prebuilt images | `firmware/prebuilt/rng_dongle-1.0.{bin,elf}` (historical filename, contains 1.1 firmware; SHA-256 in `SHA256SUMS.txt`) |
+
+> This project is a hardware entropy-source engineering demo. It does not constitute any gambling regulatory certification, SP 800-90B certification, or third-party security certification. 16 KB sample entropy/chi-square statistics only show that the supply chain and health latch work; they **do not prove min-entropy**. Hardware acceptance details and boundaries are in `docs/HARDWARE_ACCEPTANCE_RNG.md`.
