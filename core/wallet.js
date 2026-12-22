@@ -1252,6 +1252,14 @@ window.CasinoCore = window.CasinoCore || {};
       var jpSeq = loadNum("slot_jp_seq", 0);
       if (force || snap.seq == null || snap.seq >= jpSeq){
         if (snap.jackpot != null) putStrict("slot_jackpot", Math.max(0, Math.floor(snap.jackpot)), force);
+        else if (force) {
+          /* R35.6-2：权威快照明确无奖池记录 → 删除旧独立奖池键并读回验证，
+             否则 _legacyEnsure 在单键状态无 jackpot 时会从该键回退读到恢复前奖池。 */
+          try {
+            localStorage.removeItem("slot_jackpot");
+            if (localStorage.getItem("slot_jackpot") !== null) throw new Error("rb_jackpot");
+          } catch (eJP) { okMirror = false; selfM._mirrorDegraded = true; }
+        }
         if (snap.jpepoch != null) putStrict("slot_jp_epoch", Math.max(0, Math.floor(snap.jpepoch)), force);
         if (snap.seq != null) putStrict("slot_jp_seq", snap.seq, force);
       }
@@ -1275,7 +1283,14 @@ window.CasinoCore = window.CasinoCore || {};
                   (snap.card !== undefined && snap.card !== null) ? snap.card
                   : (force ? 0
                   : (((curState && curState.card !== undefined && curState.card !== null)) ? curState.card : 0)))),
-          journal: (curState && Array.isArray(curState.journal)) ? curState.journal : [],
+          /* R35.6-1：force 恢复以 snap.txns 为权威重建 journal——原实现无条件保留
+             恢复前 curState.journal，备份后的 PENDING B 即使独立键已清除，仍留在
+             journal 中，_legacyEnsure 直接读入 this.journal，_legacyRecoverResult
+             遍历退款 → 幽灵退款。journal 与 pending 用同一份权威快照，并按
+             _trimJournalSplit 语义保留全部 PENDING + 最近 JCAP 条终态。 */
+          journal: (force && Array.isArray(snap.txns))
+                     ? _trimJournal(snap.txns.filter(function (t) { return t && t.id; }), JCAP)
+                     : ((curState && Array.isArray(curState.journal)) ? curState.journal : []),
           /* P1（R13）：在途 PENDING 交易镜像——降级到 legacy 后仍能 recover 退款并回滚奖池份额 */
           pending: (function () {
             var arr = (curState && Array.isArray(curState.pending)) ? curState.pending.slice() : [];

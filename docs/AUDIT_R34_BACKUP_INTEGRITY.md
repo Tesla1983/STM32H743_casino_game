@@ -427,7 +427,64 @@ Release 1.0**（wallet_idb 141 + FI 211 + 全量回归绿，CI 全绿）。冻�
 实际发现的 Bug、兼容性修复与必要维护 / 硬件联调；H743 真机 TRNG、串口供数
 等硬件验收独立记录，不阻塞软件里程碑。
 
-## 十三、已知限制（如实记录）
+## 十三、R35.6 追加（外部复审最后收尾：journal 与奖池镜像完整性）
+
+### 评审采纳结论
+
+R35.5 复审确认 PENDING 独立键与标记严格校验修复完整，但发现两个镜像完整性
+遗漏（同一类幽灵证据风险，只是存储位置不同）：
+
+- **P1：`slot_wallet_state.journal` 未随恢复快照重建**——R35.5 的 `_mirrorFrom`
+  以 snap.txns 重建了 `pending` 数组并清理独立 PENDING 键，但 `journal` 字段
+  在 force 恢复下仍无条件采用 `curState.journal`（恢复前磁盘状态）。场景：备份
+  时点无 B、备份后新增 PENDING B 并落入单键 journal；恢复旧备份后 B 仍留在
+  journal，`_legacyEnsure` 直接读入 `this.journal`，`_legacyRecoverResult` 遍历
+  退款 → 幽灵 PENDING B 被误退款（实测余额 51000 而非 50000）。
+- **P2：权威快照无奖池记录时旧 `slot_jackpot` 未清除**——`snap.jackpot == null`
+  时不更新独立奖池键，`_legacyEnsure` 的单键无 jackpot 分支会从该键回退读取
+  恢复前奖池 → 奖池复活（实测 1250000 复活）。
+
+### 实现（core/wallet.js）
+
+1. **R35.6-1 journal 权威重建**：force 恢复模式下 `journal` 改用
+   `_trimJournal(snap.txns.filter(t => t && t.id), JCAP)`——与 `pending` 同一份
+   IDB 权威快照，保留全部 PENDING + 最近 JCAP 条终态，恢复前 journal 一律
+   丢弃；非 force 日常增量镜像保持原行为。
+2. **R35.6-2 奖池过期键清除**：force 恢复且 `snap.jackpot == null` 时删除
+   `slot_jackpot` 并读回验证（删除失败同样置 `okMirror=false`，恢复保持
+   rebuilding，不得进入 ready）。
+
+### 测试（FI-99 / FI-100，FI 211→214）
+
+- **FI-99**：备份时点仅 PENDING A（余额 49000）→ 备份后新增 PENDING B 并显式
+  写入恢复前 `slot_wallet_state.journal` → 恢复后 journal 不含 B → 降级后
+  `recoverTx` 只退 A 回 50000、B 不复活、`byId(B)` 为 null。
+- **FI-100**：备份时点 IDB 无奖池 → 恢复前独立键写 1250000 → 恢复后键删除、
+  降级后 `jackpot()` 为 null。
+
+### 对照验证（测试有效性证据）
+
+将 FI-99/100 跑在 R35.5 版本 wallet.js 上：**三项全部失败**（`inJournal:true`、
+`rec99.count=2`、余额 `51000`、`byId:LEAKED`；奖池键 `1250000` 残留并复活）；
+R35.6 版本全绿。证明测试确实捕获评审指出的两个缺陷，而非恒定通过。
+
+### 实现注记
+
+- FI-99 首版只靠备份后 `slotBet` 的内存 journal（未落盘单键状态），在 R35.5
+  版本也通过——无法覆盖 P1。改为显式把 B 写入 `slot_wallet_state.journal`
+  后再恢复，才真实复现幽灵退款。测试有效性已用上述版本对照验证。
+- FI-99b 首版断言 `rec99.count=0`、`bal=49000`，忽略了备份时点的 PENDING A
+  本就应被退款（回 50000）——修正为 `count=1` 且 `bal=50000`（若幽灵 B 被
+  退款则 count=2、bal=51000）。
+
+### Release 1.0 状态
+
+R35.6 通过后正式冻结 **STM32H743 Casino Game — Core & Wallet Reliability
+Release 1.0**（wallet_idb 141 + FI 214 + 全量回归绿，CI 全绿）。此后只接受
+实际 Bug 修复、兼容性修复、必要维护与硬件联调；H743 真机 TRNG、串口供数
+等硬件验收独立记录，不阻塞软件里程碑。评审明确不再建议 R35.7/R35.8。
+
+## 十四、已知限制（如实记录）
 
 - 真机断电恢复测试未做（用户指示）；H743 真机 flash 寄存器序列未实测。
 - dice_browser_smoke 本机 3/7 既有失败（R32 起即存在，CI 环境通过；非本轮引入）。

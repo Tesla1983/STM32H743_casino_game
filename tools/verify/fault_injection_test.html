@@ -4496,6 +4496,75 @@ window.runFaultTests = async function () {
       JSON.stringify({ pass: ok98.length, fail: bad98 }));
   }
 
+  /* FI-99（R35.6-1 P1）：journal 里的旧 PENDING 必须随恢复快照重建。
+     场景：备份时点无 B → 备份后新增 PENDING B（写进恢复前 journal/独立键）→
+     恢复旧备份 → journal 应来自 snap.txns（不含 B）→ 模拟 IDB 不可用降级 →
+     recoverTx 不得退款 B、余额保持备份时点。 */
+  await reset();
+  {
+    var w99 = new CC.Wallet("slot"); await w99.ready;
+    await w99.setTo(50000, "TOPUP");
+    var bet99a = await w99.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    var bk99 = await w99.exportWalletBackup();
+    /* 备份后新增 PENDING B（恢复前 journal 与独立键都含 B） */
+    var bet99b = await w99.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    var idB99 = bet99b && bet99b.txn && bet99b.txn.id;
+    /* 关键：把 B 显式写进恢复前的 slot_wallet_state.journal（模拟已落盘的旧单键状态）。
+       仅靠内存 journal 不足以覆盖 P1——R35.5 读的是 curState.journal（磁盘），
+       若不落盘，备份后的 B 只在独立键里，FI-97 已覆盖该路径。 */
+    var stPre99 = JSON.parse(localStorage.getItem("slot_wallet_state") || "{}");
+    stPre99.journal = (stPre99.journal || []).concat([{ id: idB99, game: "slot", type: "BET",
+      amount: 1000, before: 49000, after: 48000, status: "PENDING", t: Date.now() }]);
+    localStorage.setItem("slot_wallet_state", JSON.stringify(stPre99));
+    var rs99 = await w99.importWalletBackup(bk99.backup);
+    var st99 = (function () { try { return JSON.parse(localStorage.getItem("slot_wallet_state")); } catch (e) { return null; } })();
+    var inJournal99 = (st99 && Array.isArray(st99.journal)) ? st99.journal.some(function (t) { return t && t.id === idB99; }) : false;
+    t("FI-99 恢复后 journal 不含备份后的 PENDING B（以 snap.txns 为权威重建）",
+      rs99 && rs99.ok === true && !rs99.warn && !inJournal99,
+      JSON.stringify({ warn: rs99 && rs99.warn, inJournal: inJournal99, idB: idB99 }));
+    /* 确保 B 独立键也已清除（FI-97 覆盖路径）；降级后 recoverTx 不得退款 B */
+    var pendKeyB99 = localStorage.getItem("slot_pend_" + encodeURIComponent(idB99));
+    var origOpen99 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("simulated idb failure")); };
+    var wLeg99 = new CC.Wallet("slot");
+    var be99 = await wLeg99.ready;
+    var rec99 = await wLeg99.recoverTx({ minAgeMs: 0 });
+    var bal99 = wLeg99.balance();
+    var byIdB99 = await wLeg99.byId(idB99);
+    CC.IdbStore.open = origOpen99;
+    /* 备份时点含 PENDING A（bet 1000，余额 49000）→ recover 只退 A 回 50000；
+       若幽灵 B 被误退款会多退 1000 → 51000。所以 count=1 且 bal=50000 才是正确。 */
+    t("FI-99b 降级后只退备份时点 PENDING A（回 50000）、幽灵 B 不被退款（非 51000）",
+      be99 === "legacy" && pendKeyB99 === null && rec99 && rec99.ok === true &&
+      rec99.count === 1 && bal99 === 50000 && byIdB99 == null,
+      JSON.stringify({ be: be99, pendB: pendKeyB99 !== null, count: rec99 && rec99.count,
+                       bal: bal99, byId: byIdB99 && "LEAKED" }));
+  }
+
+  /* FI-100（R35.6-2 P2）：权威快照无奖池记录时，旧 slot_jackpot 独立键必须清除。
+     场景：备份时点无奖池（IDB 无 jackpot 记录）→ 恢复前独立键有旧奖池 →
+     恢复后 slot_jackpot 键删除 → 降级后 jackpot() 不得读到旧值。 */
+  await reset();
+  {
+    var w100 = new CC.Wallet("slot"); await w100.ready;
+    await w100.setTo(50000, "TOPUP");
+    var bk100 = await w100.exportWalletBackup();
+    /* 备份后设置旧奖池独立键（模拟恢复前状态含奖池） */
+    localStorage.setItem("slot_jackpot", "1250000");
+    var rs100 = await w100.importWalletBackup(bk100.backup);
+    var jpKey100 = localStorage.getItem("slot_jackpot");
+    var origOpen100 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("simulated idb failure")); };
+    var wLeg100 = new CC.Wallet("slot");
+    var be100 = await wLeg100.ready;
+    var jp100 = await wLeg100.jackpot();
+    CC.IdbStore.open = origOpen100;
+    t("FI-100 快照无奖池 → 旧 slot_jackpot 键清除、降级后奖池不复活",
+      rs100 && rs100.ok === true && !rs100.warn && jpKey100 === null &&
+      be100 === "legacy" && jp100 == null,
+      JSON.stringify({ warn: rs100 && rs100.warn, jpKey: jpKey100, be: be100, jp: jp100 }));
+  }
+
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");
   return results;
