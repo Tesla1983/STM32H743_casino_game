@@ -5,9 +5,9 @@
 >
 > **后续变更（RNG 1.0 收尾，P2-1/P2-2）**：预编译镜像已更新为协议 1.1 固件
 > （`$!VER,RNGDONGLE-1.1`，`rng_parse.h` 严格溢出解析，prebuilt SHA-256 见
-> `firmware/prebuilt/SHA256SUMS.txt`）。本记录中的真机数据仍来自板上旧构建
-> `RNGDONGLE-1.0`；新固件因 FireDAP 探针 USB 打不开**尚未烧录**，烧录后需按
-> 本记录第 3~6 项补测（`$?VER` 应返回 `RNGDONGLE-1.1`，主机 `proto=1.1`）。
+> `firmware/prebuilt/SHA256SUMS.txt`）。首轮真机数据来自板上旧构建
+> `RNGDONGLE-1.0`；**第二轮（探针恢复后）已烧录新固件并完成 v1.1 真机验证**，
+> 结果见文末「第二轮真机验收」。
 
 ## 环境
 
@@ -43,9 +43,32 @@
 2. **`fw_flash_smoke.py` 熵阈值对 16KB 样本偏严**：MLE 熵有限样本负偏置 ≈(K-1)/(2N·ln2) ≈ 0.0112，16KB 期望约 7.9888，原阈值 7.99 必然误报「需复查」。改为按有限样本期望判定后 PASS。
 3. **`fw_fault_injection.py` C 矩阵静默忽略 `probe-rs` 失败**：复位未执行也记通过。改为返回 `(ok, detail)` 并记录 C0；本轮如实记录 C 矩阵失败。
 
+## 第二轮真机验收（探针恢复后，协议 1.1 固件）
+
+> 时间：2026-12-22 22:2x（GMT+8）。用户重新拔插 FireDAP 后探针恢复可访问，
+> 烧录 `98d0bfc` 的预编译镜像（bin SHA-256 `b2c9746c...`，含 P2-1/P2-2 修复），
+> 板上固件 `$!VER,RNGDONGLE-1.1`。
+
+| 项 | 结果 | 细节 |
+| --- | --- | --- |
+| FireDAP 探针 | PASS | `probe-rs info --probe 0416:5021:0123456789AB --chip STM32H743VITx` 可读 DPv2/STM32H743 |
+| 烧录预编译镜像 | PASS | `flash_dongle.sh --prebuilt`：download 2.45 s + reset 成功 |
+| `$?VER` 能力协商 | PASS | `$!VER,RNGDONGLE-1.1`；主机 `H743Link.open()` 日志「协议 v1.1」 |
+| `$?STAT` | PASS | 自检后门闩 1、RNG 错误 0；`$!STAT` 第 5 字段 g_rng_bad 起始 0 |
+| v1.1 取数（`$?RND1`） | PASS | `$!RND1,<seq>,<n>*HH` + 负载 + CRC32 LE 校验通过；seq 回显正确，含 `seq=4294967295` 最大序号 |
+| P2-1 溢出拒绝 | PASS | `$?RND,4294967297`、`$?RND1,4294967297,0`、`$?RND1,1,4294967296` 均回 `$!ERR`；g_rng_bad 恰好 +3（合法请求不计数） |
+| `fw_flash_smoke.py` | PASS | 16384 B、0 错帧、9.6 KB/s；熵 7.9885（期望 7.9888）、卡方 z=+0.29 |
+| `fw_fault_injection.py` A 矩阵 | PASS 8/8 | 同首轮全部通过 |
+| `fw_fault_injection.py` B 矩阵 | SKIP | 板上为生产构建（无 `$?FI`），需 `-DRNG_FAULT_INJECTION=ON` 测试固件 |
+| `fw_fault_injection.py` C 矩阵（SWD 复位） | PASS 3/3 | C0 reset 成功；C1 复位后自检健康=1；C2 复位后取数正常 |
+| 主机 `H743Link.read()` | PASS | 1/7/64/256/1024/4096 B 全精确、20×256 全过，`proto=1.1` |
+| 在线桥 `/rnd`（v1.1 路径） | PASS | `/status` ok（H743:COM9）；单发 1/256/4096 精确；10 并发×4096 全部 200 且长度 4096 |
+
 ## 边界与待办（不阻塞软件里程碑）
 
-- 真机协议 1.1（序号回显 + 负载 CRC32）与新 g_rng_bad 计数**尚未真机验证**：需解决 FireDAP 探针 USB 打开问题（装 WinUSB 驱动/换主机）后 `bash firmware/rng_dongle/flash_dongle.sh --prebuilt` 烧录新固件再跑一遍本记录第 3~6 项。
+- ~~真机协议 1.1（序号回显 + 负载 CRC32）与新 g_rng_bad 计数尚未真机验证~~：
+  **第二轮已实测通过**（见上表）。首轮遗留的探针问题由重新拔插 FireDAP 解决。
 - B 矩阵 RNG 故障注入（`$?FI`）需 `-DRNG_FAULT_INJECTION=ON` 测试构建。
-- CI 覆盖模拟侧（`fw_protocol_sim 4000 轮` + `rng_reliability_test 12 项` + `rng_audit`）；本记录覆盖真实 H743/CH340 串口链路。
+- CI 覆盖模拟侧（`fw_protocol_sim 4000 轮` + `rng_reliability_test 31 项` +
+  `rng_parse_host_test 32 项` + `rng_audit`）；本记录覆盖真实 H743/CH340 串口链路。
 - 串口吞吐约 9.6 KB/s、门闩开启、无错帧；连续性（长稳/断电）未做，按用户范围另立。

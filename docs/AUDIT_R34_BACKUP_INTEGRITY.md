@@ -604,5 +604,7 @@ CRC 只保证传输完整性，不证明 TRNG 熵质量；随机源健康仍依�
   32 项、钱包 IDB 141、FI 215、e2e 48、core 14、bj 36、baccarat 11、fairness 18、
   seal_auth 15、capacity 2、signer host test、rng_audit 全部通过；CI 三 job 全绿。
 - 冻结：**RNG & Serial Supply Reliability 1.0** 以本收尾提交为软件冻结基线；
-  硬件验收独立记录见 `docs/HARDWARE_ACCEPTANCE_RNG.md`（真机 v1.0 已通过；
-  预编译镜像已更新为 1.1，真机 v1.1 路径待探针恢复后补测，不阻塞软件冻结）。
+  硬件验收独立记录见 `docs/HARDWARE_ACCEPTANCE_RNG.md`（首轮真机 v1.0 已通过；
+  探针恢复后第二轮已烧录新固件：`$?VER` → `RNGDONGLE-1.1`、主机 `proto=1.1`、
+  v1.1 序号/CRC32 取数通过、溢出请求 `$!ERR` 且 g_rng_bad 精确 +3、
+  C 矩阵 SWD 复位 3/3 通过；仅 B 矩阵因生产构建无 `$?FI` 跳过）。
