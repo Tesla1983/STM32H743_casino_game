@@ -1741,6 +1741,8 @@
 <script src="core/idb_store.js"></script>
 <script src="core/wallet.js"></script>
 <script src="core/round_store.js"></script>
+<script src="core/rng_audit.js"></script>
+<script>try{CasinoCore.RngAudit.installWidget();}catch(e){}</script>
 <script src="engines/baccarat_engine.js"></script>
 <script>
 (function(){
@@ -1909,6 +1911,7 @@
   var _bridgeMissAt = { online:0, offline:0 };
   var BRIDGE_MISS_COOLDOWN = 4000;
   var BRIDGE_TIMEOUT = 600;
+  var _auditShuffle = null;      /* 本次洗牌消耗的随机字节（记到触发洗牌的那一手） */
   var srcMode = "offline";
   var useTrng = false;
 
@@ -1925,7 +1928,7 @@
       if (ctrl) opt.signal = ctrl.signal;
       fetch(base + "/status", opt)
         .then(function(r){ if (!r.ok) throw 0; return r.json(); })
-        .then(function(j){ if (done) return; done = true; clearTimeout(timer); resolve(j); })
+        .then(function(j){ if (done) return; done = true; clearTimeout(timer); try{ if(window.CasinoCore&&CasinoCore.RngAudit) CasinoCore.RngAudit.setStatus(j); }catch(e){} resolve(j); })
         .catch(function(e){ if (done) return; done = true; clearTimeout(timer); reject(e); });
     });
   }
@@ -1993,7 +1996,8 @@
   function entropyStrictDenied(){
     var _sel = useTrng ? "online" : "offline";
     var _h = _bridgeCache[_sel];
-    return !!(_h && _h.st && _h.st.strict && !(_h.st.mode === "online" && _h.st.ok));
+    /* 统一 strict 健康门口径（core/rng_audit.js）：strict 只接受在线且 ok 的源 */
+    return CasinoCore.RngAudit.strictDenied(_h && _h.st, _sel);
   }
   function bridgeBytes(mode, n){
     mode = mode || "online";
@@ -2099,10 +2103,12 @@
     playSfx("shuffle");   // 牌靴重洗音效（余量不足自动重洗时触发）
     var arr = buildDeck();
     var q = newQueue();
+    var _qm = q.mark();
     for (var i = arr.length - 1; i > 0; i--){
       var j = await rndInt(i + 1, q);
       var t = arr[i]; arr[i] = arr[j]; arr[j] = t;
     }
+    _auditShuffle = q.since(_qm);
     shoe = arr;
     shoeLeft = shoe.length;   // 新鞋满靴：余牌计数复位
     saveShoe();          // 洗牌结果立刻落盘：刷新不该让这一副牌白洗
@@ -3239,6 +3245,18 @@
     }
     credits = (_wsR.balance != null) ? _wsR.balance : wallet.balance();
     if (h.settled !== true){ h.settled = true; await saveHand(h); }   /* 结算事务已提交后再落标志 */
+    if (!h._auditLogged){
+      h._auditLogged = true;
+      try {
+        var _sh = _auditShuffle; _auditShuffle = null;
+        CasinoCore.RngAudit.record({ game: "baccarat", hand_id: h.tx || h.skey || "",
+          bytes: _sh ? _sh.bytes : 0, fetched: _sh ? _sh.fetched : 0, fetches: _sh ? _sh.fetches : 0,
+          source: srcMode, result: st.res,
+          detail: { code: st.res === "p" ? 0 : st.res === "b" ? 1 : 2,
+                    cards: h.plays, pt: h.pt, bt: h.bt, net: st.net, credit: st.credit,
+                    cf: h.cf, shuffle_bytes: _sh ? _sh.bytes : 0 } });
+      } catch(_ae){}
+    }
     if (st.credit > 0){
       if (st.net > 0){
         statWon += st.net;
@@ -3352,6 +3370,10 @@
         await reshuffle();
         setHint("");            // 洗完了就撤掉「正在洗牌」，别让一句进行中的提示挂着
       } catch(e){
+        try {
+          CasinoCore.RngAudit.record({ game: "baccarat", bytes: 0, source: srcMode, refunded: true,
+            reason: CasinoCore.RngAudit.classifyError(e), detail: { stage: "reshuffle" } });
+        } catch(_ae){}
         setHintKey("msg.norand");
         refreshSrcBtn();
         dealing = false; dealBtn.disabled = false;

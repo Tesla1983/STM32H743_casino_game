@@ -146,7 +146,24 @@ py -3.12 rng_audit.py audit/last10.csv --source game --json audit/report.json
 
 ---
 
-## 6. Current Version & Frozen Baselines
+## 6. In-Page RNG Audit Log (Automatic Recording + Export)
+
+All five game pages share `core/rng_audit.js`; each finished round appends one record of that hand's random consumption (stored in `localStorage`, ring-buffered to the latest 500 rounds):
+
+- **Fields**: timestamp (t/iso), game, hand/tx id, bytes consumed in this hand `bytes` (counted by actual `u16` consumption; prefetch `fetched`/batch count recorded separately), mapped `result` and `detail` (dice, cards, reel stops, payouts, etc.), bridge status (mode/ok/strict/buffered/port/proto), and anomaly-refund flag `refunded` with a unified reason (`source_unavailable` / `entropy_bias` / `settle_failed`, etc.).
+- **Status bar**: the bottom-left of every page shows the current source (online/offline), readiness, buffered bytes, strict flag, protocol version and recorded round count, with **CSV / JSON / Clear** buttons; bridge probes refresh it automatically. The strict health gate is unified in `CasinoCore.RngAudit.strictDenied`.
+- **Auditing exported data**: JSON is the full log; CSV is a wide table (all bridge columns included). Before `rng_audit.py --source game`, extract a single-column result CSV (the helper skips refunds and non-integer results):
+
+```bash
+py -3.12 tools/verify/audit_log_extract.py rng_audit_xxx.json --game dice --out audit/last.csv
+py -3.12 rng_audit.py audit/last.csv --source game --game dice --json audit/report.json --md audit/report.md
+```
+
+> Note: `bytes` is the random consumption of that hand (Sic Bo: 3 animation-turn u16s + 3 dice u16s = 12 B; slot: 5 B per spin; card games: a triggered whole-shoe shuffle is attributed to the hand that triggered it, otherwise 0 B). The audit log lives in the local browser and is not synced to the repository.
+
+---
+
+## 7. Current Version & Frozen Baselines
 
 | Item | Value |
 |---|---|

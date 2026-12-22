@@ -146,7 +146,24 @@ py -3.12 rng_audit.py audit/last10.csv --source game --json audit/report.json
 
 ---
 
-## 六、当前版本与冻结基线
+## 六、页面内 RNG 审计日志（自动记录 + 导出）
+
+五个游戏页共用 `core/rng_audit.js`，每手结束自动记录一条本局随机消费（存 `localStorage`，环形保留最近 500 手）：
+
+- **记录字段**：时间戳（t/iso）、游戏、手号/注单 id、本手消费字节 `bytes`（按实际 `u16` 消费计，另记预取 `fetched`/批次数）、映射结果 `result` 与明细 `detail`（骰宝三骰、牌面、停位、派彩等）、桥状态（mode/ok/strict/buffered/port/proto）、是否异常退款 `refunded` 及原因（`source_unavailable` / `entropy_bias` / `settle_failed` 等统一分类）。
+- **页面状态条**：每页左下角显示当前源（在线/离线）、是否就绪、缓冲字节、strict、协议版本与已记录手数，并提供 **CSV / JSON / 清空** 按钮；桥探测结果同步刷新。strict 健康门统一走 `CasinoCore.RngAudit.strictDenied`。
+- **导出后审计**：JSON 为完整日志；CSV 为宽表（含桥状态等全部列）。用 `rng_audit.py --source game` 复算前先抽成单列结果（脚本会跳过退款与非整数结果）：
+
+```bash
+py -3.12 tools/verify/audit_log_extract.py rng_audit_xxx.json --game dice --out audit/last.csv
+py -3.12 rng_audit.py audit/last.csv --source game --game dice --json audit/report.json --md audit/report.md
+```
+
+> 说明：`bytes` 为本手实际消费的随机字节（骰宝含 3 颗骰子动画圈数各 1 个 u16 + 三骰各 1 个 u16，共 12 B；老虎机每转 5 B；牌类为触发的整靴洗牌字节记到触发那手，否则 0 B）；审计日志保存在本机浏览器，不随仓库同步。
+
+---
+
+## 七、当前版本与冻结基线
 
 | 项 | 值 |
 |---|---|

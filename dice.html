@@ -740,6 +740,8 @@
 <script src="core/seal_segments.js"></script>
 <script src="core/idb_store.js"></script>
 <script src="core/wallet.js"></script>
+<script src="core/rng_audit.js"></script>
+<script>try{CasinoCore.RngAudit.installWidget();}catch(e){}</script>
 <script src="engines/sicbo_engine.js"></script>
 <script>
 (function(){
@@ -837,7 +839,7 @@
       if (ctrl) opt.signal = ctrl.signal;
       fetch(base + "/status", opt)
         .then(function(r){ if (!r.ok) throw 0; return r.json(); })
-        .then(function(j){ if (done) return; done = true; clearTimeout(timer); resolve(j); })
+        .then(function(j){ if (done) return; done = true; clearTimeout(timer); try{ if(window.CasinoCore&&CasinoCore.RngAudit) CasinoCore.RngAudit.setStatus(j); }catch(e){} resolve(j); })
         .catch(function(e){ if (done) return; done = true; clearTimeout(timer); reject(e); });
     });
   }
@@ -893,7 +895,8 @@
   function entropyStrictDenied(){
     var _sel = useOnline ? "online" : "offline";
     var _h = _bridgeCache[_sel];
-    return !!(_h && _h.st && _h.st.strict && !(_h.st.mode === "online" && _h.st.ok));
+    /* 统一 strict 健康门口径（core/rng_audit.js）：strict 只接受在线且 ok 的源 */
+    return CasinoCore.RngAudit.strictDenied(_h && _h.st, _sel);
   }
   function bridgeBytes(mode, n){
     mode = mode || "online";
@@ -1706,6 +1709,10 @@
     credits = wallet.balance();          // 以存储为准同步视图
     updateHUD();
 
+    var _ah = CasinoCore.RngAudit.makeHand("dice", {
+      queue: q, handId: tx && tx.id,
+      status: function(){ var _h = _bridgeCache[useOnline ? "online" : "offline"]; return _h && _h.st; }
+    });
     try{
       var d = [1 + await rndInt(6, q), 1 + await rndInt(6, q), 1 + await rndInt(6, q)];
       await Promise.all([spinTo(dice[0], d[0]), spinTo(dice[1], d[1]), spinTo(dice[2], d[2])]);
@@ -1716,6 +1723,8 @@
       if (!_sr || !(_sr.ok === true || _sr.already === "settled"))
         throw new Error("settle_failed:" + (_sr && _sr.already));
       credits = (_sr.balance != null) ? _sr.balance : wallet.balance();
+      /* 每手审计：3 次 16bit 拒绝采样共消费 6B，result=三骰和（rng_audit --source game 可直接用） */
+      _ah.finish({ result: d[0] + d[1] + d[2], detail: { dice: d, payout: r.payout, total: total } });
       hands += 1;
       lastWin = r.payout - total;         // 净额
       profileStat.won  += Math.max(0, Math.floor(r.payout));
@@ -1729,7 +1738,8 @@
       if (hits.length) setHintKey("msg.win", { n: hits.length, p: fmt(r.payout) });
       else setHintKey("msg.lose", null, true);
     }catch(e){
-      // 随机源不可用：整手退回，不扣分（wallet.refund 幂等）
+      // 随机源不可用：整手退回，不扣分（wallet.refund 幂等）；统一记异常退款日志
+      CasinoCore.RngAudit.refund(_ah, e);
       try { credits = await wallet.refund(tx); }
       catch(e2){ credits = wallet.balance(); }   /* 退款持久化失败：注单保持 PENDING 待启动恢复 */
       updateHUD();

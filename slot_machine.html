@@ -1395,6 +1395,8 @@
 <script src="core/seal_segments.js"></script>
 <script src="core/idb_store.js"></script>
 <script src="core/wallet.js"></script>
+<script src="core/rng_audit.js"></script>
+<script>try{CasinoCore.RngAudit.installWidget();}catch(e){}</script>
 <script src="engines/slot_engine.js"></script>
 <script src="engines/slot_round_engine.js"></script>
 <script>
@@ -1811,7 +1813,7 @@
       if (ctrl) opt.signal = ctrl.signal;
       fetch(base + "/status", opt)
         .then(function(r){ if (!r.ok) throw 0; return r.json(); })
-        .then(function(j){ if (done) return; done = true; clearTimeout(timer); resolve(j); })
+        .then(function(j){ if (done) return; done = true; clearTimeout(timer); try{ if(window.CasinoCore&&CasinoCore.RngAudit) CasinoCore.RngAudit.setStatus(j); }catch(e){} resolve(j); })
         .catch(function(e){ if (done) return; done = true; clearTimeout(timer); reject(e); });
     });
   }
@@ -1823,7 +1825,8 @@
   function entropyStrictDenied(){
     var _sel = useTrng ? "online" : "offline";
     var _h = _bridgeCache[_sel];
-    return !!(_h && _h.st && _h.st.strict && !(_h.st.mode === "online" && _h.st.ok));
+    /* 统一 strict 健康门口径（core/rng_audit.js）：strict 只接受在线且 ok 的源 */
+    return CasinoCore.RngAudit.strictDenied(_h && _h.st, _sel);
   }
   function probeBridge(wantMode, force){
     wantMode = wantMode || "online";
@@ -1893,6 +1896,7 @@
   // 按桥的模式取停位：online 走板子 TRNG，offline 走 ChaCha20 DRBG 字节流。
   // 取数失败（超时 / 短数据 / 端口死）时：清除该模式缓存 → 强制重探一次 → 再取；
   // 仅重连桥，绝不回退浏览器随机。若重探/再取仍失败，则 reject 交上层退还本局。
+  var _lastPosMeta = { bytes: 0, fetched: 0, fetches: 0, source: "" };
   function bridgePositions(mode){
     mode = mode || "online";
     function take(){
@@ -1908,6 +1912,7 @@
       }).then(function(ab){
         var u8 = new Uint8Array(ab);
         if (u8.length < 5) throw new Error("short");
+        _lastPosMeta = { bytes: 5, fetched: u8.length, fetches: 1, source: mode };
         return [mapUniform(u8[0],64), mapUniform(u8[1],64), mapUniform(u8[2],64),
                 mapUniform(u8[3],64), mapUniform(u8[4],64)];
       });
@@ -3605,8 +3610,13 @@
     if (gmResultEl) gmResultEl.textContent = tt("gm.flipping");
     setGmVerdict(null);                          // 只清判定，牌等新结果翻出来再变
     var pos;
+    _lastPosMeta = { bytes: 0, fetched: 0, fetches: 0, source: useTrng ? "online" : "offline" };
     try { pos = await fetchPositionsSafe(); }
     catch(e){
+      try {
+        CasinoCore.RngAudit.record({ game: "slot", bytes: _lastPosMeta.bytes, source: _lastPosMeta.source,
+          refunded: true, reason: CasinoCore.RngAudit.classifyError(e), detail: { subgame: "gamble" } });
+      } catch(_ae){}
       _gmBusy = false;
       settling = false;            // 取数失败＝本轮作废，立即解除结算态（否则永远不会再判破产）
       if (gmRedBtn) gmRedBtn.disabled = false;
@@ -3618,6 +3628,11 @@
     }
     var card = drawCard(pos);                      // 翻出的这张牌：花色决定红/黑
     var win  = (choice === card.side);
+    try {
+      CasinoCore.RngAudit.record({ game: "slot", bytes: _lastPosMeta.bytes, fetched: _lastPosMeta.fetched,
+        fetches: _lastPosMeta.fetches, source: _lastPosMeta.source,
+        result: win ? 1 : 0, detail: { subgame: "gamble", card: card, choice: choice, stake: stake } });
+    } catch(_ae){}
     /* 统一钱包：押上 → 立刻按结果收口（猜中 2 倍 / 猜错 0——输也必须有终态） */
     var _gt = await wallet.bet(stake);
     if (!_gt){
@@ -4073,6 +4088,7 @@
 
     // 取停位：此时来源已确认就绪；若取数中途意外掉线，干净中止（退还已下注、不回退浏览器随机）
     var pos;
+    _lastPosMeta = { bytes: 0, fetched: 0, fetches: 0, source: useTrng ? "online" : "offline" };
     try {
       pos = await fetchPositionsSafe();
       setSrcMsgKey(useTrng ? "src.msg.trng" : "src.msg.offline", { t: new Date().toLocaleTimeString() });
@@ -4102,6 +4118,12 @@
         /* P1（R11）：释放序号认领，别的标签页可接手本转 */
         if (bonus) wallet.finishBonusSpin(bonus.id, bonus.idx, "release").catch(function(){});
       }
+      try {
+        CasinoCore.RngAudit.record({ game: "slot", hand_id: (!isFree && spinTx && spinTx.id) || "",
+          bytes: _lastPosMeta.bytes, fetched: _lastPosMeta.fetched, fetches: _lastPosMeta.fetches,
+          source: _lastPosMeta.source, refunded: true, reason: CasinoCore.RngAudit.classifyError(e),
+          detail: { free: !!isFree } });
+      } catch(_ae){}
       spinning = false; spinBtn.disabled = false; updateHUD();
       notifySourceDrop();
       return;
@@ -4350,6 +4372,15 @@
       // 刷 HUD（这时积分才是"本局最终值"）-> 展示期结束才解除 settling，允许判破产。
       // 顺序不可再调换：若先刷 HUD 再关 spinning / 不等展示，就会出现
       // 「最后一轮还在转、注已扣、余额 0」被提前判成破产的假象。
+      try {
+        CasinoCore.RngAudit.record({ game: "slot",
+          hand_id: (!isFree && spinTx && spinTx.id) ? spinTx.id : "",
+          bytes: _lastPosMeta.bytes, fetched: _lastPosMeta.fetched, fetches: _lastPosMeta.fetches,
+          source: _lastPosMeta.source,
+          result: pos.slice(),
+          detail: { win: totalWin, credited: creditedWin, free: !!isFree, scatter: scatN,
+                    jp: jpPaid, capped: !!capped, isMaxBet: !!spinIsMaxBet } });
+      } catch(_ae){}
       persistWallet();
       spinning = false;
       settling = true;

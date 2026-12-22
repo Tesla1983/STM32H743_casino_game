@@ -102,6 +102,42 @@ try {
   const idbBal = await evalJs(`window.__lastBal || 0`);
   t("localStorage 镜像已同步", mirror !== null && parseInt(mirror, 10) >= 0);
 
+  /* 统一审计日志：桥不可用异常退款应写入一条 refunded 记录（reason=source_unavailable） */
+  const log1 = await evalJs(`JSON.parse(localStorage.getItem("casino_rng_audit_v1") || "[]")`);
+  const ref = log1[log1.length - 1] || {};
+  t("审计日志记录异常退款（dice/refunded/source_unavailable）",
+    ref.game === "dice" && ref.refunded === true && ref.reason === "source_unavailable" && ref.bytes === 0,
+    JSON.stringify({ game: ref.game, refunded: ref.refunded, reason: ref.reason, bytes: ref.bytes }));
+  t("前端状态条已挂载并显示条数",
+    await evalJs(`(function(){ var b = document.getElementById("rngAuditBar"); var c = document.getElementById("rngAuditCnt"); return !!b && !!c && parseInt(c.textContent,10) >= 1; })()`));
+
+  /* 成功路径：注入 8765 模拟桥（/status + /rnd 返回 64B 固定字节），等待冷却后重转一局；
+     预期审计记录含本手消费字节 6B、三骰和、桥缓冲/模式状态。 */
+  await sleep(4300);
+  await evalJs(`(function(){
+    var orig = window.fetch;
+    window.fetch = function(url, opt){
+      url = String(url);
+      if (url.indexOf(":8765/status") >= 0)
+        return Promise.resolve(new Response(JSON.stringify({ ok:true, mode:"online", buffered:64, reconnects:0, strict:false }), { status:200, headers:{ "Content-Type":"application/json" } }));
+      if (url.indexOf(":8765/rnd") >= 0)
+        return Promise.resolve(new Response(new Uint8Array(64).fill(7), { status:200 }));
+      return orig.apply(this, arguments);
+    };
+    return 1;
+  })()`);
+  await evalJs(`document.getElementById("rollBtn").click()`);
+  await sleep(3500);
+  const log2 = await evalJs(`JSON.parse(localStorage.getItem("casino_rng_audit_v1") || "[]")`);
+  const succ = log2[log2.length - 1] || {};
+  t("审计日志记录正常一手（dice/12B/三骰和/桥状态）",
+    succ.game === "dice" && !succ.refunded && succ.bytes === 12 && succ.result >= 3 && succ.result <= 18
+      && succ.detail && Array.isArray(succ.detail.dice) && succ.detail.dice.length === 3
+      && succ.bridge && succ.bridge.mode === "online" && succ.bridge.buffered === 64,
+    JSON.stringify({ game: succ.game, bytes: succ.bytes, fetched: succ.fetched, result: succ.result, detail: succ.detail, bridge: succ.bridge }));
+  t("状态条同步桥状态（在线/缓冲 64B）",
+    await evalJs(`(function(){ var t = (document.getElementById("rngAuditTxt")||{}).textContent || ""; return t.indexOf("在线") >= 0 && t.indexOf("64B") >= 0; })()`));
+
   const fails = checks.filter(c => !c[1]).length;
   console.log(`\n${checks.length - fails} 通过, ${fails} 失败`);
   process.exitCode = fails ? 1 : 0;

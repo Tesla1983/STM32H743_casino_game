@@ -1742,6 +1742,8 @@
 <script src="core/idb_store.js"></script>
 <script src="core/wallet.js"></script>
 <script src="core/round_store.js"></script>
+<script src="core/rng_audit.js"></script>
+<script>try{CasinoCore.RngAudit.installWidget();}catch(e){}</script>
 <script>
 (function(){
   "use strict";
@@ -1882,6 +1884,8 @@
   var _bridgeMissAt = { online:0, offline:0 };
   var BRIDGE_MISS_COOLDOWN = 4000;
   var BRIDGE_TIMEOUT = 600;
+  var _auditShuffle = null;      /* 本手触发的洗牌字节（记到该手） */
+  var roundAuditLogged = false;
   var srcMode = "offline";
   var useTrng = false;
 
@@ -1898,7 +1902,7 @@
       if (ctrl) opt.signal = ctrl.signal;
       fetch(base + "/status", opt)
         .then(function(r){ if (!r.ok) throw 0; return r.json(); })
-        .then(function(j){ if (done) return; done = true; clearTimeout(timer); resolve(j); })
+        .then(function(j){ if (done) return; done = true; clearTimeout(timer); try{ if(window.CasinoCore&&CasinoCore.RngAudit) CasinoCore.RngAudit.setStatus(j); }catch(e){} resolve(j); })
         .catch(function(e){ if (done) return; done = true; clearTimeout(timer); reject(e); });
     });
   }
@@ -1965,7 +1969,8 @@
   function entropyStrictDenied(){
     var _sel = useTrng ? "online" : "offline";
     var _h = _bridgeCache[_sel];
-    return !!(_h && _h.st && _h.st.strict && !(_h.st.mode === "online" && _h.st.ok));
+    /* 统一 strict 健康门口径（core/rng_audit.js）：strict 只接受在线且 ok 的源 */
+    return CasinoCore.RngAudit.strictDenied(_h && _h.st, _sel);
   }
   function bridgeBytes(mode, n){
     mode = mode || "online";
@@ -2280,10 +2285,12 @@
     playSfx("shuffle");
     var arr = buildDeck();
     var q = newQueue();
+    var _qm = q.mark();
     for (var i = arr.length - 1; i > 0; i--){
       var j = await rndInt(i + 1, q);
       var t = arr[i]; arr[i] = arr[j]; arr[j] = t;
     }
+    _auditShuffle = q.since(_qm);
     shoe = arr;
     shoeLeft = shoe.length;
     saveShoe();
@@ -2754,6 +2761,7 @@
     /* 统一钱包：本手注金 = 下注阶段逐筹码真实扣款的 PENDING 流水 */
     roundTxs = placedTxs.slice(); placedTxs = [];
     roundSettled = false;
+    roundAuditLogged = false;
     dealing = true;
     dealBtn.disabled = true;
     setWin(0);
@@ -2826,6 +2834,13 @@
         dealing = false; dealBtn.disabled = false;
         return;
       }
+      try {
+        var _shE = _auditShuffle; _auditShuffle = null;
+        CasinoCore.RngAudit.record({ game: "blackjack", hand_id: roundKey,
+          bytes: _shE ? _shE.bytes : 0, fetched: _shE ? _shE.fetched : 0,
+          source: srcMode, refunded: true, reason: CasinoCore.RngAudit.classifyError(e),
+          detail: { err: String(e && e.message || e) } });
+      } catch(_ae){}
       credits = (_efR.balance != null) ? _efR.balance : wallet.balance();
       bet.main = 0; insBet = 0;
       await roundClear("blackjack:hand", LS.hand);   /* P1-4/R5：等墓碑提交 */
@@ -3291,6 +3306,19 @@
     credits = (_crR.balance != null) ? _crR.balance : wallet.balance();
     roundSettled = true; saveHand();
     var totalNet = net + insNet;
+    if (!roundAuditLogged){
+      roundAuditLogged = true;
+      try {
+        var _shS = _auditShuffle; _auditShuffle = null;
+        CasinoCore.RngAudit.record({ game: "blackjack", hand_id: roundKey,
+          bytes: _shS ? _shS.bytes : 0, fetched: _shS ? _shS.fetched : 0,
+          fetches: _shS ? _shS.fetches : 0, source: srcMode,
+          result: totalNet,
+          detail: { hands: playerHands.map(function(x){ return { cards: x.cards, res: x.res, bet: x.bet }; }),
+                    dealer: dealerCards.slice(), net: totalNet, ins: insNet,
+                    shuffle_bytes: _shS ? _shS.bytes : 0 } });
+      } catch(_ae){}
+    }
     if (totalNet > 0){
       setWin(totalNet);
       playSfx("win");

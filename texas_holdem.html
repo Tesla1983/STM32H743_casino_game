@@ -888,6 +888,8 @@
 <script src="core/idb_store.js"></script>
 <script src="core/wallet.js"></script>
 <script src="core/round_store.js"></script>
+<script src="core/rng_audit.js"></script>
+<script>try{CasinoCore.RngAudit.installWidget();}catch(e){}</script>
 <script src="engines/holdem_engine.js"></script>
 <script>
 (function(){
@@ -1371,7 +1373,8 @@
   var useOnline = true;
   var _mock = null;                                        // 仅测试钩子注入，正常流程恒为 null
   var srcState = { mode:"detecting", port:null, buffered:0 };
-  var _srcSeq = 0;                                          // 探测序号：源切换时只认最新一轮结果
+  var _srcSeq = 0;
+  var _auditBytes = 0, _auditFetched = 0, _auditFetches = 0;   /* 本手随机消费累计 */                                          // 探测序号：源切换时只认最新一轮结果
 
   function fetchWithTimeout(url, ms, asJson, extCtrl){
     return new Promise(function(resolve, reject){
@@ -1404,7 +1407,10 @@
       ctrls[i] = (typeof AbortController !== "undefined") ? new AbortController() : null;
       return fetchWithTimeout(base + "/status", BRIDGE_TIMEOUT, true, ctrls[i]).then(function(j){
         if (j && typeof j.buffered === "number" && "reconnects" in j
-            && (j.mode || "online") === wantMode) return { base:base, st:j, port:port };
+            && (j.mode || "online") === wantMode){
+          try { if (window.CasinoCore && CasinoCore.RngAudit) CasinoCore.RngAudit.setStatus(j); } catch(e){}
+          return { base:base, st:j, port:port };
+        }
         return null;
       }).catch(function(){ return null; });
     });
@@ -1428,6 +1434,7 @@
   function refreshBuffered(mode){
     if (_mock || !_bridgeCache[mode]) return;
     fetchWithTimeout(_bridgeCache[mode].base + "/status", BRIDGE_TIMEOUT, true).then(function(j){
+      try { if (window.CasinoCore && CasinoCore.RngAudit) CasinoCore.RngAudit.setStatus(j); } catch(e){}
       if (j && typeof j.buffered === "number" && srcState.mode === mode
           && srcState.buffered !== j.buffered){
         srcState.buffered = j.buffered;
@@ -1441,7 +1448,8 @@
   function entropyStrictDenied(){
     var _sel = (srcState && srcState.mode === "online") ? "online" : "offline";
     var _h = _bridgeCache[_sel];
-    return !!(_h && _h.st && _h.st.strict && !(_h.st.mode === "online" && _h.st.ok));
+    /* 统一 strict 健康门口径（core/rng_audit.js）：strict 只接受在线且 ok 的源 */
+    return CasinoCore.RngAudit.strictDenied(_h && _h.st, _sel);
   }
   function bridgeBytes(mode, n){
     mode = mode || "online";
@@ -1712,7 +1720,13 @@
   /* ---------------- 发牌（H743 随机链；两源皆不可用则取消本手，绝不使用本地随机） ---------------- */
   async function dealCards(n){
     var q = newQueue();
-    return await drawCards(q, G.deck, n);   // 失败直接抛出 → 由 cancelHand() 取消本手并原额退款
+    var _m = q.mark();
+    try {
+      return await drawCards(q, G.deck, n);   // 失败直接抛出 → 由 cancelHand() 取消本手并原额退款
+    } finally {
+      var _u = q.since(_m);
+      _auditBytes += _u.bytes; _auditFetched += _u.fetched; _auditFetches += _u.fetches;
+    }
   }
 
   /* ---------------- 策略：手牌强度评估 ---------------- */
@@ -2130,6 +2144,13 @@
     renderVerdict(_lastResult);                   // 弹出结算弹窗；持续显示，直到点击空白处 / 空格关闭
     G.busy = false;
     renderAll();                                  // busy 复位后补一次控件重绘：桌面「新的一局」立即可用
+    try {
+      CasinoCore.RngAudit.record({ game: "texas_holdem", hand_id: G.roundKey || "",
+        bytes: _auditBytes, fetched: _auditFetched, fetches: _auditFetches, source: srcState.mode,
+        result: refunded ? null : heroNetNow,
+        detail: { board: G.board.slice(), heroCards: heroCards, winnerCards: winnerCards,
+                  pot: potBefore, refunded: !!refunded } });
+    } catch(_ae){}
     // 不再自动续局：补币与下一手都延后到玩家主动点「新的一局」（见 startHand），不污染本局裁决
     saveGame();                                  // 结算结果一并存档，刷新后仍能看到本局裁决
   }
@@ -2165,6 +2186,12 @@
     G.board = []; G.pot = 0; G.highBet = 0; G.minRaise = BLINDS.bb;
     G.phase = "showdown"; G.showdown = false; G.busy = false; G.started = false;
     G.dealErr = G.dealErr || (hintKey || "msg.srcFail");
+    try {
+      CasinoCore.RngAudit.record({ game: "texas_holdem", hand_id: G.roundKey || "",
+        bytes: _auditBytes, fetched: _auditFetched, fetches: _auditFetches, source: srcState.mode,
+        refunded: true, reason: CasinoCore.RngAudit.classifyError(G.dealErr),
+        detail: { hint: hintKey || "" } });
+    } catch(_ae){}
     _lastResult = null; renderVerdict(null);
     await roundClear("holdem:state", LS.state);     // 本手作废，不落存档（P1-4/R5：等墓碑提交）
     setHint(hintKey || "msg.srcFail", null, { warn:true, keep:true, kind:"cancel" });
@@ -2341,6 +2368,7 @@
       });
       G.board = []; G.pot = 0; G.highBet = 0; G.minRaise = BLINDS.bb; G.dealErr = null;
       G.heroTxs = [];
+      _auditBytes = 0; _auditFetched = 0; _auditFetches = 0;
       G.roundKey = "rk" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);                       /* 每手唯一结算登记键；随快照落盘 */
       var hole = await dealCards(12);                  // 先取牌：失败则本手不推进（handNo / 按钮位不变）
       G.handNo += 1;

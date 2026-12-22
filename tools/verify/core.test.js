@@ -41,7 +41,7 @@ function loadCore() {
   global.window = global;               // core 模块挂在 window 上
   const fs = require("fs"), path = require("path");
   const dir = path.join(__dirname, "..", "..", "core");
-  for (const f of ["byte_queue.js", "random.js", "seal_auth.js", "seal_segments.js", "wallet.js"]) {
+  for (const f of ["byte_queue.js", "random.js", "seal_auth.js", "seal_segments.js", "wallet.js", "rng_audit.js"]) {
     new Function(fs.readFileSync(path.join(dir, f), "utf8")).call(global);
   }
   const eng = path.join(__dirname, "..", "..", "engines", "sicbo_engine.js");
@@ -294,6 +294,58 @@ function t(name, ok, detail) {
     assert(S.settleOf([6, 6, 4], { sum16: 1 }).payout === 31);
     assert(S.settleOf([1, 2, 3], {}).payout === 0);
     t("sicbo 引擎赔率边界（含和4/17=50、和5/16=30）", true);
+  }
+
+
+  /* ---------- 统一随机消费审计（core/rng_audit.js + ByteQueue 计数） ---------- */
+  {
+    const A = C.RngAudit;
+    assert(A && typeof A.makeHand === "function", "RngAudit 已加载");
+    localStorage.removeItem(A._KEY);
+    assert(A.count() === 0, "初始日志为空");
+    A.setStatus({ mode: "online", ok: true, buffered: 512, port: "H743:COM9", proto: "1.1", strict: true });
+    assert(A.strictDenied({ mode: "online", ok: true, strict: true }, "online") === false, "strict 在线健康放行");
+    assert(A.strictDenied({ mode: "offline", ok: true, strict: true }, "offline") === true, "strict 离线拒绝");
+    assert(A.strictDenied({ mode: "online", ok: false, strict: true }, "online") === true, "strict 板子不健康拒绝");
+    assert(A.strictDenied({ mode: "offline", ok: true, strict: false }, "offline") === false, "非 strict 不拦");
+    assert(A.classifyError(new Error("DATA:entropy bias")) === "entropy_bias", "退款分类 bias");
+    assert(A.classifyError(new Error("SRC:no bridge")) === "source_unavailable", "退款分类源不可用");
+    assert(A.classifyError(new Error("settle_failed:x")) === "settle_failed", "退款分类结算失败");
+
+    /* ByteQueue 计数 + makeHand 按消费字节记账（不是按预取批量） */
+    let qs = queueFrom([1, 2, 3, 4]);
+    const h1 = A.makeHand("dice", { queue: qs, handId: "t1", status: () => A.getStatus() });
+    await (async () => {
+      const a = await qs.u16(), b = await qs.u16(), c = await qs.u16();
+      assert(a === 1 && b === 2 && c === 3, "队列取样正确");
+      const e = h1.finish({ result: a + b + c, detail: { dice: [a, b, c] } });
+      assert(e.game === "dice" && e.bytes === 6 && e.fetched === 8, "本手消费 6B / 预取 8B 分开记");
+      assert(e.result === 6 && e.detail.dice.length === 3 && e.bridge && e.bridge.buffered === 512,
+        "结果/明细/桥状态入账");
+      assert(e.source === "online" && e.refunded === false && e.iso, "来源/退款/时间");
+
+      /* 异常退款公共入口：统一 reason + refunded 标记 */
+      const h2 = A.makeHand("dice", { queue: qs, handId: "t2" });
+      const e2 = A.refund(h2, new Error("DATA:entropy bias"), { detail: { note: "bias" } });
+      assert(e2.refunded === true && e2.reason === "entropy_bias" && e2.bytes === 0, "异常退款公共化记录");
+      assert(A.refund(h2, new Error("x")) === null, "同一手重复 finish 幂等（不重复写）");
+
+      /* JSON / CSV 导出包含关键字段，CSV 可转义逗号与引号 */
+      A.record({ game: "test", result: "a,b\"c", bytes: 2, detail: { k: "v" } });
+      const js = JSON.parse(A.exportJSON());
+      assert(js.count === 3 && js.entries.length === 3, "JSON 导出条数");
+      const csv = A.exportCSV();
+      assert(csv.split("\r\n")[0].includes("result") && csv.includes('"a,b""c"'), "CSV 表头与转义");
+      assert(!csv.includes("undefined"), "CSV 不出现 undefined");
+
+      /* 环形缓冲只保留最近 MAX 条 */
+      localStorage.removeItem(A._KEY);
+      for (let i = 0; i < A.MAX + 5; i++) A.record({ game: "cap", result: i });
+      assert(A.count() === A.MAX && A.list()[0].result === 5, "日志环形缓冲保留最近 MAX 条");
+      A.clear();
+      assert(A.count() === 0, "清空日志");
+      t("RngAudit 统一随机消费记录 / 异常退款 / 导出 / 环形缓冲", true);
+    })();
   }
 
   console.log(`\n${pass} 通过, ${fail} 失败`);
