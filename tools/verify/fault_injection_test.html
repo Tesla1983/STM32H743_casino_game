@@ -4398,6 +4398,104 @@ window.runFaultTests = async function () {
                        bal: freshBal96, bet: freshBet96 != null }));
   }
 
+  /* FI-97（R35.5 评审 P1）：_mirrorFrom 的 PENDING 独立键写入失败必须反馈给恢复流程，
+     保持 rebuilding 标记，绝不进入 ready——否则旧 PENDING 键 B 会在降级后被
+     _legacyEnsure 合并为幽灵在途交易，导致错误退款/资金变化。
+     场景：备份时点 PENDING A → 备份后新增 PENDING B → 恢复时注入 A 独立键写失败 →
+     断言 detail=mirror_from_incomplete、标记 rebuilding、降级后资金操作阻断、
+     B 不复活；对照组正常恢复 → ready → A 可查、B 不复活。 */
+  await reset();
+  {
+    var w97 = new CC.Wallet("slot"); await w97.ready;
+    await w97.setTo(50000, "TOPUP");
+    var pendA97 = await w97.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    var bk97 = await w97.exportWalletBackup();
+    /* 备份后新增 PENDING B：旧独立键 slot_pend_B 在恢复时若未被清掉/放行即为幽灵证据 */
+    await w97.slotBet(1000, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    /* 注入：PENDING 独立键写配额失败（与 FI-75b 同机制，但发生在完整恢复流程中） */
+    var origSet97 = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k).indexOf("slot_pend_") === 0) throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      return origSet97.apply(this, arguments);
+    };
+    var rs97 = null;
+    try { rs97 = await w97.importWalletBackup(bk97.backup); }
+    finally { Storage.prototype.setItem = origSet97; }
+    var mvSt97 = (function () { try { return JSON.parse(localStorage.getItem("slot_mirrorvalid")).s; } catch (e) { return null; } })();
+    t("FI-97 PENDING 键写失败 → 恢复带 mirror_from_incomplete warn、标记保持 rebuilding",
+      rs97 && rs97.ok === true && rs97.warn === "mirror_rebuild_skipped" &&
+      String(rs97.detail || "").indexOf("mirror_from_incomplete") >= 0 && mvSt97 === "rebuilding",
+      JSON.stringify({ warn: rs97 && rs97.warn, det: rs97 && rs97.detail, mv: mvSt97 }));
+    /* 降级：IDB 不可用 → rebuilding 拒绝层阻断，旧 PENDING B 不得被当有效在途交易 */
+    var origOpen97 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("simulated idb failure")); };
+    var wLeg97 = new CC.Wallet("slot");
+    var be97 = await wLeg97.ready;
+    var betBlock97 = await wLeg97.slotBet(100, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    var legB97 = null;
+    try { legB97 = await wLeg97.byId("slot|pending-B"); } catch (eB97) {}
+    var rec97 = await wLeg97.recoverTx({ minAgeMs: 0 });
+    CC.IdbStore.open = origOpen97;
+    t("FI-97b 降级后幽灵 PENDING 不复活：下注 fail-closed、recover 拒绝、账户只读",
+      be97 === "legacy" && betBlock97 == null && rec97 && rec97.ok === false &&
+      rec97.already === "mirror_invalid" && legB97 == null,
+      JSON.stringify({ be: be97, bet: betBlock97 && "ALLOWED", recover: rec97 && rec97.already, byId: legB97 && "LEAKED" }));
+    /* 对照组：正常恢复（无注入）→ ready → PENDING A 可查、B 不复活 */
+    var rs97b = await w97.importWalletBackup(bk97.backup);
+    var mvSt97b = (function () { try { return JSON.parse(localStorage.getItem("slot_mirrorvalid")).s; } catch (e) { return null; } })();
+    var legA97b = null;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("simulated idb failure")); };
+    var wLeg97b = new CC.Wallet("slot");
+    var be97b = await wLeg97b.ready;
+    try { legA97b = await wLeg97b.byId(pendA97.txn.id); } catch (eA97b) {}
+    var betOk97b = await wLeg97b.slotBet(100, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+    CC.IdbStore.open = origOpen97;
+    t("FI-97c 对照组：正常恢复写 ready、PENDING A 可查、B 不复活、可下注",
+      rs97b && rs97b.ok === true && !rs97b.warn && mvSt97b === "ready" &&
+      be97b === "legacy" && legA97b && legA97b.id === pendA97.txn.id && betOk97b != null,
+      JSON.stringify({ mv: mvSt97b, a: legA97b && legA97b.id, bet: betOk97b != null }));
+  }
+
+  /* FI-98（R35.5-3）：标记严格 fail-closed——未知版本/未知状态/坏 JSON 必须阻断；
+     仅 v:1 + 三态合法值按状态判定；键缺失（旧版本钱包）才放行。 */
+  await reset();
+  {
+    var origOpen98 = CC.IdbStore.open;
+    CC.IdbStore.open = function () { return Promise.reject(new Error("simulated idb failure")); };
+    async function mkLeg98(marker) {
+      localStorage.clear();
+      localStorage.setItem("slot_credits", "50000");
+      if (marker !== undefined) localStorage.setItem("slot_mirrorvalid", marker);
+      var w = new CC.Wallet("slot");
+      await w.ready;
+      return w;
+    }
+    var bad98 = [], ok98 = [];
+    var variants98 = [
+      { name: "未知版本 v2", v: JSON.stringify({ v: 2, s: "ready" }), block: true },
+      { name: "未知状态", v: JSON.stringify({ v: 1, s: "surprise" }), block: true },
+      { name: "坏 JSON", v: "{broken", block: true },
+      { name: "缺少 v", v: JSON.stringify({ s: "ready" }), block: true },
+      { name: "缺 s", v: JSON.stringify({ v: 1 }), block: true },
+      { name: "数组", v: JSON.stringify([{ v: 1, s: "ready" }]), block: true },
+      { name: "合法 ready", v: JSON.stringify({ v: 1, s: "ready" }), block: false },
+      { name: "合法 rebuilding", v: JSON.stringify({ v: 1, s: "rebuilding" }), block: true },
+      { name: "键缺失（旧钱包）", v: undefined, block: false }
+    ];
+    for (var vi98 = 0; vi98 < variants98.length; vi98++) {
+      var va98 = variants98[vi98];
+      var w98 = await mkLeg98(va98.v);
+      var bet98 = await w98.slotBet(100, { jpBase: 100000, jpMax: 9999999, rate: 0.01 });
+      var blocked98 = bet98 == null;
+      if (blocked98 === va98.block) ok98.push(va98.name);
+      else bad98.push(va98.name + ":" + (blocked98 ? "blocked" : "allowed"));
+    }
+    CC.IdbStore.open = origOpen98;
+    t("FI-98 标记严格校验：未知版本/状态/坏 JSON 全部阻断；v1 三态与键缺失按规则放行",
+      bad98.length === 0 && ok98.length === variants98.length,
+      JSON.stringify({ pass: ok98.length, fail: bad98 }));
+  }
+
   var dom = document.getElementById("out");
   if (dom) dom.textContent = results.map(function (r) { return (r.ok ? "OK " : "FAIL ") + r.name + (r.detail ? " — " + r.detail : ""); }).join("\n");
   return results;

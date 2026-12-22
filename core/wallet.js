@@ -78,12 +78,19 @@ window.CasinoCore = window.CasinoCore || {};
       return localStorage.getItem(MIRRORVALID_KEY) === v;
     } catch (eMV) { return false; }
   }
-  /* 读取标记状态；键缺失返回 "absent"（视为有效——兼容 R35.2 及更早钱包） */
+  /* 读取标记状态（R35.5-3 strict fail-closed）：
+     · raw===null（键不存在）= absent → 旧版本钱包兼容放行；
+     · 解析失败 / v!==1 / s 非三态之一 / 结构异常 = invalid → 阻断资金与幂等；
+     · 只有 v:1 且 s∈{ready,rebuilding,invalid} 的可信标记才按状态返回。 */
   function _mvRead() {
-    try {
-      var m = JSON.parse(localStorage.getItem(MIRRORVALID_KEY));
-      return (m && (m.s === "rebuilding" || m.s === "ready" || m.s === "invalid")) ? m.s : "absent";
-    } catch (eMV2) { return "invalid"; }
+    var raw = null;
+    try { raw = localStorage.getItem(MIRRORVALID_KEY); } catch (eMV2) { return "invalid"; }
+    if (raw === null) return "absent";
+    if (typeof raw !== "string") return "invalid";
+    var m = null;
+    try { m = JSON.parse(raw); } catch (eMV3) { return "invalid"; }
+    if (!m || typeof m !== "object" || Array.isArray(m) || m.v !== 1) return "invalid";
+    return (m.s === "ready" || m.s === "rebuilding" || m.s === "invalid") ? m.s : "invalid";
   }
 
   /* P2（R26）：结算键 128-bit 确定性指纹（与 idb_store.js 保持一致） */
@@ -1209,31 +1216,48 @@ window.CasinoCore = window.CasinoCore || {};
     return Math.max(0, Math.floor(loadNum(this.creditsKey, 0)));
   };
 
+  /* R35.5-1：返回严格成功状态（true=全部关键镜像写入成功，false=存在关键写入失败）。
+     force 恢复模式下，余额/SEQ/单键状态/日志/独立 PENDING 键任一写入或读回失败，
+     都标记 _mirrorDegraded 并返回 false——恢复流程据此保持 rebuilding 标记，
+     绝不进入 ready（避免旧 PENDING 键残留被 _legacyEnsure 合并为幽灵在途交易）。
+     非 force 的日常增量镜像维持原宽松行为（失败仅设 _mirrorDegraded，由 _afterIdb
+     退款/拒绝新操作处理），但仍如实返回成功状态供调用方参考。 */
   Wallet.prototype._mirrorFrom = function (snap, opts) {
     var selfM = this;
     /* R35-3：force 模式用于备份恢复——恢复的快照 seq 天然低于当前镜像 seq，
        普通守卫会拒收旧快照导致 balance() 仍显示恢复前余额；恢复必须强制覆盖 */
     var force = !!(opts && opts.force);
+    var okMirror = true;
+    function putStrict(k, v, strict) {
+      try {
+        localStorage.setItem(k, String(v));
+        if (strict && localStorage.getItem(k) !== String(v)) throw new Error("rb_mirror");
+        return true;
+      } catch (eM) {
+        if (strict) { okMirror = false; selfM._mirrorDegraded = true; }
+        return false;
+      }
+    }
     if (snap.seq != null) {
       var curSeq = loadNum(SEQ_KEY, 0);
-      if (!force && snap.seq < curSeq) return;   /* 旧快照：不得回退镜像 */
-      save(SEQ_KEY, snap.seq);
+      if (!force && snap.seq < curSeq) return true;   /* 旧快照：正常拒收，非错误 */
+      putStrict(SEQ_KEY, snap.seq, force);
     }
-    save(this.creditsKey, Math.max(0, Math.floor(snap.credits || 0)));
-    if (snap.card !== undefined) save(this.cardKey, Math.max(0, Math.floor(snap.card || 0)));
+    putStrict(this.creditsKey, Math.max(0, Math.floor(snap.credits || 0)), force);
+    if (snap.card !== undefined) putStrict(this.cardKey, Math.max(0, Math.floor(snap.card || 0)), force);
     /* P1（R11）：IDB 奖池/世代镜像到 legacy 键——降级时据此恢复。
        用镜像 seq 判断是否更新：旧快照不得覆盖新奖池/世代（防旧标签页回退）。
        force（恢复）时无条件覆盖。 */
     if (snap.jackpot != null || snap.jpepoch != null){
       var jpSeq = loadNum("slot_jp_seq", 0);
       if (force || snap.seq == null || snap.seq >= jpSeq){
-        if (snap.jackpot != null) save("slot_jackpot", Math.max(0, Math.floor(snap.jackpot)));
-        if (snap.jpepoch != null) save("slot_jp_epoch", Math.max(0, Math.floor(snap.jpepoch)));
-        if (snap.seq != null) save("slot_jp_seq", snap.seq);
+        if (snap.jackpot != null) putStrict("slot_jackpot", Math.max(0, Math.floor(snap.jackpot)), force);
+        if (snap.jpepoch != null) putStrict("slot_jp_epoch", Math.max(0, Math.floor(snap.jpepoch)), force);
+        if (snap.seq != null) putStrict("slot_jp_seq", snap.seq, force);
       }
     }
     if (Array.isArray(snap.log)) {
-      try { localStorage.setItem(JKEY, JSON.stringify(snap.log.slice(-JCAP))); } catch (e) {}
+      putStrict(JKEY, JSON.stringify(snap.log.slice(-JCAP)), force);
     }
     /* P1（R12）：统一单键镜像（slot_wallet_state v2）——IDB 作为权威时持续同步，
        降级启动时 _legacyEnsure 直接读到最新余额/卡/奖池/世代/settlements（不再被
@@ -1264,7 +1288,12 @@ window.CasinoCore = window.CasinoCore || {};
               for (var _wid in _wantSnap) {
                 try {
                   var _wk = PKEY_P + encodeURIComponent(_wid);
-                  if (localStorage.getItem(_wk) !== _wantSnap[_wid]) localStorage.setItem(_wk, _wantSnap[_wid]);
+                  /* R35.5：force 恢复以 IDB 快照为权威强制重写 PENDING 独立键并读回验证
+                     （不能因「键已存在且内容相同」短路——否则写入故障无法暴露，也无法
+                     保证恢复后证据确实落盘）。非 force 保持原差分短路行为。 */
+                  if (force || localStorage.getItem(_wk) !== _wantSnap[_wid]) {
+                    if (!putStrict(_wk, _wantSnap[_wid], force)) { _snapOk = false; break; }
+                  }
                 } catch (eWsnap) { _snapOk = false; break; }
               }
               if (_snapOk) {
@@ -1272,11 +1301,12 @@ window.CasinoCore = window.CasinoCore || {};
                   var _kid = decodeURIComponent(k.slice(PKEY_P.length));
                   if (!_wantSnap[_kid]) {
                     try { localStorage.removeItem(k); }
-                    catch (eDsnap) { selfM._mirrorDegraded = true; }
+                    catch (eDsnap) { selfM._mirrorDegraded = true; okMirror = false; }
                   }
                 });
               } else {
                 selfM._mirrorDegraded = true;
+                okMirror = false;   /* R35.5：关键 PENDING 证据未写入 → 不得标记 ready */
                 if (typeof console !== "undefined" && console.warn)
                   console.warn("[wallet] 快照 PENDING 独立键写入失败：保留旧恢复证据并暂停新资金操作");
               }
@@ -1310,6 +1340,7 @@ window.CasinoCore = window.CasinoCore || {};
               /* P2（R15）：在途证据写入失败 → 标记降级，拒绝开启下一笔资金操作 */
               if (!_pendOk) {
                 selfM._mirrorDegraded = true;
+                okMirror = false;
                 if (typeof console !== "undefined" && console.warn) console.warn("[wallet] PENDING 镜像写入失败，暂停新资金操作");
               } else if (!selfM._mirrorDegraded || selfM._mirrorDegraded === "pending") {
                 selfM._mirrorDegraded = false;
@@ -1326,9 +1357,13 @@ window.CasinoCore = window.CasinoCore || {};
                     : (force ? 0 : ((curState && curState.jpepoch != null) ? curState.jpepoch : 0)),
           seq: (snap.seq != null) ? snap.seq : stSeq
         };
-        try { localStorage.setItem(STATE_KEY, JSON.stringify(stOut)); } catch (e3) {}
+        /* R35.5：单键状态写入失败（配额等）→ 恢复模式关键镜像不完整，不得标记 ready */
+        putStrict(STATE_KEY, JSON.stringify(stOut), force);
       }
-    } catch (e4) {}
+    } catch (e4) {
+      if (force) { selfM._mirrorDegraded = true; okMirror = false; }
+    }
+    return okMirror;
   };
 
   /* 银行卡余额（同步读镜像） */
@@ -3767,11 +3802,19 @@ window.CasinoCore = window.CasinoCore || {};
              普通快照刷新会被 seq 守卫拒收，balance() 将继续显示恢复前的旧余额。
              snapshot+force 覆盖全部镜像键，notifyOthers 通知其他标签页重读。 */
           return self._store.snapshot().then(function (snap) {
-            self._mirrorFrom(snap, { force: true });
+            /* R35.5-1：_mirrorFrom 严格返回关键镜像（余额/SEQ/单键状态/独立 PENDING 键）
+               是否全部写入成功。PENDING 独立键写失败时它保留旧证据并返回 false——
+               恢复流程必须据此保持 rebuilding 标记、跳过独立镜像重建，绝不进入 ready。 */
+            var mirrorOk = self._mirrorFrom(snap, { force: true });
             notifyOthers(self.game, snap);
             /* 业务校验：余额非负（镜像已同步，页面读到的就是恢复后余额） */
             if (snap.credits == null || snap.credits < 0 || (snap.card != null && snap.card < 0)) {
               return { ok: false, error: "balance_invalid", balances: { credits: snap.credits, card: snap.card } };
+            }
+            if (!mirrorOk) {
+              return { ok: true, restored: true, backend: "idb", counts: counts,
+                       warn: "mirror_rebuild_skipped", detail: "mirror_from_incomplete",
+                       mirrorValid: "rebuilding" };
             }
             /* R35.1-1：以恢复后的 IDB 为权威重建 Legacy 降级独立镜像
                （settle_/arcsettle_/settleseal_/winq_ 独立键不在单键状态里，恢复后仍是

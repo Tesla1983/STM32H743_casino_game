@@ -369,7 +369,65 @@ Release 1.0**（wallet_idb 141 + FI 207 + 全量回归绿，CI 全绿）。冻�
 实际发现的 Bug、兼容性修复与必要维护；硬件验收（真机 TRNG/串口供数/断电测试）、
 RNG_SIGNER 业务接入、备份页面 UI 保持独立记录，不阻塞软件里程碑。
 
-## 十二、已知限制（如实记录）
+## 十二、R35.5 追加（外部复审最终收尾：PENDING 镜像完整性 + 标记严格校验）
+
+### 评审采纳结论
+
+R35.4 复审确认两个恢复时序 P1 修复落地、CI 3/3 全绿，但发现最后一项 P1：
+
+- **P1：PENDING 镜像写失败仍可能进入 ready**——`_mirrorFrom(snap,{force:true})`
+  在写入独立 PENDING 键失败时设 `_snapOk=false` / `_mirrorDegraded=true` 并保留旧
+  键（保护证据，本身正确），但**没有把失败返回给调用方**；`importWalletBackup`
+  也未检查 `_mirrorDegraded`，继续调用 `_rebuildLegacyMirrorAfterRestore()`，后者
+  只检查热表/归档/封存/队列，全部成功即写 `ready`。场景：备份含 PENDING A、
+  备份后新增 PENDING B；恢复时 A 独立键写失败保留旧键 B → 标记 ready → 后续
+  IDB 不可用时 `_legacyEnsure` 把 B 合并为幽灵在途交易 → 错误退款/资金变化。
+  FI-75b 只测过「PENDING 写失败保留旧证据」，未覆盖恢复流程最终写 ready 的组合。
+- **P2：`_mvRead()` 对未知状态 fail-open**——可成功解析但结构/版本/状态未知的
+  标记返回 `absent` 放行；只有 `getItem()===null` 才应视为旧钱包兼容。
+
+### 实现（core/wallet.js）
+
+1. **R35.5-1 `_mirrorFrom` 严格成功状态**：返回 `true`（全部关键镜像写入成功）
+   或 `false`（存在关键写入失败）。force 恢复模式下对 SEQ/余额/卡/奖池/世代/日志/
+   单键状态/`slot_pend_` 独立键逐项**强制写入 + 读回验证**（新增局部 `putStrict`）；
+   PENDING 键以 IDB 快照为权威强制重写（不再因「键已存在且内容相同」短路——
+   否则写入故障无法暴露，也无法保证恢复后证据确实落盘）；`_snapOk=false`、
+   删除残留 PENDING 失败、`_pendOk=false`、外层异常一律 `okMirror=false`。
+   非 force 的日常增量镜像保持原宽松行为（失败仅设 `_mirrorDegraded`）。
+   `importWalletBackup` 检查返回值：`!mirrorOk` → 立即返回
+   `{ok:true, restored:true, warn:"mirror_rebuild_skipped", detail:"mirror_from_incomplete",
+   mirrorValid:"rebuilding"}`，跳过独立镜像重建、保持 rebuilding 标记。
+2. **R35.5-3 `_mvRead` 严格 fail-closed**：`raw===null` → `absent`（旧钱包兼容）；
+   解析失败 / 非对象 / 数组 / `v!==1` / `s` 非三态之一 → `invalid`（阻断）；
+   仅 `v:1` 且 `s∈{ready,rebuilding,invalid}` 按状态返回。
+
+### 测试（FI-97 / FI-98，FI 207→211）
+
+- **FI-97**：备份时点 PENDING A → 备份后 PENDING B → 恢复时注入 `slot_pend_` 写
+  配额失败 → `detail=mirror_from_incomplete`、标记保持 `rebuilding` → 降级后
+  下注 fail-closed、`recoverTx` 返回 `mirror_invalid`、B 不复活。
+- **FI-97b/c**：降级只读断言；对照组正常恢复写 ready、PENDING A 可查、B 不复活、
+  可下注。
+- **FI-98**：九种标记变体（未知版本 v2 / 未知状态 / 坏 JSON / 缺 v / 缺 s /
+  数组 / 合法 ready / 合法 rebuilding / 键缺失）逐一新建 legacy 实例：未知结构与
+  未知状态全部阻断，v1 三态与键缺失按规则放行（9/9 通过）。
+
+### 实现注记
+
+- FI-97 首跑失败：原 `_mirrorFrom` 用 `getItem !== want` 短路，备份时点 A 的独立键
+  已存在且内容相同 → 注入的 `setItem` 从未触发、标记被写成 ready。**测试先于提交
+  发现**，改为 force 模式强制重写 + 读回验证（同时消除了「跳过写入却声称成功」
+  的语义漏洞）。
+
+### Release 1.0 状态
+
+R35.5 通过后正式冻结 **STM32H743 Casino Game — Core & Wallet Reliability
+Release 1.0**（wallet_idb 141 + FI 211 + 全量回归绿，CI 全绿）。冻结后只接受
+实际发现的 Bug、兼容性修复与必要维护 / 硬件联调；H743 真机 TRNG、串口供数
+等硬件验收独立记录，不阻塞软件里程碑。
+
+## 十三、已知限制（如实记录）
 
 - 真机断电恢复测试未做（用户指示）；H743 真机 flash 寄存器序列未实测。
 - dice_browser_smoke 本机 3/7 既有失败（R32 起即存在，CI 环境通过；非本轮引入）。
