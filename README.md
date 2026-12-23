@@ -201,5 +201,11 @@ py -3.12 fairness_pipeline.py --hands 20000 --source h743 --games dice
 | 后续维护 | 文档/测试清理提交 `2d3f5f02` 起仅维护，不重开里程碑 |
 | 固件协议版本 | `RNGDONGLE-1.1`（`$?VER` 查询）；兼容旧 `RNGDONGLE-1.0` |
 | 预编译镜像 | `firmware/prebuilt/rng_dongle-1.0.{bin,elf}`（历史文件名，内容为 1.1 固件；SHA-256 见 `SHA256SUMS.txt`） |
+| 公平性统计流水线 | `fairness_pipeline.py` **v1.2**（牌靴级聚类稳健比率 SE、截断靴按剩余牌数判定、LOW 弱警告分离）；报告 `reports/fairness_100k.*`（种子池）与 `reports/fairness_h743_dice_100k.*`（H743 骰宝）分开归档 |
+| **R35 交付基线** | 代码提交 **`62b5062c3f11de4385ff3635c9d15b45ac774836`**，tag **`r35-baseline`**（CI #86 三 job 全绿；预编译 `.bin` SHA-256 `b2c9746c…6cd6` 与 `SHA256SUMS.txt` 一致） |
+| CI 覆盖（R35 收尾后保留） | 钱包 IDB 141 项、故障注入 215 项、端到端页签 48 项、容量压测、切牌余牌×钱包边界 10 项、日志提取器 11 项、Python 审计自证与 2 万手流水线回归 |
+
+- **维护约定**：以 `r35-baseline` 为后续增量审计基准，文档/测试维护不自动扩大为全量测试重构；钱包可靠性、RNG 供数可靠性与公平性统计口径里程碑均保持冻结，不重开。
+- **已知 CI 维护提醒（非阻塞）**：GitHub 已用 Node 24 强制运行旧版 Action（`checkout@v4` / `setup-node@v4` / `setup-python@v5`）并给出 Node 20 弃用警告，列入后续统一升级事项，不影响本交付基线。
 
 > 本项目为硬件熵源工程演示，不构成任何博彩监管认证、SP 800-90B 认证或第三方安全认证。16 KB 采样熵/卡方统计仅说明供数链路与健康门闩工作正常，**不等于最小熵评估**。

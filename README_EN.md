@@ -201,5 +201,11 @@ py -3.12 fairness_pipeline.py --hands 20000 --source h743 --games dice
 | Subsequent maintenance | Documentation/test cleanup from `2d3f5f02` onward is maintenance only; milestones are not reopened |
 | Firmware protocol version | `RNGDONGLE-1.1` (query via `$?VER`); compatible with legacy `RNGDONGLE-1.0` |
 | Prebuilt images | `firmware/prebuilt/rng_dongle-1.0.{bin,elf}` (historical filename, contains 1.1 firmware; SHA-256 in `SHA256SUMS.txt`) |
+| Fairness pipeline | `fairness_pipeline.py` **v1.2** (shoe-level cluster-robust ratio SE, truncation flag by remaining cards, LOW advisory separated from verdict); reports `reports/fairness_100k.*` (seedpool) and `reports/fairness_h743_dice_100k.*` (H743 Sic Bo) archived separately |
+| **R35 delivery baseline** | Code commit **`62b5062c3f11de4385ff3635c9d15b45ac774836`**, tag **`r35-baseline`** (CI #86 all 3 jobs green; prebuilt `.bin` SHA-256 `b2c9746c…6cd6` matches `SHA256SUMS.txt`) |
+| CI coverage (kept after R35) | Wallet IDB 141, fault injection 215, e2e tabs 48, capacity stress, shoe-cut × wallet boundary 10, log extractor 11, Python audit self-proofs and 20k-hand pipeline regression |
+
+- **Maintenance convention**: use `r35-baseline` as the reference for incremental audits; documentation/test maintenance does not automatically expand into full test-suite rewrites. Wallet reliability, RNG supply reliability and fairness statistics milestones stay frozen and are not reopened.
+- **Known CI maintenance note (non-blocking)**: GitHub now runs legacy actions (`checkout@v4` / `setup-node@v4` / `setup-python@v5`) on Node 24 by force, emitting Node 20 deprecation warnings; tracked for a future unified upgrade and does not affect this delivery baseline.
 
 > This project is a hardware entropy-source engineering demo. It does not constitute any gambling regulatory certification, SP 800-90B certification, or third-party security certification. 16 KB sample entropy/chi-square statistics only show that the supply chain and health latch work; they **do not prove min-entropy**.
