@@ -907,10 +907,12 @@ try {
      以观察收敛是否只靠加长等待掩盖。 */
   const t66_start = Date.now();
   let sync66_ms = -1;
+  let sync66_rounds = -1;
   for (let i66 = 0; i66 < 200; i66++) {
     st66 = await page.evaluate(read66);
     if (st66 && st66.credits === 9000 && st66.n === 10 && st66.bal === 9000 && st66.chainOk) {
       sync66_ms = Date.now() - t66_start;
+      sync66_rounds = i66 + 1;   // 直接记录循环轮次（不用 ms/120 估算，循环内含页面调用耗时）
       break;
     }
     if (i66 % 10 === 5) {
@@ -926,8 +928,8 @@ try {
     new Set(all66).size === 10 &&
     st66 && st66.credits === 9000 && st66.n === 10 && st66.uniq === 10 && st66.bal === 9000 && st66.chainOk,
     JSON.stringify({ bA: bA66, bB: bB66, ids: all66.length, st: st66 }));
-  /* 审计观察项：legacy 跨页同步耗时 + 收敛轮次（供趋势记录，不作断言） */
-  log(`FI-66 legacy 跨页同步耗时 ${sync66_ms} ms（收敛轮次 ${sync66_ms < 0 ? -1 : Math.round(sync66_ms / 120)}，backend=A/B=${bA66}/${bB66}）`);
+  /* 审计观察项：legacy 跨页同步耗时 + 精确收敛轮次（[OBS] 标记使 ci_runner.sh 在成功时也保留） */
+  log(`[OBS] FI-66 legacy 跨页同步耗时 ${sync66_ms} ms（收敛轮次 ${sync66_rounds}，backend=A/B=${bA66}/${bB66}）`);
   await fetch(`http://127.0.0.1:${DBG}/json/close/${t66.id}`).catch(() => {});
   try { tabB66.ws.close(); } catch {}
   await sleep(300);

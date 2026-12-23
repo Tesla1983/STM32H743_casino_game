@@ -142,6 +142,33 @@ def main() -> int:
                                       shoe_trunc=[False] * 199 + [True])
     check("截断靴计数 shoe_trunc_blocks=1",
           fin_t.get("shoe_trunc_blocks") == 1, str(fin_t.get("shoe_trunc_blocks")))
+
+    # 2b'') 截断靴边界（审计 P2）：末靴是否截断必须按实际剩余牌数判断；
+    # BJ 换靴阈值 len(shoe)<=78，BAC 换靴阈值 len(shoe)<26
+    check("截断阈值边界：BJ 78 正常 / 79 截断，BAC 25 正常 / 26 截断",
+          FP._last_shoe_truncated(78, 78, "bj") is False
+          and FP._last_shoe_truncated(79, 78, "bj") is True
+          and FP._last_shoe_truncated(25, 26, "bac") is False
+          and FP._last_shoe_truncated(26, 26, "bac") is True)
+    seed_tr = bytes(range(44))
+    for label, fn, cut, h_trunc, h_norm in (
+            ("21点", FP.sim_blackjack, 78, 1, 41),
+            ("百家乐", FP.sim_baccarat, 26, 1, 79)):
+        q_tr = FP.ByteFeed(FP.DRBGStream(seed_tr, chunk=256))
+        det_tr = fn(q_tr, h_trunc, 1000.0, 0.001)["details"]
+        check(f"{label} 末靴未达切牌点 → shoe_trunc_blocks=1 且标记数组一一对应",
+              det_tr["last_shoe_remaining"] > cut
+              and det_tr["shoe_trunc_blocks"] == 1
+              and det_tr["shoe_trunc_mask_len"] == det_tr["shoe_blocks"],
+              str(det_tr))
+        q_no = FP.ByteFeed(FP.DRBGStream(seed_tr, chunk=256))
+        det_no = fn(q_no, h_norm, 1000.0, 0.001)["details"]
+        check(f"{label} 末靴已达切牌点 → shoe_trunc_blocks=0 且标记数组一一对应",
+              (det_no["last_shoe_remaining"] <= cut if label == "21点"
+               else det_no["last_shoe_remaining"] < cut)
+              and det_no["shoe_trunc_blocks"] == 0
+              and det_no["shoe_trunc_mask_len"] == det_no["shoe_blocks"],
+              str(det_no))
     # 靴数 <30 回退每手口径并标注
     fin_s, fnd_s = FP.summarize_financial(nets0, wagers1, 1000.0, 1.0, 0.001, "T",
                                           shoe_nets=[0.0] * 10, shoe_wagers=[100.0] * 10)

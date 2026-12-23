@@ -366,7 +366,8 @@ def summarize_financial(nets: list[float], wagers: list[float],
           R̂ = 1 + ΣN_b/ΣW_b（N_b=靴内净收益，W_b=靴内总注）
           U_b = N_b − (R̂−1)·W_b（靴内残差）
           SE(R̂) = √( B/(B−1)·ΣU_b² ) / ΣW_b
-        等权靴等价于旧版靴级 RTP 标准差/√B；不等权靴按实际下注额加权。
+        等权靴时新 SE = 旧式靴级 RTP 标准差/√B × √(B/(B−1))（含有限样本修正，
+        并非完全相同）；不等权靴按实际下注额加权。
         靴数不足以估 SE（B<30）时自动回退每手口径并在明细中标注；
         模拟结束时未达切牌点的最后一靴为截断 Block，计入 SE 并单独标记 trunc_blocks。
       · 每手方差/资金曲线最大回撤始终为描述性口径，不参与判级 SE。
@@ -384,7 +385,8 @@ def summarize_financial(nets: list[float], wagers: list[float],
     # ---- Block（牌靴级）口径：21 点 / 百家乐传入 shoe_nets/shoe_wagers
     # v1.2：聚类稳健比率估计（审计 P1 二次修正）——RTP 点估计为 Σ(净+注)/Σ注 的
     # 加权比率，SE 必须同口径：U_b=N_b−(R̂−1)·W_b，SE=√(B/(B−1)·ΣU_b²)/ΣW_b。
-    # 等权靴（W_b 全等）时该式与旧版「靴级 RTP 标准差/√B」完全一致。
+    # 等权靴（W_b 全等）时新 SE = 旧式「靴级 RTP 标准差/√B」×√(B/(B−1))
+    # （旧式用总体方差 /B，新式为聚类稳健有限样本修正 B/(B−1)，两者差此因子）。
     se_mode = "per_hand"
     rtp_se = std / (math.sqrt(n) * avg_w) if n and avg_w > 0 else 0.0
     se_note = ""
@@ -506,6 +508,13 @@ def _verdict_of(findings: list[dict]) -> str:
     return "PASS"
 
 
+def _last_shoe_truncated(remaining: int, cut: int, mode: str) -> bool:
+    """模拟结束时最后一靴是否未达切牌阈值（True=截断 Block）。
+    BJ 换靴条件 len(shoe) <= cut，BAC 换靴条件 len(shoe) < cut；
+    仅当剩余牌数尚未满足换靴条件时，该靴才因模拟提前结束而截断。"""
+    return remaining > cut if mode == "bj" else remaining >= cut
+
+
 # ----------------------------------------------------------------- 21 点
 def sim_blackjack(q: ByteFeed, hands: int, bankroll: float, alpha: float) -> dict:
     shoe: list[str] = []
@@ -565,7 +574,7 @@ def sim_blackjack(q: ByteFeed, hands: int, bankroll: float, alpha: float) -> dic
             cnt[k] += st.get(k, 0)
     if shoe:
         account_shoe(shoe)
-    close_shoe_block(truncated=True)   # 模拟结束时的最后一靴未达切牌点 → 截断 Block
+    close_shoe_block(truncated=_last_shoe_truncated(len(shoe), cut, "bj"))
 
     fin, rtp_f = summarize_financial(nets, wagers, bankroll, BJ_THEORY_RTP, alpha, "BJ",
                                      shoe_nets=shoe_nets, shoe_wagers=shoe_wagers,
@@ -589,6 +598,9 @@ def sim_blackjack(q: ByteFeed, hands: int, bankroll: float, alpha: float) -> dic
         "blackjack": cnt["blackjack"], "bust_hands": cnt["bust"],
         "splits": cnt["splits"], "doubles": cnt["doubles"],
         "reshuffles": reshuffles, "shoe_blocks": len(shoe_nets),
+        "shoe_trunc_blocks": sum(1 for t in shoe_trunc if t),
+        "shoe_trunc_mask_len": len(shoe_trunc),
+        "last_shoe_remaining": len(shoe),
     }
     # 序列 lag-1 自相关（按每手净收益分）
     ac = RA.t_outcome_lag1(net_cents, alpha).to_dict()
@@ -770,14 +782,16 @@ def sim_baccarat(q: ByteFeed, hands: int, bankroll: float, alpha: float) -> dict
     b6_win = 0
 
     def close_bac_shoe_block(truncated: bool = False):
+        appended = False
         for k in BAC_THEORY:
             if cur_shoe_wager[k] > 0:
                 shoe_nets[k].append(cur_shoe_net[k])
                 shoe_wagers[k].append(cur_shoe_wager[k])
+                appended = True
             cur_shoe_net[k] = 0.0
             cur_shoe_wager[k] = 0.0
-        if truncated:
-            shoe_trunc.append(True)
+        if appended:
+            shoe_trunc.append(truncated)   # 每次关闭均追加布尔值，与 shoe_nets/shoe_wagers 一一对应
 
     for _ in range(hands):
         if len(shoe) < cut:
@@ -833,7 +847,7 @@ def sim_baccarat(q: ByteFeed, hands: int, bankroll: float, alpha: float) -> dict
         cur_shoe_net["tie"] += ret_t - 1.0
         for k in BAC_THEORY:
             cur_shoe_wager[k] += 1.0
-    close_bac_shoe_block(truncated=True)   # 模拟结束时的最后一靴未达切牌点 → 截断 Block
+    close_bac_shoe_block(truncated=_last_shoe_truncated(len(shoe), cut, "bac"))
 
     bet_fin = {}
     bet_findings = []
@@ -904,6 +918,9 @@ def sim_baccarat(q: ByteFeed, hands: int, bankroll: float, alpha: float) -> dict
         "player_third_card_count": p3_count,
         "banker_6_win_count": b6_win,
         "shoe_blocks": len(shoe_nets["player"]),
+        "shoe_trunc_blocks": sum(1 for t in shoe_trunc if t),
+        "shoe_trunc_mask_len": len(shoe_trunc),
+        "last_shoe_remaining": len(shoe),
         "bets": {k: bet_fin[k] for k in bet_fin},
     }
     return {

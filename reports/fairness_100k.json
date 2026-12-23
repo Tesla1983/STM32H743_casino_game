@@ -64,7 +64,7 @@
         "max_drawdown_trough_equity": 257.5,
         "shoe_blocks": 2362,
         "shoe_wager_units_total": 113191.0,
-        "shoe_trunc_blocks": 1
+        "shoe_trunc_blocks": 0
       },
       "details": {
         "round_win": 43280,
