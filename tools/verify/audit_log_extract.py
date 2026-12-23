@@ -54,7 +54,11 @@ def main(argv=None):
             skipped_refund += 1
             continue
         r = e.get("result")
-        if isinstance(r, bool) or not isinstance(r, (int, float)) or int(r) != r:
+        if isinstance(r, bool):
+            # bool 不是数值结果（且 Python bool 是 int 子类，防 int(True)==1 污染数值流）
+            skipped_nonint += 1
+            continue
+        if not isinstance(r, (int, float)) or int(r) != r:
             if not a.include_nonint:
                 skipped_nonint += 1
                 continue

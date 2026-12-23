@@ -59,8 +59,17 @@ def is_blackjack(cards):
     t, _, _ = hand_value(cards)
     return len(cards) == 2 and t == 21 and 'A' in cards
 
+TEN_RANKS = ('10', 'J', 'Q', 'K')
+
+def card_value(r):
+    if r == 'A': return 11
+    if r in TEN_RANKS: return 10
+    return int(r)
+
 def is_pair(cards):
-    return len(cards) == 2 and cards[0] == cards[1]
+    # 按牌值判对子（与 bj_engine.js BJ.isPair() 一致）：10/J/Q/K 同为 10 点，
+    # 可混合十点对子分牌（符合赌场惯例）。
+    return len(cards) == 2 and card_value(cards[0]) == card_value(cards[1])
 
 def up_num(up):
     if up == 'A': return 11
@@ -71,7 +80,10 @@ def basic_strategy(player, up, no_split=False):
     t, soft, _ = hand_value(player)
     un = up_num(up)
     if is_pair(player) and not no_split:
-        pr = player[0]
+        pr = player[0] if card_value(player[0]) not in (10,) else '10'
+        # 分牌策略表按牌面：A/8/9/7/6/5/4/3/2 逐面；混合十点对子（10/J/Q/K）
+        # 等效 20 点硬牌，基本策略不拆 20 点，与生产引擎行为一致（isPair 可分
+        # 但 basicStrategy 的 pr 分支不命中任何 'P'，自然落到硬牌逻辑）
         if pr == 'A': return 'P'
         if pr == '8': return 'P'
         if pr == '9': return 'S' if un in (7, 10, 11) else 'P'

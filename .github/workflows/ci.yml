@@ -68,7 +68,11 @@ jobs:
         run: |
           python -m py_compile rng_audit.py trng_server.py start_casino.py \
             slot/entropy.py slot/drbg_py.py slot/seedpool.py slot/analyze.py \
-            fairness_pipeline.py tools/verify/fairness_pipeline_test.py
+            fairness_pipeline.py tools/verify/fairness_pipeline_test.py \
+            tools/verify/audit_log_extract.py tools/verify/audit_log_extract_test.py \
+            rtp_bj.py rtp_sim.py
+      - name: 审计日志提取器自测（退款过滤/非整数/空日志/游戏筛选/坏输入）
+        run: python tools/verify/audit_log_extract_test.py
       - name: 长稳公平性流水线口径自测（拒绝采样/骰宝解析RTP/7张牌型/固定种子确定性）
         run: python tools/verify/fairness_pipeline_test.py
       - name: 长稳公平性流水线 CI 小规模（五游戏 2 万手固定种子 + 统计检验）

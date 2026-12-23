@@ -31,6 +31,16 @@ ok("A+9+2 非黑杰克",   BJ.isBlackjack([C("A"), C("9"), C("2")]) === false);
 ok("10+J 非黑杰克",     BJ.isBlackjack([C("10"), C("J")]) === false);
 ok("分牌后 A+10 不算天然", BJ.isBlackjack([C("A"), C("10")]) === true); // 单看牌是天然；是否享受3:2由 fromSplit 决定
 
+console.log("== isPair (按牌值判对子：10/J/Q/K 混合十点) ==");
+ok("10+10 对子",        BJ.isPair([C("10"), C("10")]) === true);
+ok("10+J 混合十点对子",  BJ.isPair([C("10"), C("J")]) === true);
+ok("10+K 混合十点对子",  BJ.isPair([C("10"), C("K")]) === true);
+ok("J+Q 混合十点对子",   BJ.isPair([C("J"), C("Q")]) === true);
+ok("Q+K 混合十点对子",   BJ.isPair([C("Q"), C("K")]) === true);
+ok("9+10 非对子",       BJ.isPair([C("9"), C("10")]) === false);
+ok("A+10 非对子(值不同)", BJ.isPair([C("A"), C("10")]) === false);
+ok("A+A 对子",          BJ.isPair([C("A"), C("A")]) === true);
+
 console.log("== dealerShouldHit (S17) ==");
 ok("16 补牌",          BJ.dealerShouldHit([C("10"), C("6")]) === true);
 ok("17 停牌",          BJ.dealerShouldHit([C("10"), C("7")]) === false);

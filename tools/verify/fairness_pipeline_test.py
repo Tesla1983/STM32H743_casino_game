@@ -78,6 +78,60 @@ def main() -> int:
             worst = f"{bet}: {rtp} != {theory}"
     check("骰宝 15 注位 RTP = 216 枚举理论值", ok, worst)
 
+    # 2b) Block（牌靴级）口径：构造已知 SE 的靴级样本，验证 z/CI 用靴级标准差
+    # 200 靴 × 每靴 100 注：一半靴净 0（RTP=1.0），一半靴净 +100（RTP=2.0）
+    shoe_n = [0.0] * 100 + [100.0] * 100
+    shoe_w = [100.0] * 200
+    nets0 = ([0.0, 0.0] * 100) + ([50.0, 50.0] * 100)   # 与靴净额一致（每靴 2 手×50 注）
+    wagers1 = [50.0] * 400
+    fin_b, fnd_b = FP.summarize_financial(nets0, wagers1, 1000.0, 1.0, 0.001, "T",
+                                          shoe_nets=shoe_n, shoe_wagers=shoe_w)
+    check("Block 口径识别 shoe_block",
+          fin_b["rtp_se_method"] == "shoe_block" and fin_b.get("shoe_blocks") == 200)
+    # 靴级 RTP 样本标准差 = 0.5，SE = 0.5/sqrt(200) ≈ 0.035355
+    exp_se = 0.5 / (200 ** 0.5)
+    # 总 RTP = 1.5，理论 1.0 → z = 0.5 / SE
+    check("Block 口径 z = 偏差/靴级SE",
+          abs(fin_b["rtp_z"] - 0.5 / exp_se) < 1e-9, f"z={fin_b['rtp_z']}")
+    check("Block 口径 CI 宽度 = ±1.96·SE",
+          abs((fin_b["rtp_ci95_pct"][1] - fin_b["rtp_ci95_pct"][0]) / 100.0
+              - 2 * 1.96 * exp_se) < 1e-9)
+    check("Block 口径 p<alpha 时 verdict=FAIL severity=HIGH",
+          fnd_b["verdict"] == "FAIL" and fnd_b["severity"] in ("HIGH", "CRITICAL"),
+          f"{fnd_b['verdict']}/{fnd_b['severity']}")
+    # 靴数 <30 回退每手口径并标注
+    fin_s, fnd_s = FP.summarize_financial(nets0, wagers1, 1000.0, 1.0, 0.001, "T",
+                                          shoe_nets=[0.0] * 10, shoe_wagers=[100.0] * 10)
+    check("靴数<30 回退每手口径", fin_s["rtp_se_method"] == "per_hand" and
+          "回退" in fnd_s["detail"], fnd_s["detail"][-40:])
+
+    # 2c) verdict 与 severity 分离：PASS 时 p∈[α,0.1) → LOW（不被压成 INFO）
+    f_lo, t_lo = FP.chi2_test_finding("T-LO", "t", "n", "d", [60, 40], [0.5, 0.5], 0.001)
+    p_lo = t_lo["p"]
+    check("PASS + p<0.1 → severity LOW（verdict/severity 分离）",
+          f_lo["verdict"] == "PASS" and f_lo["severity"] == "LOW" and 0.001 <= p_lo < 0.1,
+          f"p={p_lo:.4f} sev={f_lo['severity']}")
+    f_hi, _ = FP.chi2_test_finding("T-HI", "t", "n", "d", [95, 5], [0.5, 0.5], 0.001)
+    check("p<alpha → FAIL（不受分离影响）",
+          f_hi["verdict"] == "FAIL" and f_hi["severity"] in ("HIGH", "CRITICAL"))
+    f_ok, t_ok = FP.chi2_test_finding("T-OK", "t", "n", "d", [5026, 4974], [0.5, 0.5], 0.001)
+    check("p≥0.1 → INFO", f_ok["verdict"] == "PASS" and f_ok["severity"] == "INFO",
+          f"p={t_ok['p']:.4f}")
+
+    # 2d) 骰宝动画随机消费：每局 3×rndInt(6) + 3×rndInt(2)。
+    # k=2 时 M=65536-65536%2=65536，无拒绝，恰 2B；k=6 时 M=65532，拒绝率 4/65536，
+    # DRBG 流下 100 局消费 ≈ 100×(3×2.0001×2 + 6) ≈ 1200 B。递增合成流不均匀，用 DRBG 验证。
+    qd = FP.ByteFeed(FP.DRBGStream(bytes(range(44)), chunk=256))
+    res_d = FP.sim_dice(qd, 100, 1000.0, 0.001)
+    check("骰宝每局消费 ≈12 B（3×rndInt(6) 结果 + 3×rndInt(2) 动画）",
+          1190 <= qd.consumed <= 1220, f"consumed={qd.consumed}")
+    st_turns = {str(k): v for k, v in res_d["details"]["spin_turns"].items()}
+    check("骰宝圈数直方图只含 3/4 且两侧都有",
+          set(st_turns.keys()) == {"3", "4"}
+          and st_turns["3"] > 20 and st_turns["4"] > 20,
+          str(st_turns))
+
+
     # 3) 7 张牌型评估已知牌型
     sf = [card(r, 0) for r in ("A", "K", "Q", "J", "10")] + [card("2", 1), card("3", 2)]
     wheel = [card(r, 1) for r in ("A", "2", "3", "4", "5")] + [card("7", 2), card("8", 3)]

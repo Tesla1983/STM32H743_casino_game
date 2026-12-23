@@ -1,8 +1,8 @@
 {
   "tool": "fairness_pipeline.py",
-  "tool_version": "1.0",
-  "generated_iso": "2026-12-23T01:25:10",
-  "command": "fairness_pipeline.py --hands 100000 --source h743 --h743-port COM9 --games dice --json reports/fairness_h743_dice_100k.json --md reports/fairness_h743_dice_100k.md",
+  "tool_version": "1.1",
+  "generated_iso": "2026-12-23T10:14:20",
+  "command": "fairness_pipeline.py --hands 100000 --source h743 --games dice --h743-port COM9 --json reports/fairness_h743_dice_100k.json --md reports/fairness_h743_dice_100k.md",
   "config": {
     "hands": 100000,
     "games": [
@@ -23,196 +23,202 @@
       "financial": {
         "hands": 100000,
         "total_wager_units": 100000.0,
-        "total_returned_units": 97836.0,
-        "total_net_units": -2164.0,
-        "rtp": 0.97836,
-        "rtp_pct": 97.836,
+        "total_returned_units": 96784.0,
+        "total_net_units": -3216.0,
+        "rtp": 0.96784,
+        "rtp_pct": 96.784,
+        "rtp_se_method": "per_hand",
         "rtp_ci95_pct": [
-          97.21633872005162,
-          98.45566127994839
+          96.16451418375632,
+          97.40348581624369
         ],
-        "house_edge_pct": 2.1639999999999993,
+        "house_edge_pct": 3.2159999999999966,
         "theory_rtp_pct": 97.22222222222221,
         "theory_house_edge_pct": 2.777777777777779,
-        "rtp_z": 1.9413903746651116,
-        "rtp_p": 0.052210944914912225,
-        "mean_net_per_hand": -0.02164,
-        "variance_net_per_hand": 0.9995317104,
-        "std_net_per_hand": 0.9997658277816861,
+        "rtp_z": -1.3864975323626856,
+        "rtp_p": 0.16559503325480032,
+        "mean_net_per_hand": -0.03216,
+        "variance_net_per_hand": 0.9989657343999999,
+        "std_net_per_hand": 0.9994827334176414,
         "avg_wager_per_hand": 1.0,
         "bankroll_start": 1000.0,
-        "final_equity": -1164.0,
-        "min_equity": -1168.0,
-        "max_drawdown_units": 2174.0,
-        "max_drawdown_pct_of_start": 217.4,
-        "max_drawdown_pct_of_peak": 216.10337972167,
-        "max_drawdown_peak_hand": 670,
-        "max_drawdown_trough_hand": 99198,
-        "max_drawdown_peak_equity": 1006.0,
-        "max_drawdown_trough_equity": -1168.0,
+        "final_equity": -2216.0,
+        "min_equity": -2225.0,
+        "max_drawdown_units": 3232.0,
+        "max_drawdown_pct_of_start": 323.20000000000005,
+        "max_drawdown_pct_of_peak": 320.95332671300895,
+        "max_drawdown_peak_hand": 153,
+        "max_drawdown_trough_hand": 99529,
+        "max_drawdown_peak_equity": 1007.0,
+        "max_drawdown_trough_equity": -2225.0,
         "primary_bet": "big",
         "primary_bet_label": "大 (11..17 非围骰) 1:1"
       },
       "details": {
         "primary_bet": "big",
         "face_counts": {
-          "1": 49650,
-          "2": 50036,
-          "3": 50059,
-          "4": 50040,
-          "5": 49903,
-          "6": 50312
+          "1": 49963,
+          "2": 50321,
+          "3": 49911,
+          "4": 50118,
+          "5": 49568,
+          "6": 50119
         },
+        "spin_turns": {
+          "3": 149916,
+          "4": 150084
+        },
+        "animation_consumption_note": "每局 3×rndInt(6) 结果 + 3×rndInt(2) 动画圈数（与页面一致）",
         "bets": {
           "big": {
-            "rtp_pct": 97.836,
+            "rtp_pct": 96.784,
             "theory_rtp_pct": 97.22222222222221,
-            "house_edge_pct": 2.1639999999999993,
-            "z": 1.9413903746651116,
-            "p": 0.052210944914912225,
+            "house_edge_pct": 3.2159999999999966,
+            "z": -1.3864975323626856,
+            "p": 0.16559503325480032,
             "verdict": "PASS",
             "severity": "INFO",
-            "std_net": 0.9997658277816861
+            "std_net": 0.9994827334176414
           },
           "small": {
-            "rtp_pct": 96.80199999999999,
+            "rtp_pct": 97.478,
             "theory_rtp_pct": 97.22222222222221,
-            "house_edge_pct": 3.198000000000001,
-            "z": -1.3295393930886774,
-            "p": 0.18367007829241486,
+            "house_edge_pct": 2.522000000000002,
+            "z": 0.809097706213766,
+            "p": 0.418458947564221,
             "verdict": "PASS",
             "severity": "INFO",
-            "std_net": 0.9994885089884726
+            "std_net": 0.9996819252142153
           },
           "odd": {
-            "rtp_pct": 97.31400000000001,
+            "rtp_pct": 96.976,
             "theory_rtp_pct": 97.22222222222221,
-            "house_edge_pct": 2.6859999999999995,
-            "z": 0.29033156651114855,
-            "p": 0.7715625917583397,
+            "house_edge_pct": 3.0240000000000045,
+            "z": -0.7789792859977503,
+            "p": 0.43599191682678407,
             "verdict": "PASS",
             "severity": "INFO",
-            "std_net": 0.9996392051135249
+            "std_net": 0.9995426666230912
           },
           "even": {
-            "rtp_pct": 97.324,
+            "rtp_pct": 97.286,
             "theory_rtp_pct": 97.22222222222221,
-            "house_edge_pct": 2.6760000000000006,
-            "z": 0.3219648927569187,
-            "p": 0.7474792910182186,
+            "house_edge_pct": 2.7140000000000053,
+            "z": 0.20175736074785394,
+            "p": 0.840106417171235,
             "verdict": "PASS",
             "severity": "INFO",
-            "std_net": 0.9996418870775674
+            "std_net": 0.9996316423563232
           },
           "triple": {
-            "rtp_pct": 83.111,
+            "rtp_pct": 88.93900000000001,
             "theory_rtp_pct": 86.11111111111111,
-            "house_edge_pct": 16.889,
-            "z": -1.894647493844321,
-            "p": 0.05813911820838423,
+            "house_edge_pct": 11.060999999999998,
+            "z": 1.7280505539271604,
+            "p": 0.08397916125611908,
             "verdict": "PASS",
-            "severity": "INFO",
-            "std_net": 5.007361198066303
+            "severity": "LOW",
+            "std_net": 5.174946900973961
           },
           "sum4": {
-            "rtp_pct": 70.941,
+            "rtp_pct": 71.247,
             "theory_rtp_pct": 70.83333333333334,
-            "house_edge_pct": 29.059,
-            "z": 0.05700188914487715,
-            "p": 0.954543690269972,
+            "house_edge_pct": 28.752999999999997,
+            "z": 0.2185430920269032,
+            "p": 0.8270059870425142,
             "verdict": "PASS",
             "severity": "INFO",
-            "std_net": 5.972993173602327
+            "std_net": 5.985679284684404
           },
           "sum17": {
-            "rtp_pct": 69.15599999999999,
+            "rtp_pct": 72.114,
             "theory_rtp_pct": 70.83333333333334,
-            "house_edge_pct": 30.844000000000005,
-            "z": -0.899257398493779,
-            "p": 0.3685155733624362,
+            "house_edge_pct": 27.886,
+            "z": 0.6725639761919028,
+            "p": 0.5012247262041842,
             "verdict": "PASS",
             "severity": "INFO",
-            "std_net": 5.898415445388702
+            "std_net": 6.021469679438733
           },
           "sum5": {
-            "rtp_pct": 84.072,
+            "rtp_pct": 86.273,
             "theory_rtp_pct": 86.11111111111111,
-            "house_edge_pct": 15.927999999999997,
-            "z": -1.2805741091802876,
-            "p": 0.20034329884189753,
+            "house_edge_pct": 13.727,
+            "z": 0.10039859558278634,
+            "p": 0.9200278846969573,
             "verdict": "PASS",
             "severity": "INFO",
-            "std_net": 5.0354254916143875
+            "std_net": 5.099051573292821
           },
           "sum16": {
-            "rtp_pct": 87.823,
+            "rtp_pct": 86.955,
             "theory_rtp_pct": 86.11111111111111,
-            "house_edge_pct": 12.177000000000005,
-            "z": 1.0525220305718503,
-            "p": 0.2925601083577791,
+            "house_edge_pct": 13.044999999999995,
+            "z": 0.5213569653157097,
+            "p": 0.6021181244835252,
             "verdict": "PASS",
             "severity": "INFO",
-            "std_net": 5.143329861782151
+            "std_net": 5.1185869922762866
           },
           "f1": {
-            "rtp_pct": 91.662,
+            "rtp_pct": 92.025,
             "theory_rtp_pct": 92.12962962962963,
-            "house_edge_pct": 8.338000000000001,
-            "z": -1.3334162616364273,
-            "p": 0.1823952388012308,
+            "house_edge_pct": 7.974999999999999,
+            "z": -0.2971102194596251,
+            "p": 0.7663823624749118,
             "verdict": "PASS",
             "severity": "INFO",
-            "std_net": 1.1090120718910141
+            "std_net": 1.1136201944559017
           },
           "f2": {
-            "rtp_pct": 92.19500000000001,
+            "rtp_pct": 92.622,
             "theory_rtp_pct": 92.12962962962963,
-            "house_edge_pct": 7.804999999999995,
-            "z": 0.18566946137667661,
-            "p": 0.8527039781565343,
+            "house_edge_pct": 7.377999999999996,
+            "z": 1.3954405255330786,
+            "p": 0.16288303783188296,
             "verdict": "PASS",
             "severity": "INFO",
-            "std_net": 1.1133724433000844
+            "std_net": 1.115785154767709
           },
           "f3": {
-            "rtp_pct": 92.243,
+            "rtp_pct": 91.994,
             "theory_rtp_pct": 92.12962962962963,
-            "house_edge_pct": 7.757000000000003,
-            "z": 0.32195633279222996,
-            "p": 0.747485775911713,
+            "house_edge_pct": 8.006000000000002,
+            "z": -0.3855183516140288,
+            "p": 0.6998534126226972,
             "verdict": "PASS",
             "severity": "INFO",
-            "std_net": 1.1135317216406544
+            "std_net": 1.112524335194516
           },
           "f4": {
-            "rtp_pct": 92.191,
+            "rtp_pct": 92.33200000000001,
             "theory_rtp_pct": 92.12962962962963,
-            "house_edge_pct": 7.808999999999999,
-            "z": 0.17428211171252894,
-            "p": 0.8616437568853171,
+            "house_edge_pct": 7.6679999999999975,
+            "z": 0.5744477150217707,
+            "p": 0.5656648720963824,
             "verdict": "PASS",
             "severity": "INFO",
-            "std_net": 1.113540278526107
+            "std_net": 1.1140288046545295
           },
           "f5": {
-            "rtp_pct": 91.927,
+            "rtp_pct": 91.416,
             "theory_rtp_pct": 92.12962962962963,
-            "house_edge_pct": 8.072999999999997,
-            "z": -0.5758958043031643,
-            "p": 0.5646856117463894,
+            "house_edge_pct": 8.584000000000003,
+            "z": -2.0317303491647007,
+            "p": 0.042180961730207064,
             "verdict": "PASS",
-            "severity": "INFO",
-            "std_net": 1.112651188423398
+            "severity": "LOW",
+            "std_net": 1.1107256611783127
           },
           "f6": {
-            "rtp_pct": 92.64099999999999,
+            "rtp_pct": 92.291,
             "theory_rtp_pct": 92.12962962962963,
-            "house_edge_pct": 7.359000000000004,
-            "z": 1.4502456327450006,
-            "p": 0.14699003399126911,
+            "house_edge_pct": 7.709,
+            "z": 0.45789799774086093,
+            "p": 0.6470257254628782,
             "verdict": "PASS",
             "severity": "INFO",
-            "std_net": 1.11504910739393
+            "std_net": 1.1144357908376776
           }
         }
       },
@@ -220,8 +226,8 @@
         "dice_face": {
           "n": 300000,
           "df": 5,
-          "chi2": 4.7126,
-          "p": 0.4529801538809645,
+          "chi2": 6.5408,
+          "p": 0.2561881126359503,
           "categories": [
             "1",
             "2",
@@ -231,12 +237,12 @@
             "6"
           ],
           "observed": [
-            49650,
-            50036,
-            50059,
-            50040,
-            49903,
-            50312
+            49963,
+            50321,
+            49911,
+            50118,
+            49568,
+            50119
           ],
           "expected": [
             50000.0,
@@ -258,8 +264,8 @@
         "sum": {
           "n": 100000,
           "df": 15,
-          "chi2": 28.32718285714282,
-          "p": 0.01964693994592541,
+          "chi2": 12.485317028571444,
+          "p": 0.6427244508578234,
           "categories": [
             "3",
             "4",
@@ -279,22 +285,22 @@
             "18"
           ],
           "observed": [
-            386,
-            1391,
-            2712,
-            4612,
-            6932,
-            9609,
-            11708,
-            12392,
-            12562,
-            11706,
-            9788,
-            7058,
-            4492,
-            2833,
-            1356,
-            463
+            474,
+            1397,
+            2783,
+            4720,
+            6882,
+            9902,
+            11607,
+            12403,
+            12472,
+            11400,
+            9608,
+            6998,
+            4660,
+            2805,
+            1414,
+            475
           ],
           "expected": [
             462.963,
@@ -340,12 +346,12 @@
           "category": "RTP一致性",
           "name": "骰宝 big 注位 RTP vs 理论",
           "description": "各注位长期实证返还率与 216 种等概率理论 RTP 的 z 检验。",
-          "statistic": "RTP=97.836%",
-          "metric": "z=+1.941",
+          "statistic": "RTP=96.784%",
+          "metric": "z=-1.386",
           "threshold": "p≥0.001 合格",
           "verdict": "PASS",
           "severity": "INFO",
-          "detail": "n=100000，RTP=97.8360%（理论 97.2222%），std=1.000，z=+1.941，p=5.221e-02",
+          "detail": "n=100000，RTP=96.7840%（理论 97.2222%），std=0.999，z=-1.386，p=1.656e-01",
           "recommendation": ""
         },
         {
@@ -353,12 +359,12 @@
           "category": "RTP一致性",
           "name": "骰宝 small 注位 RTP vs 理论",
           "description": "各注位长期实证返还率与 216 种等概率理论 RTP 的 z 检验。",
-          "statistic": "RTP=96.802%",
-          "metric": "z=-1.330",
+          "statistic": "RTP=97.478%",
+          "metric": "z=+0.809",
           "threshold": "p≥0.001 合格",
           "verdict": "PASS",
           "severity": "INFO",
-          "detail": "n=100000，RTP=96.8020%（理论 97.2222%），std=0.999，z=-1.330，p=1.837e-01",
+          "detail": "n=100000，RTP=97.4780%（理论 97.2222%），std=1.000，z=+0.809，p=4.185e-01",
           "recommendation": ""
         },
         {
@@ -366,12 +372,12 @@
           "category": "RTP一致性",
           "name": "骰宝 odd 注位 RTP vs 理论",
           "description": "各注位长期实证返还率与 216 种等概率理论 RTP 的 z 检验。",
-          "statistic": "RTP=97.314%",
-          "metric": "z=+0.290",
+          "statistic": "RTP=96.976%",
+          "metric": "z=-0.779",
           "threshold": "p≥0.001 合格",
           "verdict": "PASS",
           "severity": "INFO",
-          "detail": "n=100000，RTP=97.3140%（理论 97.2222%），std=1.000，z=+0.290，p=7.716e-01",
+          "detail": "n=100000，RTP=96.9760%（理论 97.2222%），std=1.000，z=-0.779，p=4.360e-01",
           "recommendation": ""
         },
         {
@@ -379,12 +385,12 @@
           "category": "RTP一致性",
           "name": "骰宝 even 注位 RTP vs 理论",
           "description": "各注位长期实证返还率与 216 种等概率理论 RTP 的 z 检验。",
-          "statistic": "RTP=97.324%",
-          "metric": "z=+0.322",
+          "statistic": "RTP=97.286%",
+          "metric": "z=+0.202",
           "threshold": "p≥0.001 合格",
           "verdict": "PASS",
           "severity": "INFO",
-          "detail": "n=100000，RTP=97.3240%（理论 97.2222%），std=1.000，z=+0.322，p=7.475e-01",
+          "detail": "n=100000，RTP=97.2860%（理论 97.2222%），std=1.000，z=+0.202，p=8.401e-01",
           "recommendation": ""
         },
         {
@@ -392,12 +398,12 @@
           "category": "RTP一致性",
           "name": "骰宝 triple 注位 RTP vs 理论",
           "description": "各注位长期实证返还率与 216 种等概率理论 RTP 的 z 检验。",
-          "statistic": "RTP=83.111%",
-          "metric": "z=-1.895",
+          "statistic": "RTP=88.939%",
+          "metric": "z=+1.728",
           "threshold": "p≥0.001 合格",
           "verdict": "PASS",
-          "severity": "INFO",
-          "detail": "n=100000，RTP=83.1110%（理论 86.1111%），std=5.007，z=-1.895，p=5.814e-02",
+          "severity": "LOW",
+          "detail": "n=100000，RTP=88.9390%（理论 86.1111%），std=5.175，z=+1.728，p=8.398e-02",
           "recommendation": ""
         },
         {
@@ -405,12 +411,12 @@
           "category": "RTP一致性",
           "name": "骰宝 sum4 注位 RTP vs 理论",
           "description": "各注位长期实证返还率与 216 种等概率理论 RTP 的 z 检验。",
-          "statistic": "RTP=70.941%",
-          "metric": "z=+0.057",
+          "statistic": "RTP=71.247%",
+          "metric": "z=+0.219",
           "threshold": "p≥0.001 合格",
           "verdict": "PASS",
           "severity": "INFO",
-          "detail": "n=100000，RTP=70.9410%（理论 70.8333%），std=5.973，z=+0.057，p=9.545e-01",
+          "detail": "n=100000，RTP=71.2470%（理论 70.8333%），std=5.986，z=+0.219，p=8.270e-01",
           "recommendation": ""
         },
         {
@@ -418,12 +424,12 @@
           "category": "RTP一致性",
           "name": "骰宝 sum17 注位 RTP vs 理论",
           "description": "各注位长期实证返还率与 216 种等概率理论 RTP 的 z 检验。",
-          "statistic": "RTP=69.156%",
-          "metric": "z=-0.899",
+          "statistic": "RTP=72.114%",
+          "metric": "z=+0.673",
           "threshold": "p≥0.001 合格",
           "verdict": "PASS",
           "severity": "INFO",
-          "detail": "n=100000，RTP=69.1560%（理论 70.8333%），std=5.898，z=-0.899，p=3.685e-01",
+          "detail": "n=100000，RTP=72.1140%（理论 70.8333%），std=6.021，z=+0.673，p=5.012e-01",
           "recommendation": ""
         },
         {
@@ -431,12 +437,12 @@
           "category": "RTP一致性",
           "name": "骰宝 sum5 注位 RTP vs 理论",
           "description": "各注位长期实证返还率与 216 种等概率理论 RTP 的 z 检验。",
-          "statistic": "RTP=84.072%",
-          "metric": "z=-1.281",
+          "statistic": "RTP=86.273%",
+          "metric": "z=+0.100",
           "threshold": "p≥0.001 合格",
           "verdict": "PASS",
           "severity": "INFO",
-          "detail": "n=100000，RTP=84.0720%（理论 86.1111%），std=5.035，z=-1.281，p=2.003e-01",
+          "detail": "n=100000，RTP=86.2730%（理论 86.1111%），std=5.099，z=+0.100，p=9.200e-01",
           "recommendation": ""
         },
         {
@@ -444,12 +450,12 @@
           "category": "RTP一致性",
           "name": "骰宝 sum16 注位 RTP vs 理论",
           "description": "各注位长期实证返还率与 216 种等概率理论 RTP 的 z 检验。",
-          "statistic": "RTP=87.823%",
-          "metric": "z=+1.053",
+          "statistic": "RTP=86.955%",
+          "metric": "z=+0.521",
           "threshold": "p≥0.001 合格",
           "verdict": "PASS",
           "severity": "INFO",
-          "detail": "n=100000，RTP=87.8230%（理论 86.1111%），std=5.143，z=+1.053，p=2.926e-01",
+          "detail": "n=100000，RTP=86.9550%（理论 86.1111%），std=5.119，z=+0.521，p=6.021e-01",
           "recommendation": ""
         },
         {
@@ -457,12 +463,12 @@
           "category": "RTP一致性",
           "name": "骰宝 f1 注位 RTP vs 理论",
           "description": "各注位长期实证返还率与 216 种等概率理论 RTP 的 z 检验。",
-          "statistic": "RTP=91.662%",
-          "metric": "z=-1.333",
+          "statistic": "RTP=92.025%",
+          "metric": "z=-0.297",
           "threshold": "p≥0.001 合格",
           "verdict": "PASS",
           "severity": "INFO",
-          "detail": "n=100000，RTP=91.6620%（理论 92.1296%），std=1.109，z=-1.333，p=1.824e-01",
+          "detail": "n=100000，RTP=92.0250%（理论 92.1296%），std=1.114，z=-0.297，p=7.664e-01",
           "recommendation": ""
         },
         {
@@ -470,12 +476,12 @@
           "category": "RTP一致性",
           "name": "骰宝 f2 注位 RTP vs 理论",
           "description": "各注位长期实证返还率与 216 种等概率理论 RTP 的 z 检验。",
-          "statistic": "RTP=92.195%",
-          "metric": "z=+0.186",
+          "statistic": "RTP=92.622%",
+          "metric": "z=+1.395",
           "threshold": "p≥0.001 合格",
           "verdict": "PASS",
           "severity": "INFO",
-          "detail": "n=100000，RTP=92.1950%（理论 92.1296%），std=1.113，z=+0.186，p=8.527e-01",
+          "detail": "n=100000，RTP=92.6220%（理论 92.1296%），std=1.116，z=+1.395，p=1.629e-01",
           "recommendation": ""
         },
         {
@@ -483,12 +489,12 @@
           "category": "RTP一致性",
           "name": "骰宝 f3 注位 RTP vs 理论",
           "description": "各注位长期实证返还率与 216 种等概率理论 RTP 的 z 检验。",
-          "statistic": "RTP=92.243%",
-          "metric": "z=+0.322",
+          "statistic": "RTP=91.994%",
+          "metric": "z=-0.386",
           "threshold": "p≥0.001 合格",
           "verdict": "PASS",
           "severity": "INFO",
-          "detail": "n=100000，RTP=92.2430%（理论 92.1296%），std=1.114，z=+0.322，p=7.475e-01",
+          "detail": "n=100000，RTP=91.9940%（理论 92.1296%），std=1.113，z=-0.386，p=6.999e-01",
           "recommendation": ""
         },
         {
@@ -496,12 +502,12 @@
           "category": "RTP一致性",
           "name": "骰宝 f4 注位 RTP vs 理论",
           "description": "各注位长期实证返还率与 216 种等概率理论 RTP 的 z 检验。",
-          "statistic": "RTP=92.191%",
-          "metric": "z=+0.174",
+          "statistic": "RTP=92.332%",
+          "metric": "z=+0.574",
           "threshold": "p≥0.001 合格",
           "verdict": "PASS",
           "severity": "INFO",
-          "detail": "n=100000，RTP=92.1910%（理论 92.1296%），std=1.114，z=+0.174，p=8.616e-01",
+          "detail": "n=100000，RTP=92.3320%（理论 92.1296%），std=1.114，z=+0.574，p=5.657e-01",
           "recommendation": ""
         },
         {
@@ -509,12 +515,12 @@
           "category": "RTP一致性",
           "name": "骰宝 f5 注位 RTP vs 理论",
           "description": "各注位长期实证返还率与 216 种等概率理论 RTP 的 z 检验。",
-          "statistic": "RTP=91.927%",
-          "metric": "z=-0.576",
+          "statistic": "RTP=91.416%",
+          "metric": "z=-2.032",
           "threshold": "p≥0.001 合格",
           "verdict": "PASS",
-          "severity": "INFO",
-          "detail": "n=100000，RTP=91.9270%（理论 92.1296%），std=1.113，z=-0.576，p=5.647e-01",
+          "severity": "LOW",
+          "detail": "n=100000，RTP=91.4160%（理论 92.1296%），std=1.111，z=-2.032，p=4.218e-02",
           "recommendation": ""
         },
         {
@@ -522,12 +528,12 @@
           "category": "RTP一致性",
           "name": "骰宝 f6 注位 RTP vs 理论",
           "description": "各注位长期实证返还率与 216 种等概率理论 RTP 的 z 检验。",
-          "statistic": "RTP=92.641%",
-          "metric": "z=+1.450",
+          "statistic": "RTP=92.291%",
+          "metric": "z=+0.458",
           "threshold": "p≥0.001 合格",
           "verdict": "PASS",
           "severity": "INFO",
-          "detail": "n=100000，RTP=92.6410%（理论 92.1296%），std=1.115，z=+1.450，p=1.470e-01",
+          "detail": "n=100000，RTP=92.2910%（理论 92.1296%），std=1.114，z=+0.458，p=6.470e-01",
           "recommendation": ""
         },
         {
@@ -535,12 +541,12 @@
           "category": "随机映射",
           "name": "骰宝三骰点数分布均匀性",
           "description": "统计 3×N 颗骰子的 1..6 面频数是否均匀（每面 1/6）。",
-          "statistic": "χ²=4.71",
-          "metric": "p=4.530e-01",
+          "statistic": "χ²=6.54",
+          "metric": "p=2.562e-01",
           "threshold": "p≥0.001 合格",
           "verdict": "PASS",
           "severity": "INFO",
-          "detail": "n=300000，df=5，χ²=4.713，p=4.530e-01；1=49650，2=50036，3=50059，4=50040，5=49903，6=50312",
+          "detail": "n=300000，df=5，χ²=6.541，p=2.562e-01；1=49963，2=50321，3=49911，4=50118，5=49568，6=50119",
           "recommendation": ""
         },
         {
@@ -548,12 +554,12 @@
           "category": "随机映射",
           "name": "骰宝三骰和分布 vs 理论三角分布",
           "description": "统计三骰和值 3..18 的频数 vs 216 种等概率的理论三角分布（卡方）。",
-          "statistic": "χ²=28.33",
-          "metric": "p=1.965e-02",
+          "statistic": "χ²=12.49",
+          "metric": "p=6.427e-01",
           "threshold": "p≥0.001 合格",
           "verdict": "PASS",
           "severity": "INFO",
-          "detail": "n=100000，df=15，χ²=28.327，p=1.965e-02；3=386，4=1391，5=2712，6=4612，7=6932，8=9609，9=11708，10=12392，11=12562，12=11706，13=9788，14=7058，15=4492，16=2833，17=1356，18=463",
+          "detail": "n=100000，df=15，χ²=12.485，p=6.427e-01；3=474，4=1397，5=2783，6=4720，7=6882，8=9902，9=11607，10=12403，11=12472，12=11400，13=9608，14=6998，15=4660，16=2805，17=1414，18=475",
           "recommendation": ""
         },
         {
@@ -561,12 +567,12 @@
           "category": "序列独立性",
           "name": "骰宝和值 Shannon 熵（对照理论分布）",
           "description": "结果取值的 Shannon 熵；对照理论分布熵，越接近越符合理论随机。",
-          "statistic": "H=3.5930/3.599",
-          "metric": "缺陷=0.0063",
+          "statistic": "H=3.6038/3.599",
+          "metric": "缺陷=0.0000",
           "threshold": "缺陷≤0.01 合格",
           "verdict": "PASS",
           "severity": "INFO",
-          "detail": "理论分布 16 档，Shannon=3.5930（理论 3.599）",
+          "detail": "理论分布 16 档，Shannon=3.6038（理论 3.599）",
           "recommendation": ""
         },
         {
@@ -574,12 +580,12 @@
           "category": "序列独立性",
           "name": "骰宝和值序列 lag-1 自相关",
           "description": "检验相邻两次结果是否存在线性相关（例如'上次中奖→下次必不中'的暗箱调整）。",
-          "statistic": "r=-0.0033",
-          "metric": "p=2.995e-01",
+          "statistic": "r=+0.0018",
+          "metric": "p=5.599e-01",
           "threshold": "p≥0.001 合格",
           "verdict": "PASS",
           "severity": "INFO",
-          "detail": "n=100000，lag-1 皮尔逊自相关 r=-0.0033，z=-1.037",
+          "detail": "n=100000，lag-1 皮尔逊自相关 r=+0.0018，z=+0.583",
           "recommendation": ""
         },
         {
@@ -587,24 +593,24 @@
           "category": "序列独立性",
           "name": "骰宝和值高低游程检验（理论中位点 10.5）",
           "description": "以理论中位点为界把结果转成高/低序列，做游程检验，捕捉'成段中奖/成段不中'的异常聚集（骰宝和值取对称中位点 10.5；其余按取值区间中点）。",
-          "statistic": "z=1.258",
-          "metric": "p=2.083e-01",
+          "statistic": "z=0.606",
+          "metric": "p=5.447e-01",
           "threshold": "|z|<2 合格",
           "verdict": "PASS",
           "severity": "INFO",
-          "detail": "中位点=10.5，高侧>中位点，pi=0.503，游程数=50280，期望≈49999",
+          "detail": "中位点=10.5，高侧>中位点，pi=0.498，游程数=49864，期望≈49999",
           "recommendation": ""
         }
       ],
       "hands": 100000,
-      "elapsed_s": 54.839,
+      "elapsed_s": 108.694,
       "source": {
         "mode": "shared_sequential",
         "offset_start_bytes": 0,
-        "bytes_consumed": 600030,
-        "bytes_fetched": 602112,
-        "requests": 147,
-        "offset_end_bytes": 602112
+        "bytes_consumed": 1200022,
+        "bytes_fetched": 1200128,
+        "requests": 293,
+        "offset_end_bytes": 1200128
       },
       "verdict": "PASS"
     }
@@ -616,21 +622,21 @@
         "hands": 100000,
         "findings": 20,
         "fails": [],
-        "max_severity": "INFO",
+        "max_severity": "LOW",
         "verdict": "PASS",
-        "rtp_pct": 97.836,
+        "rtp_pct": 96.784,
         "rtp_ci95_pct": [
-          97.21633872005162,
-          98.45566127994839
+          96.16451418375632,
+          97.40348581624369
         ],
         "theory_rtp_pct": 97.22222222222221,
-        "house_edge_pct": 2.1639999999999993,
-        "rtp_z": 1.9413903746651116,
-        "rtp_p": 0.052210944914912225,
-        "variance_net_per_hand": 0.9995317104,
-        "std_net_per_hand": 0.9997658277816861,
-        "max_drawdown_units": 2174.0,
-        "max_drawdown_pct_of_start": 217.4
+        "house_edge_pct": 3.2159999999999966,
+        "rtp_z": -1.3864975323626856,
+        "rtp_p": 0.16559503325480032,
+        "variance_net_per_hand": 0.9989657343999999,
+        "std_net_per_hand": 0.9994827334176414,
+        "max_drawdown_units": 3232.0,
+        "max_drawdown_pct_of_start": 323.20000000000005
       }
     },
     "findings_total": 20,
@@ -640,8 +646,8 @@
       "WARN": 0
     },
     "severity_counts": {
-      "INFO": 20,
-      "LOW": 0,
+      "INFO": 18,
+      "LOW": 2,
       "MEDIUM": 0,
       "HIGH": 0,
       "CRITICAL": 0
@@ -649,8 +655,8 @@
     "failed": [],
     "verdict": "PASS"
   },
-  "h743_bytes_fetched": 602112,
-  "h743_requests": 147,
-  "elapsed_s": 54.861,
-  "finished_iso": "2026-12-23T01:26:05"
+  "h743_bytes_fetched": 1200128,
+  "h743_requests": 293,
+  "elapsed_s": 108.715,
+  "finished_iso": "2026-12-23T10:16:09"
 }
