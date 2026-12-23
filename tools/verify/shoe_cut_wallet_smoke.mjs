@@ -18,7 +18,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 /* 确定性随机桥（离线快照模式；/rnd 返回可复现字节，绝不调用 Math.random） */
 let rndFail = false;
-let bridgeState = { seed: 0x9e3779b9, requests: 0 };
+let bridgeState = { seed: 0x9e3779b9, requests: 0, failedRequests: 0 };
 function nextBytes(n) {
   const out = Buffer.alloc(n);
   for (let i = 0; i < n; i++) {
@@ -46,7 +46,7 @@ function startBridge() {
       }
       const m = /^\/rnd\?n=(\d+)/.exec(req.url || "");
       if (m) {
-        if (rndFail) { res.writeHead(503, CORS); res.end("unavailable"); return; }
+        if (rndFail) { bridgeState.failedRequests++; res.writeHead(503, CORS); res.end("unavailable"); return; }
         const n = Math.max(1, Math.min(4096, parseInt(m[1], 10) || 0));
         bridgeState.requests++;
         res.writeHead(200, { "Content-Type": "application/octet-stream", ...CORS });
@@ -128,7 +128,12 @@ try {
   /* 注入受控牌靴 + 权威钱包余额；清掉进行中手局快照，重载后页面从该余牌数开始 */
   async function prepare(file, game, roundGame, shoeKey, handKey, shoeLen, balance) {
     await send("Page.navigate", { url: `${BASE}/${file}` });
-    await sleep(1800);
+    /* 等 core 脚本装载完成，避免慢机上固定 sleep 后 CasinoCore 尚未就绪 */
+    for (let i = 0; i < 80; i++) {
+      const ready = await evalJs(`location.pathname === ${JSON.stringify("/" + file)} && document.readyState === "complete" && typeof CasinoCore !== "undefined" && !!CasinoCore.IdbStore && !!CasinoCore.RoundStore`);
+      if (ready === true) break;
+      await sleep(100);
+    }
     const seed = await evalJs(`(async function(){
       var RANKS=["A","2","3","4","5","6","7","8","9","10","J","Q","K"];
       var SUITS=["S","H","D","C"];
@@ -160,7 +165,12 @@ try {
       return 1;
     })()`);
     await evalJs(`location.reload(); 1`);
-    await sleep(2000);
+    for (let i = 0; i < 80; i++) {
+      const ready = await evalJs(`document.readyState === "complete" && typeof CasinoCore !== "undefined" && !!CasinoCore.IdbStore`);
+      if (ready === true) break;
+      await sleep(100);
+    }
+    await sleep(400);
     return await evalJs(`(async function(){
       var s = await CasinoCore.IdbStore.open();
       var snap = await s.snapshot();
@@ -172,37 +182,49 @@ try {
     })()`);
   }
 
-  async function placeAndDeal(game, startCredits) {
+  async function placeAndDeal(game) {
     if (game === "bj") {
       await evalJs(`(function(){
         document.querySelector('#chipTray .chip[data-idx="2"]').click();   // 100 筹码
         document.querySelector('.bspot.main').click();
         return 1;
       })()`);
+      /* 21 点：placeBet() 在发牌前就调用 wallet.bet(d)，等 BET 落账再点发牌 */
+      const t0 = Date.now();
+      while (Date.now() - t0 < 8000) {
+        const ok = await evalJs(`(async function(){
+          var s = await CasinoCore.IdbStore.open();
+          var log = await s.recentLog(10);
+          return log.some(function(x){ return x && x.type === "BET" && x.amount === 100; });
+        })()`);
+        if (ok) break;
+        await sleep(80);
+      }
     } else {
+      /* 百家乐：addBet() 是同步下注界面状态，doDeal() 内先检查余牌/洗牌、
+         再调用 wallet.bet(total)——发牌前不可能有 BET 记录，等下注圈金额到位即可 */
       await evalJs(`(function(){
-        document.querySelector('#chipTray button[data-idx="2"], #chipTray button:nth-child(3)').click();
+        document.querySelector('#chipTray .chip[data-idx="2"]').click();
         document.querySelector('.bspot[data-spot="b"]').click();            // 庄注
         return 1;
       })()`);
-    }
-    /* wallet.bet 是异步 IDB 事务：必须等 PENDING 下注落账再点发牌，
-       否则同一 tick 内发牌读到的 bet.main 仍为 0，静默跳过并留下悬空流水 */
-    const t0 = Date.now();
-    while (Date.now() - t0 < 8000) {
-      const ok = await evalJs(`(async function(){
-        var s = await CasinoCore.IdbStore.open();
-        var log = await s.recentLog(10);
-        return log.some(function(x){ return x && x.type === "BET" && x.amount === 100; });
-      })()`);
-      if (ok) break;
-      await sleep(80);
+      const t0 = Date.now();
+      while (Date.now() - t0 < 8000) {
+        const ok = await evalJs(`(function(){
+          var el = document.querySelector('.bspot[data-spot="b"]');
+          var amt = el && el.querySelector('.bs-amt');
+          return !!el && el.classList.contains('hot') && !!amt && amt.textContent === '100';
+        })()`);
+        if (ok) break;
+        await sleep(80);
+      }
     }
     await evalJs(`document.getElementById('dealBtn').click(); 1`);
   }
 
-  /* 等手局收口：BJ 玩家回合自动点停牌；轮询直到发牌键恢复且无 PENDING 流水 */
-  async function settle(game, timeoutMs = 20000) {
+  /* 等手局收口：BJ 玩家回合自动点停牌；
+     expect="settled"/"refunded" 等下注落账并结算；"cancelled" 等 503 已发生且发牌未扣注 */
+  async function settle(game, expect = "settled", minFailed = 0, timeoutMs = 20000) {
     const t0 = Date.now();
     let started = false, stood = false;
     while (Date.now() - t0 < timeoutMs) {
@@ -215,12 +237,19 @@ try {
                  standDisabled: document.getElementById('actStand') ? document.getElementById('actStand').disabled : true,
                  bets: bets.length,
                  pending: pend.length,
+                 settled: bets.filter(function(x){ return x.status === "SETTLED"; }).length,
+                 refunded: bets.filter(function(x){ return x.status === "REFUNDED"; }).length,
                  credits: snap.credits };
       })()`);
       if (st.dealDisabled || st.bets > 0) started = true;
-      if (started && !st.dealDisabled && st.standDisabled && st.bets > 0 && st.pending === 0) return st;
+      if (expect === "cancelled") {
+        /* 503 计数由桥侧真实累计，证明洗牌确实拿不到熵、而非发牌未执行 */
+        if (bridgeState.failedRequests > minFailed && !st.dealDisabled && st.bets === 0) return st;
+      } else if (started && !st.dealDisabled && st.standDisabled && st.bets > 0 && st.pending === 0) {
+        return st;
+      }
       /* 玩家回合 dealBtn 恒禁用，只看 actStand 是否启用 */
-      if (game === "bj" && !st.standDisabled && !stood) {
+      if (expect !== "cancelled" && game === "bj" && !st.standDisabled && !stood) {
         stood = true;
         await evalJs(`document.getElementById('actStand').click(); 1`);
       }
@@ -233,14 +262,27 @@ try {
     return await evalJs(`(async function(){
       var s = await CasinoCore.IdbStore.open();
       var snap = await s.snapshot();
-      var pend = (snap.txns || []).filter(function(x){ return x && x.type === "BET" && x.status === "PENDING"; });
-      var chainOk = (snap.log || []).every(function(x){
-        if (!x || typeof x.before !== "number" || typeof x.after !== "number") return true;
-        return x.type === "BET" ? (+x.after === +x.before - +x.amount) : (+x.after === +x.before + +x.amount);
-      });
+      var bets = (snap.txns || []).filter(function(x){ return x && x.type === "BET"; });
+      var pend = bets.filter(function(x){ return x.status === "PENDING"; });
+      /* 账本守恒：逐行差额 + 相邻流水 before===上一条 after + 终余额===最后一条 after */
+      var log = snap.log || [];
+      var chainOk = true, prevAfter = null;
+      for (var i = 0; i < log.length; i++){
+        var x = log[i];
+        if (!x || typeof x.before !== "number" || typeof x.after !== "number") continue;
+        var rowOk = x.type === "BET"
+          ? (+x.after === +x.before - +x.amount)
+          : (+x.after === +x.before + +x.amount);
+        if (!rowOk || (prevAfter !== null && +x.before !== prevAfter)) chainOk = false;
+        prevAfter = +x.after;
+      }
+      var balanceOk = (prevAfter === null) || (snap.credits === prevAfter);
       return { shoe: JSON.parse(localStorage.getItem(${JSON.stringify(shoeKey)}) || "{}").cards.length,
                credits: snap.credits,
-               pending: pend.length, chainOk: chainOk };
+               pending: pend.length,
+               settled: bets.filter(function(x){ return x.status === "SETTLED"; }).length,
+               refunded: bets.filter(function(x){ return x.status === "REFUNDED"; }).length,
+               chainOk: chainOk, balanceOk: balanceOk };
     })()`);
   }
 
@@ -250,13 +292,15 @@ try {
     t(`BJ 初始余牌=${len} 与 HUD 一致`, pre.shoe === len && pre.hud === String(len),
       JSON.stringify({ shoe: pre.shoe, hud: pre.hud, credits: pre.credits }));
     await placeAndDeal("bj");
-    const st = await settle("bj");
+    const st = await settle("bj", "settled");
     const post = await snapshot("bj_shoe");
     const reshuffled = post.shoe > 100;   // 洗牌后 312−发牌数 ≈ 308；不洗牌则 ≤75
+    /* 平局时余额可回到 10000：以已结算注数（settled）+ 账本守恒证明结算发生 */
     t(`BJ 余牌=${len} ${wantShuffle ? "触发换靴" : "沿用原靴"}（钱包正常结算）`,
-      !!st && reshuffled === wantShuffle && post.pending === 0 && post.chainOk
-      && post.credits !== 10000,
-      JSON.stringify({ before: pre.credits, after: post.credits, shoe: post.shoe, pending: post.pending }));
+      !!st && reshuffled === wantShuffle && post.pending === 0 && post.settled >= 1
+      && post.chainOk && post.balanceOk,
+      JSON.stringify({ before: pre.credits, after: post.credits, shoe: post.shoe,
+        pending: post.pending, settled: post.settled, chainOk: post.chainOk, balanceOk: post.balanceOk }));
   }
 
   /* ---------- 百家乐：CUT_CARD=26（存档偶数约束，取 24/26） ---------- */
@@ -265,38 +309,47 @@ try {
     t(`BAC 初始余牌=${len} 与 HUD 一致`, pre.shoe === len && pre.hud === String(len),
       JSON.stringify({ shoe: pre.shoe, hud: pre.hud, credits: pre.credits }));
     await placeAndDeal("baccarat");
-    const st = await settle("baccarat");
+    const st = await settle("baccarat", "settled");
     const post = await snapshot("bacc_shoe");
     const reshuffled = post.shoe > 400;   // 洗牌后 416−4/6；不洗牌则 ≤22
     t(`BAC 余牌=${len} ${wantShuffle ? "触发换靴" : "沿用原靴"}（钱包正常结算）`,
-      !!st && reshuffled === wantShuffle && post.pending === 0 && post.chainOk
-      && post.credits !== 10000,
-      JSON.stringify({ before: pre.credits, after: post.credits, shoe: post.shoe, pending: post.pending }));
+      !!st && reshuffled === wantShuffle && post.pending === 0 && post.settled >= 1
+      && post.chainOk && post.balanceOk,
+      JSON.stringify({ before: pre.credits, after: post.credits, shoe: post.shoe,
+        pending: post.pending, settled: post.settled, chainOk: post.chainOk, balanceOk: post.balanceOk }));
   }
 
-  /* ---------- 洗牌拿不到熵：钱包不丢钱、牌靴不变 ---------- */
+  /* ---------- 洗牌拿不到熵：钱包不丢钱、牌靴不变，且 503 真实发生过 ---------- */
   rndFail = true;
   {
-    const pre = await prepare("blackjack.html", "bj", "blackjack", "bj_shoe", "bj_hand", 78, 10000);
+    const failedBefore = bridgeState.failedRequests;
+    await prepare("blackjack.html", "bj", "blackjack", "bj_shoe", "bj_hand", 78, 10000);
     await placeAndDeal("bj");
-    const st = await settle("bj");
+    const st = await settle("bj", "refunded");
     const post = await snapshot("bj_shoe");
-    t("BJ 切牌点洗牌失败 → 全额退款且牌靴保持 78 张",
-      !!st && post.shoe === 78 && post.credits === 10000 && post.pending === 0 && post.chainOk,
-      JSON.stringify(post));
+    const failed503 = bridgeState.failedRequests - failedBefore;
+    /* BJ 洗牌失败走 closeRoundTx 全额返还注额（txns 状态为 SETTLED、payout=注额），
+       由 failed503>0 + 牌靴未换 + 余额回 10000 共同证明退款路径 */
+    t("BJ 切牌点洗牌失败 → 503 触发全额退款且牌靴保持 78 张",
+      !!st && failed503 > 0 && post.shoe === 78 && post.credits === 10000
+      && post.pending === 0 && post.settled >= 1 && post.chainOk && post.balanceOk,
+      JSON.stringify({ ...post, failed503 }));
   }
   {
-    const pre = await prepare("baccarat.html", "baccarat", "baccarat", "bacc_shoe", "bacc_hand", 24, 10000);
+    const failedBefore = bridgeState.failedRequests;
+    await prepare("baccarat.html", "baccarat", "baccarat", "bacc_shoe", "bacc_hand", 24, 10000);
     await placeAndDeal("baccarat");
-    await sleep(1200);
+    const st = await settle("baccarat", "cancelled", failedBefore);
     const post = await snapshot("bacc_shoe");
-    t("BAC 切牌点洗牌失败 → 扣注前取消、余额 10000 且牌靴保持 24 张",
-      post.shoe === 24 && post.credits === 10000 && post.pending === 0 && post.chainOk,
-      JSON.stringify(post));
+    const failed503 = bridgeState.failedRequests - failedBefore;
+    t("BAC 切牌点洗牌失败 → 503 触发扣注前取消、余额 10000 且牌靴保持 24 张",
+      !!st && failed503 > 0 && post.shoe === 24 && post.credits === 10000
+      && post.pending === 0 && post.chainOk && post.balanceOk,
+      JSON.stringify({ ...post, failed503 }));
   }
   rndFail = false;
 
-  console.log(`[OBS] 桥端口=${port}，/rnd 请求=${bridgeState.requests}`);
+  console.log(`[OBS] 桥端口=${port}，/rnd 成功=${bridgeState.requests}，503=${bridgeState.failedRequests}`);
   const fails = results.filter(r => !r.ok).length;
   console.log(`\n${results.length - fails} 通过, ${fails} 失败`);
   process.exitCode = fails ? 1 : 0;
