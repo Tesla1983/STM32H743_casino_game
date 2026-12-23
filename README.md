@@ -188,7 +188,7 @@ py -3.12 fairness_pipeline.py --hands 20000 --source h743 --games dice
 - **随机消费口径**：骰宝每局 = 3×`rndInt(6)`（点数）+ 3×`rndInt(2)`（动画圈数，页面 `spinTo` 同款）≈ 12 B/局，与页面消费顺序一致；老虎机每转 5 B（字节 `% 64`）；牌类为整靴 Fisher-Yates。
 - **CI**：`tools/verify/fairness_pipeline_test.py` 校验拒绝采样/骰宝解析 RTP/7 张牌型/固定种子确定性/不等权靴聚类稳健 SE 精确解/LOW 严重度分离/骰宝 12 B 消费；CI 另跑五游戏每项 2 万手固定种子小规模流水线。
 - **边界**：报告只验证映射层统计公平性与长稳收敛，**不是最小熵评估，也不构成 SP 800-90B 或任何博彩监管认证**。离线种子池/固定种子是确定性可复算的，不可预测性取决于种子材料保密与每会话换段。
-- **报告归档与边界区分**：`reports/fairness_100k.{md,json}` 为**种子池模式**（仓库公开 `random_raw.bin` 演示种子表派生 DRBG，可复算），验证模拟器、规则映射与可复现性；`reports/fairness_h743_100k.{md,json}` 为**真实 H743 串口五游戏各 10 万手**实测（协议 1.1；五游戏共享同一条顺序字节流，按游戏切分字节偏移 `source.offset_start/end_bytes`；41 项 PASS，消费 5,675,510 B / 拉取 5,685,248 B / 1,388 请求）；`reports/fairness_h743_dice_100k.{md,json}` 为骰宝单游戏真机实测（20 项 PASS，含 3×`rndInt(2)` 动画消费 12 B/局）。三者分开归档、不可混述：真机报告是**同一路 H743 顺序流**依次供五游戏，不是五路独立硬件熵源；种子池报告是可复算演示，**不能当作真机验证**；统计通过不等于最小熵评估或博彩监管认证。
+- **报告归档与边界区分**：`reports/fairness_100k.{md,json}` 为**种子池模式**（仓库公开 `random_raw.bin` 演示种子表派生 DRBG，可复算），验证模拟器、规则映射与可复现性；`reports/fairness_h743_100k.{md,json}` 为**真实 H743 串口五游戏各 10 万手**实测（协议 1.1；五游戏共享同一条顺序字节流，按游戏切分字节偏移 `source.offset_start/end_bytes`；41 项 PASS，消费 5,675,510 B / 拉取 5,685,248 B / 1,388 请求）；`reports/fairness_h743_dice_100k.{md,json}` 为骰宝单游戏真机实测（20 项 PASS，含 3×`rndInt(2)` 动画消费 12 B/局）。各游戏 `source` 字段为**游戏级**口径：`offset_start/end_bytes` 是该游戏独占的设备拉取区间（每游戏独立预取，未消费尾部丢弃、不留给下一游戏），`bytes_fetched`=区间长度、`bytes_consumed`=实际消费、`bytes_discarded_after_game`=预取后丢弃尾部（五游戏合计 9,738 B）、`requests`=该游戏请求数。三者分开归档、不可混述：真机报告是**同一路 H743 顺序流**依次供五游戏，不是五路独立硬件熵源；种子池报告是可复算演示，**不能当作真机验证**；统计通过不等于最小熵评估或博彩监管认证。
 
 ---
 

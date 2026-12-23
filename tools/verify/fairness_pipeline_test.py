@@ -202,6 +202,24 @@ def main() -> int:
           str(st_turns))
 
 
+    # 2e) h743 source 游戏级字节账（审计 P3）：offset 为拉取区间，非实际消费起止；
+    # bytes_fetched/requests 为游戏级增量，丢弃尾部 = 拉取 − 消费。
+    class _FakeStream:
+        def __init__(self, fetched, requests):
+            self.fetched = fetched
+            self.requests = requests
+    sm = FP.SourceManager.__new__(FP.SourceManager)
+    sm.kind = "h743"
+    info = {"mode": "shared_sequential", "offset_start_bytes": 1000, "requests_start": 3}
+    sm.finish_game(info, _FakeStream(1000 + 4096, 5), 3800)
+    check("h743 游戏级字节账：区间长度/消费/丢弃/请求增量",
+          info["bytes_fetched"] == 4096 and info["bytes_consumed"] == 3800
+          and info["bytes_discarded_after_game"] == 296
+          and info["requests"] == 2 and info["offset_end_bytes"] == 5096,
+          str(info))
+    check("h743 丢弃量 = 拉取区间 − 实际消费",
+          info["bytes_discarded_after_game"] == info["bytes_fetched"] - info["bytes_consumed"])
+
     # 3) 7 张牌型评估已知牌型
     sf = [card(r, 0) for r in ("A", "K", "Q", "J", "10")] + [card("2", 1), card("3", 2)]
     wheel = [card(r, 1) for r in ("A", "2", "3", "4", "5")] + [card("7", 2), card("8", 3)]

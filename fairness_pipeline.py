@@ -202,7 +202,11 @@ class SourceManager:
             self.base_info.update({
                 "port": link.port,
                 "proto": link.proto,
-                "note": "真实 H743 串口流按游戏顺序共享；字节偏移见各游戏 source_offset",
+                "note": ("真实 H743 串口流按游戏顺序共享；各游戏 source 中 "
+                         "offset_start_bytes/offset_end_bytes 为该游戏独占的设备拉取区间"
+                         "（每游戏各自预取，未消费尾部丢弃、不留给下一游戏）："
+                         "bytes_fetched=区间长度，bytes_consumed=实际消费，"
+                         "bytes_discarded_after_game=预取后丢弃尾部，requests=该游戏请求数"),
             })
         else:
             raise ValueError(f"未知随机源: {kind}")
@@ -211,7 +215,8 @@ class SourceManager:
         """返回 (stream, info, closer)；固定/种子池为每游戏独立 DRBG 子流。"""
         if self.kind == "h743":
             off0 = self.h743_stream.fetched
-            info = {"mode": "shared_sequential", "offset_start_bytes": off0}
+            info = {"mode": "shared_sequential", "offset_start_bytes": off0,
+                    "requests_start": self.h743_stream.requests}
             return self.h743_stream, info, None
         gseed = mix_seed(self._master, b"fairness-pipeline-game:" + game.encode("ascii"),
                          label=b"fairness-pipeline-game-v1")
@@ -224,8 +229,12 @@ class SourceManager:
     def finish_game(self, info: dict, stream, consumed: int, closer=None):
         info["bytes_consumed"] = consumed
         if self.kind == "h743":
-            info["bytes_fetched"] = stream.fetched
-            info["requests"] = stream.requests
+            # 游戏级口径（审计 P3）：offset 区间是该游戏独占的拉取范围；
+            # bytes_fetched 为区间长度（非累计），requests 为该游戏请求数（非累计），
+            # 预取后未消费的尾部随游戏结束丢弃，单独记 bytes_discarded_after_game。
+            info["bytes_fetched"] = stream.fetched - info.get("offset_start_bytes", 0)
+            info["requests"] = stream.requests - info.get("requests_start", 0)
+            info["bytes_discarded_after_game"] = info["bytes_fetched"] - consumed
             info["offset_end_bytes"] = stream.fetched
         else:
             info["bytes_generated"] = stream.generated
@@ -1281,6 +1290,13 @@ def render_markdown(rep: dict) -> str:
         res = rep["games"][g]
         lines.append(f"### {g}")
         lines.append("")
+        gsrc = res.get("source") or {}
+        if gsrc.get("mode") == "shared_sequential":
+            lines.append(
+                f"- **真机字节**：拉取区间 {gsrc['offset_start_bytes']:,}→{gsrc['offset_end_bytes']:,}"
+                f"（{gsrc['bytes_fetched']:,} B / {gsrc['requests']} 次请求）；"
+                f"实际消费 {gsrc['bytes_consumed']:,} B；预取后丢弃尾部 "
+                f"{gsrc['bytes_discarded_after_game']:,} B（不留给下一游戏）")
         fin = res.get("financial")
         if fin:
             lines.append(f"- **RTP**：{fin['rtp_pct']:.4f}%"
