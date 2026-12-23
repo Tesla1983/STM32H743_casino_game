@@ -16,7 +16,7 @@
     "type": "h743",
     "port": "COM9",
     "proto": "1.1",
-    "note": "真实 H743 串口流按游戏顺序共享；各游戏 source 中 offset_start_bytes/offset_end_bytes 为该游戏独占的设备拉取区间（每游戏各自预取，未消费尾部丢弃、不留给下一游戏）：bytes_fetched=区间长度，bytes_consumed=实际消费，bytes_discarded_after_game=预取后丢弃尾部，requests=该游戏请求数"
+    "note": "真实 H743 串口流按游戏顺序共享；各游戏 source 中 offset_start_bytes/offset_end_bytes 为该游戏独占的设备拉取区间（每游戏各自预取，未消费尾部丢弃、不留给下一游戏）：bytes_fetched=区间长度，bytes_consumed=实际消费，bytes_discarded_after_game=预取后丢弃尾部，requests=该游戏请求数；offset_start_bytes 以本次报告首个随机负载字节为零点（从 0 起），不含设备复位后 $?STAT 初始自检计数（如 512 B），设备最终 STAT = 初始自检计数 + 本次拉取总量"
   },
   "games": {
     "dice": {

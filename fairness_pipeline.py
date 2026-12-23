@@ -206,7 +206,10 @@ class SourceManager:
                          "offset_start_bytes/offset_end_bytes 为该游戏独占的设备拉取区间"
                          "（每游戏各自预取，未消费尾部丢弃、不留给下一游戏）："
                          "bytes_fetched=区间长度，bytes_consumed=实际消费，"
-                         "bytes_discarded_after_game=预取后丢弃尾部，requests=该游戏请求数"),
+                         "bytes_discarded_after_game=预取后丢弃尾部，requests=该游戏请求数；"
+                         "offset_start_bytes 以本次报告首个随机负载字节为零点（从 0 起），"
+                         "不含设备复位后 $?STAT 初始自检计数（如 512 B），"
+                         "设备最终 STAT = 初始自检计数 + 本次拉取总量"),
             })
         else:
             raise ValueError(f"未知随机源: {kind}")
@@ -1251,6 +1254,9 @@ def render_markdown(rep: dict) -> str:
     elif src.get("type") == "h743":
         lines.append(f"  - 真实串口：端口 `{src.get('port')}`，协议 `{src.get('proto')}`；"
                      f"拉取字节 {rep.get('h743_bytes_fetched', 0):,} B / {rep.get('h743_requests', 0)} 次请求")
+        lines.append("  - 偏移零点：`offset_start/end_bytes` 以本次报告首个随机负载字节为 0 起算，"
+                     "不含设备复位后 `$?STAT` 初始自检计数（如 512 B）；"
+                     "设备最终 STAT = 初始自检计数 + 本次拉取总量")
     lines.append(f"- 注单位：每游戏以「1 次基础下注」为 1 注单位（21 点=1、老虎机=9 线×1、"
                  f"百家乐=100 信用点、骰宝=1）；起始资金 {cfg['bankroll_start']:.0f} 注单位")
     lines.append("")
