@@ -219,6 +219,24 @@ try {
         await sleep(80);
       }
     }
+    /* 捕获 dealBtn 的禁用瞬间（含 503 快速失败后立刻恢复的情况），
+       证明本次点击确实进入了 doDeal/deal 流程 */
+    await evalJs(`(function(){
+      window.__sawDealDisabled = false;
+      var btn = document.getElementById('dealBtn');
+      if (btn && btn.disabled) window.__sawDealDisabled = true;
+      if (btn && typeof MutationObserver !== 'undefined'){
+        var ob = new MutationObserver(function(list){
+          for (var i = 0; i < list.length; i++){
+            if (list[i].attributeName === 'disabled'
+                && (list[i].oldValue === null || btn.disabled)) window.__sawDealDisabled = true;
+          }
+        });
+        ob.observe(btn, { attributes: true, attributeFilter: ['disabled'], attributeOldValue: true });
+        window.__dealDisabledObserver = ob;
+      }
+      return 1;
+    })()`);
     await evalJs(`document.getElementById('dealBtn').click(); 1`);
   }
 
@@ -234,6 +252,7 @@ try {
         var bets = (snap.txns || []).filter(function(x){ return x && x.type === "BET"; });
         var pend = bets.filter(function(x){ return x.status === "PENDING"; });
         return { dealDisabled: document.getElementById('dealBtn').disabled,
+                 sawDisabled: window.__sawDealDisabled === true,
                  standDisabled: document.getElementById('actStand') ? document.getElementById('actStand').disabled : true,
                  bets: bets.length,
                  pending: pend.length,
@@ -264,12 +283,16 @@ try {
       var snap = await s.snapshot();
       var bets = (snap.txns || []).filter(function(x){ return x && x.type === "BET"; });
       var pend = bets.filter(function(x){ return x.status === "PENDING"; });
-      /* 账本守恒：逐行差额 + 相邻流水 before===上一条 after + 终余额===最后一条 after */
+      /* 账本守恒：严格检查每条余额流水格式 + 逐行差额 + 相邻 before===上一条 after
+         + 终余额===最后一条 after（无数值 before/after 视为账本格式异常，不放行） */
       var log = snap.log || [];
-      var chainOk = true, prevAfter = null;
+      var chainOk = true, badRows = [], prevAfter = null;
       for (var i = 0; i < log.length; i++){
         var x = log[i];
-        if (!x || typeof x.before !== "number" || typeof x.after !== "number") continue;
+        if (!x || typeof x.before !== "number" || typeof x.after !== "number"
+            || typeof x.amount !== "number"){
+          chainOk = false; badRows.push(i); continue;
+        }
         var rowOk = x.type === "BET"
           ? (+x.after === +x.before - +x.amount)
           : (+x.after === +x.before + +x.amount);
@@ -282,7 +305,7 @@ try {
                pending: pend.length,
                settled: bets.filter(function(x){ return x.status === "SETTLED"; }).length,
                refunded: bets.filter(function(x){ return x.status === "REFUNDED"; }).length,
-               chainOk: chainOk, balanceOk: balanceOk };
+               chainOk: chainOk, balanceOk: balanceOk, badRows: badRows };
     })()`);
   }
 
@@ -322,30 +345,32 @@ try {
   /* ---------- 洗牌拿不到熵：钱包不丢钱、牌靴不变，且 503 真实发生过 ---------- */
   rndFail = true;
   {
-    const failedBefore = bridgeState.failedRequests;
     await prepare("blackjack.html", "bj", "blackjack", "bj_shoe", "bj_hand", 78, 10000);
+    const failedBefore = bridgeState.failedRequests;   /* 基准放在页面准备完成后、点击发牌前 */
     await placeAndDeal("bj");
     const st = await settle("bj", "refunded");
     const post = await snapshot("bj_shoe");
     const failed503 = bridgeState.failedRequests - failedBefore;
     /* BJ 洗牌失败走 closeRoundTx 全额返还注额（txns 状态为 SETTLED、payout=注额），
-       由 failed503>0 + 牌靴未换 + 余额回 10000 共同证明退款路径 */
+       由 sawDisabled + failed503>0 + 牌靴未换 + 余额回 10000 共同证明退款路径 */
     t("BJ 切牌点洗牌失败 → 503 触发全额退款且牌靴保持 78 张",
-      !!st && failed503 > 0 && post.shoe === 78 && post.credits === 10000
+      !!st && st.sawDisabled && failed503 > 0 && post.shoe === 78 && post.credits === 10000
       && post.pending === 0 && post.settled >= 1 && post.chainOk && post.balanceOk,
-      JSON.stringify({ ...post, failed503 }));
+      JSON.stringify({ ...post, failed503, sawDisabled: st && st.sawDisabled }));
   }
   {
-    const failedBefore = bridgeState.failedRequests;
     await prepare("baccarat.html", "baccarat", "baccarat", "bacc_shoe", "bacc_hand", 24, 10000);
+    const failedBefore = bridgeState.failedRequests;   /* 基准放在页面准备完成后、点击发牌前 */
     await placeAndDeal("baccarat");
     const st = await settle("baccarat", "cancelled", failedBefore);
     const post = await snapshot("bacc_shoe");
     const failed503 = bridgeState.failedRequests - failedBefore;
+    /* sawDisabled 证明点击发牌确实进入 doDeal（按钮禁用→恢复），
+       failed503>0 证明洗牌请求收到 503，随后取消本局且未扣注 */
     t("BAC 切牌点洗牌失败 → 503 触发扣注前取消、余额 10000 且牌靴保持 24 张",
-      !!st && failed503 > 0 && post.shoe === 24 && post.credits === 10000
+      !!st && st.sawDisabled && failed503 > 0 && post.shoe === 24 && post.credits === 10000
       && post.pending === 0 && post.chainOk && post.balanceOk,
-      JSON.stringify({ ...post, failed503 }));
+      JSON.stringify({ ...post, failed503, sawDisabled: st && st.sawDisabled }));
   }
   rndFail = false;
 
