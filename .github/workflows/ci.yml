@@ -42,6 +42,7 @@ jobs:
           export BROWSER_BIN="$BIN"
           rc=0
           bash tools/verify/ci_runner.sh "五页加载" node tools/verify/pages_load_smoke.mjs || rc=1
+          bash tools/verify/ci_runner.sh "切牌余牌与钱包边界" node tools/verify/shoe_cut_wallet_smoke.mjs || rc=1
           bash tools/verify/ci_runner.sh "骰宝钱包闭环" node tools/verify/dice_browser_smoke.mjs || rc=1
           bash tools/verify/ci_runner.sh "钱包 IDB" node tools/verify/wallet_idb_smoke.mjs || rc=1
           bash tools/verify/ci_runner.sh "故障注入" node tools/verify/fault_injection_smoke.mjs || rc=1
