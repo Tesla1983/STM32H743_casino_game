@@ -78,20 +78,22 @@ def main() -> int:
             worst = f"{bet}: {rtp} != {theory}"
     check("骰宝 15 注位 RTP = 216 枚举理论值", ok, worst)
 
-    # 2b) Block（牌靴级）口径：构造已知 SE 的靴级样本，验证 z/CI 用靴级标准差
-    # 200 靴 × 每靴 100 注：一半靴净 0（RTP=1.0），一半靴净 +100（RTP=2.0）
+    # 2b) Block（牌靴级）口径：聚类稳健比率 SE（v1.2）——与 RTP 点估计同比率口径
+    # 等权基线：200 靴 × 每靴 100 注，一半靴净 0（RTP=1.0），一半靴净 +100（RTP=2.0）
+    # R̂=1.5，U_b=N_b−0.5·W_b → 一半靴 U=−50、一半靴 U=+50，ΣU²=200·2500
+    # SE=√(200/199·500000)/20000 = 0.5·√(200/199)/√200 = 旧式 sstd/√B × √(200/199)
     shoe_n = [0.0] * 100 + [100.0] * 100
     shoe_w = [100.0] * 200
     nets0 = ([0.0, 0.0] * 100) + ([50.0, 50.0] * 100)   # 与靴净额一致（每靴 2 手×50 注）
     wagers1 = [50.0] * 400
     fin_b, fnd_b = FP.summarize_financial(nets0, wagers1, 1000.0, 1.0, 0.001, "T",
                                           shoe_nets=shoe_n, shoe_wagers=shoe_w)
-    check("Block 口径识别 shoe_block",
-          fin_b["rtp_se_method"] == "shoe_block" and fin_b.get("shoe_blocks") == 200)
-    # 靴级 RTP 样本标准差 = 0.5，SE = 0.5/sqrt(200) ≈ 0.035355
-    exp_se = 0.5 / (200 ** 0.5)
-    # 总 RTP = 1.5，理论 1.0 → z = 0.5 / SE
-    check("Block 口径 z = 偏差/靴级SE",
+    check("Block 口径识别 shoe_block_ratio",
+          fin_b["rtp_se_method"] == "shoe_block_ratio" and fin_b.get("shoe_blocks") == 200)
+    exp_se = 0.5 / (200 ** 0.5) * (200 / 199) ** 0.5      # 等权特例 = 旧式 × √(B/(B−1))
+    check("等权靴 Block SE = 旧式×√(B/(B−1)) 精确解",
+          abs(fin_b["rtp_se"] - exp_se) < 1e-12, f"se={fin_b.get('rtp_se')}")
+    check("Block 口径 z = 偏差/聚类稳健SE",
           abs(fin_b["rtp_z"] - 0.5 / exp_se) < 1e-9, f"z={fin_b['rtp_z']}")
     check("Block 口径 CI 宽度 = ±1.96·SE",
           abs((fin_b["rtp_ci95_pct"][1] - fin_b["rtp_ci95_pct"][0]) / 100.0
@@ -99,6 +101,47 @@ def main() -> int:
     check("Block 口径 p<alpha 时 verdict=FAIL severity=HIGH",
           fnd_b["verdict"] == "FAIL" and fnd_b["severity"] in ("HIGH", "CRITICAL"),
           f"{fnd_b['verdict']}/{fnd_b['severity']}")
+
+    # 2b') 不等权靴（审计 P1 要求）：不同牌靴下注额，验证加权比率口径精确解
+    # 100 靴 W=100 净 +10（RTP 1.1）+ 100 靴 W=300 净 −90（RTP 0.7）
+    # R̂ = 1 + (1000−9000)/(10000+30000) = 1 − 0.2 = 0.8
+    # U_b = N_b − (R̂−1)·W_b：小靴 U = 10−(−0.2)·100 = +30；大靴 U = −90+0.2·300 = −30
+    # ΣU² = 100·900 + 100·900 = 180000；SE = √(200/199·180000)/40000
+    shoe_nu = [10.0] * 100 + [-90.0] * 100
+    shoe_wu = [100.0] * 100 + [300.0] * 100
+    # 逐手序列与靴记账一致（每靴内等分）：小靴 10 手×10 注净 1，大靴 30 手×10 注净 −3
+    nets_u = ([1.0] * 10 * 100) + ([-3.0] * 30 * 100)
+    wagers_u = [10.0] * (10 * 100 + 30 * 100)
+    fin_u, fnd_u = FP.summarize_financial(nets_u, wagers_u, 1000.0, 0.8, 0.001, "U",
+                                          shoe_nets=shoe_nu, shoe_wagers=shoe_wu)
+    exp_se_u = (200 / 199 * 180000.0) ** 0.5 / 40000.0
+    check("不等权靴：识别 shoe_block_ratio",
+          fin_u["rtp_se_method"] == "shoe_block_ratio", fin_u["rtp_se_method"])
+    check("不等权靴：SE 精确解 = √(B/(B−1)·ΣU²)/ΣW",
+          abs(fin_u["rtp_se"] - exp_se_u) < 1e-12,
+          f"se={fin_u.get('rtp_se')} exp={exp_se_u}")
+    # 理论 RTP 与 R̂ 完全一致 → U_b 恒 0 → SE≈0 → z≈0（浮点噪声 <1e-9）
+    check("不等权靴：理论一致时 z≈0",
+          abs(fin_u["rtp_z"]) < 1e-9, f"z={fin_u['rtp_z']}")
+    # 理论高于实测 0.04（RTP 0.84 vs 0.80）→ z 为负，|z| = 0.04/SE
+    fin_u2, _ = FP.summarize_financial(nets_u, wagers_u, 1000.0, 0.84, 0.001, "U",
+                                       shoe_nets=shoe_nu, shoe_wagers=shoe_wu)
+    check("不等权靴：z = 偏差/SE 精确解（符号含方向）",
+          abs(fin_u2["rtp_z"] + 0.04 / exp_se_u) < 1e-9, f"z={fin_u2['rtp_z']}")
+    # 等权与不等权对比：同样靴数下大靴波动被正确放大（旧等权口径会低估大靴权重）
+    se_equal = FP.summarize_financial(nets_u, wagers_u, 1000.0, 0.84, 0.001, "U",
+                                      shoe_nets=shoe_nu,
+                                      shoe_wagers=[200.0] * 200)[0]["rtp_se"]
+    check("不等权靴：加权 SE ≠ 等权 SE（口径真正生效）",
+          abs(fin_u2["rtp_se"] - se_equal) > 1e-9,
+          f"ratio={fin_u2['rtp_se']} equal={se_equal}")
+
+    # 截断靴标记：BJ 侧 close_shoe_block(truncated=True) 传入 shoe_trunc
+    fin_t, _ = FP.summarize_financial(nets0, wagers1, 1000.0, 1.0, 0.001, "T",
+                                      shoe_nets=shoe_n, shoe_wagers=shoe_w,
+                                      shoe_trunc=[False] * 199 + [True])
+    check("截断靴计数 shoe_trunc_blocks=1",
+          fin_t.get("shoe_trunc_blocks") == 1, str(fin_t.get("shoe_trunc_blocks")))
     # 靴数 <30 回退每手口径并标注
     fin_s, fnd_s = FP.summarize_financial(nets0, wagers1, 1000.0, 1.0, 0.001, "T",
                                           shoe_nets=[0.0] * 10, shoe_wagers=[100.0] * 10)

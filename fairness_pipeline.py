@@ -67,7 +67,7 @@ import rtp_bj as BJ
 import rtp_sim as SLOT
 from slot.drbg_py import ChaCha20DRBG, mix_seed
 
-TOOL_VERSION = "1.1"
+TOOL_VERSION = "1.2"
 DEFAULT_BANKROLL = 1000.0
 GAMES = ("blackjack", "slot", "baccarat", "dice", "holdem")
 
@@ -354,15 +354,21 @@ def summarize_financial(nets: list[float], wagers: list[float],
                         bankroll_start: float, theory_rtp: float,
                         alpha: float, what: str,
                         shoe_nets: list[float] | None = None,
-                        shoe_wagers: list[float] | None = None) -> tuple[dict, dict]:
+                        shoe_wagers: list[float] | None = None,
+                        shoe_trunc: list[bool] | None = None) -> tuple[dict, dict]:
     """返回 (财务汇总, RTP finding)。nets/wagers 单位为「注单位」。
 
-    统计口径（审计 P1 修正）：
-      · 逐局独立游戏（骰宝/老虎机/百家乐-理论上无限靴近似）：
+    统计口径（审计 P1 修正，v1.2 聚类稳健比率估计）：
+      · 逐局独立游戏（骰宝/老虎机/德州扑克）：
         SE = 每手净收益标准差 / √n（i.i.d. 假设成立）；
       · 共用牌靴游戏（21 点 6 副/百家乐 8 副，靴内无放回抽样）：
-        以完整牌靴为 Block，SE = 靴级 RTP 样本标准差 / √B（B=靴数），
-        靴数不足以估 SE（B<30）时自动回退每手口径并在明细中标注。
+        以完整牌靴为聚类 Block，采用聚类稳健比率估计（与 RTP 点估计同口径）：
+          R̂ = 1 + ΣN_b/ΣW_b（N_b=靴内净收益，W_b=靴内总注）
+          U_b = N_b − (R̂−1)·W_b（靴内残差）
+          SE(R̂) = √( B/(B−1)·ΣU_b² ) / ΣW_b
+        等权靴等价于旧版靴级 RTP 标准差/√B；不等权靴按实际下注额加权。
+        靴数不足以估 SE（B<30）时自动回退每手口径并在明细中标注；
+        模拟结束时未达切牌点的最后一靴为截断 Block，计入 SE 并单独标记 trunc_blocks。
       · 每手方差/资金曲线最大回撤始终为描述性口径，不参与判级 SE。
     """
     n = len(nets)
@@ -376,21 +382,26 @@ def summarize_financial(nets: list[float], wagers: list[float],
     avg_w = total_wager / n if n else 0.0
 
     # ---- Block（牌靴级）口径：21 点 / 百家乐传入 shoe_nets/shoe_wagers
+    # v1.2：聚类稳健比率估计（审计 P1 二次修正）——RTP 点估计为 Σ(净+注)/Σ注 的
+    # 加权比率，SE 必须同口径：U_b=N_b−(R̂−1)·W_b，SE=√(B/(B−1)·ΣU_b²)/ΣW_b。
+    # 等权靴（W_b 全等）时该式与旧版「靴级 RTP 标准差/√B」完全一致。
     se_mode = "per_hand"
     rtp_se = std / (math.sqrt(n) * avg_w) if n and avg_w > 0 else 0.0
     se_note = ""
     if shoe_nets and shoe_wagers and sum(shoe_wagers) > 0:
         B = len(shoe_nets)
         if B >= 30:
-            shoe_rtps = [(sn + sw) / sw for sn, sw in zip(shoe_nets, shoe_wagers) if sw > 0]
-            if len(shoe_rtps) >= 30:
-                smean = sum(shoe_rtps) / len(shoe_rtps)
-                svar = sum((x - smean) ** 2 for x in shoe_rtps) / len(shoe_rtps)
-                sstd = math.sqrt(svar)
-                rtp_se = sstd / math.sqrt(len(shoe_rtps)) if len(shoe_rtps) else 0.0
-                se_mode = "shoe_block"
-                se_note = (f"牌靴级 Block 口径：B={len(shoe_rtps)} 靴，靴级 RTP 标准差 {sstd:.5f}，"
-                           f"SE=靴标准差/√B")
+            sum_w = sum(shoe_wagers)
+            sum_n = sum(shoe_nets)
+            r_hat = 1.0 + sum_n / sum_w
+            usq = 0.0
+            for sn, sw in zip(shoe_nets, shoe_wagers):
+                u = sn - (r_hat - 1.0) * sw
+                usq += u * u
+            rtp_se = math.sqrt(B / (B - 1.0) * usq) / sum_w
+            se_mode = "shoe_block"
+            se_note = (f"牌靴级聚类稳健比率口径：B={B} 靴，总注 {sum_w:.0f} 注单位，"
+                       f"SE=√(B/(B−1)·ΣU_b²)/ΣW_b（U_b 为靴内残差，与 RTP 点估计同比率口径）")
         else:
             se_note = (f"靴数 B={B} < 30，不足以估牌靴级 SE，本次回退每手口径"
                        f"（结果偏乐观，仅小样本自测使用）")
@@ -419,7 +430,7 @@ def summarize_financial(nets: list[float], wagers: list[float],
             dd_peak_hand = peak_hand
             dd_trough_hand = i
 
-    # z 检验：Block 口径用靴级 SE；每手口径保留原公式（std·√n 即 SE·avg_w 还原到注单位）
+    # z 检验：Block 口径用聚类稳健 SE；每手口径保留原公式（std·√n 即 SE·avg_w 还原到注单位）
     if se_mode == "shoe_block" and rtp_se > 0:
         se_units = rtp_se * total_wager           # RTP 尺度 SE → 注单位尺度
         z = (total_net - (theory_rtp - 1.0) * total_wager) / se_units if se_units > 0 else 0.0
@@ -436,7 +447,8 @@ def summarize_financial(nets: list[float], wagers: list[float],
         "total_net_units": round(total_net, 4),
         "rtp": rtp,
         "rtp_pct": rtp * 100.0,
-        "rtp_se_method": se_mode,
+        "rtp_se_method": ("shoe_block_ratio" if se_mode == "shoe_block" else se_mode),
+        "rtp_se": rtp_se,
         "rtp_ci95_pct": [(rtp - 1.96 * rtp_se) * 100.0, (rtp + 1.96 * rtp_se) * 100.0],
         "house_edge_pct": (1.0 - rtp) * 100.0,
         "theory_rtp_pct": theory_rtp * 100.0,
@@ -461,9 +473,11 @@ def summarize_financial(nets: list[float], wagers: list[float],
     if shoe_nets:
         fin["shoe_blocks"] = len(shoe_nets)
         fin["shoe_wager_units_total"] = round(sum(shoe_wagers), 4)
+        if se_mode == "shoe_block":
+            fin["shoe_trunc_blocks"] = sum(1 for t in (shoe_trunc or []) if t)
     finding = _finding(
         f"FAIR-{what}-RTP", "RTP一致性", f"{what} RTP 长期收敛 vs 理论",
-        ("观测总返还率与理论 RTP 的 z 检验（以完整牌靴为 Block 的靴级标准误）。"
+        ("观测总返还率与理论 RTP 的 z 检验（牌靴级聚类稳健比率标准误，与 RTP 点估计同口径）。"
          if se_mode == "shoe_block" else
          "观测总返还率与理论 RTP 的 z 检验（以每手净收益标准差估计标准误，逐局独立口径）。"),
         f"RTP={rtp*100:.4f}%", f"z={z:+.3f}", f"p≥{alpha} 合格",
@@ -502,20 +516,23 @@ def sim_blackjack(q: ByteFeed, hands: int, bankroll: float, alpha: float) -> dic
     nets: list[float] = []
     wagers: list[float] = []
     net_cents: list[int] = []
-    # 牌靴级 Block 记账（审计 P1）：每完整牌靴的净收益/总注，用于靴级 SE
+    # 牌靴级 Block 记账（审计 P1）：每完整牌靴的净收益/总注，用于靴级 SE。
+    # trunc 标记：模拟结束时未达切牌点的最后一靴是截断 Block（样本规模不完整）
     shoe_nets: list[float] = []
     shoe_wagers: list[float] = []
+    shoe_trunc: list[bool] = []
     cur_shoe_net = 0.0
     cur_shoe_wager = 0.0
     cnt = {"win": 0, "lose": 0, "push": 0, "blackjack": 0, "bust": 0,
            "splits": 0, "doubles": 0}
     round_res = {"win": 0, "lose": 0, "push": 0}
 
-    def close_shoe_block():
+    def close_shoe_block(truncated: bool = False):
         nonlocal cur_shoe_net, cur_shoe_wager
         if cur_shoe_wager > 0:
             shoe_nets.append(cur_shoe_net)
             shoe_wagers.append(cur_shoe_wager)
+            shoe_trunc.append(truncated)
         cur_shoe_net = 0.0
         cur_shoe_wager = 0.0
 
@@ -548,10 +565,11 @@ def sim_blackjack(q: ByteFeed, hands: int, bankroll: float, alpha: float) -> dic
             cnt[k] += st.get(k, 0)
     if shoe:
         account_shoe(shoe)
-    close_shoe_block()
+    close_shoe_block(truncated=True)   # 模拟结束时的最后一靴未达切牌点 → 截断 Block
 
     fin, rtp_f = summarize_financial(nets, wagers, bankroll, BJ_THEORY_RTP, alpha, "BJ",
-                                     shoe_nets=shoe_nets, shoe_wagers=shoe_wagers)
+                                     shoe_nets=shoe_nets, shoe_wagers=shoe_wagers,
+                                     shoe_trunc=shoe_trunc)
     findings = [rtp_f]
     # 牌面 Rank 均匀性（13 档，期望各 1/13）
     rk_counts = rank_dealt
@@ -742,21 +760,24 @@ def sim_baccarat(q: ByteFeed, hands: int, bankroll: float, alpha: float) -> dict
     first_color: list[int] = []  # 第一张牌颜色（红/黑），用于游程检验
     # 四个主注的每手净收益（注单位）
     bet_nets: dict[str, list[float]] = {k: [] for k in BAC_THEORY}
-    # 牌靴级 Block 记账（审计 P1）：每完整牌靴各主注的净收益/总注
+    # 牌靴级 Block 记账（审计 P1）：每完整牌靴各主注的净收益/总注；末靴为截断 Block
     shoe_nets: dict[str, list[float]] = {k: [] for k in BAC_THEORY}
     shoe_wagers: dict[str, list[float]] = {k: [] for k in BAC_THEORY}
+    shoe_trunc: list[bool] = []
     cur_shoe_net: dict[str, float] = {k: 0.0 for k in BAC_THEORY}
     cur_shoe_wager: dict[str, float] = {k: 0.0 for k in BAC_THEORY}
     p3_count = 0
     b6_win = 0
 
-    def close_bac_shoe_block():
+    def close_bac_shoe_block(truncated: bool = False):
         for k in BAC_THEORY:
             if cur_shoe_wager[k] > 0:
                 shoe_nets[k].append(cur_shoe_net[k])
                 shoe_wagers[k].append(cur_shoe_wager[k])
             cur_shoe_net[k] = 0.0
             cur_shoe_wager[k] = 0.0
+        if truncated:
+            shoe_trunc.append(True)
 
     for _ in range(hands):
         if len(shoe) < cut:
@@ -812,7 +833,7 @@ def sim_baccarat(q: ByteFeed, hands: int, bankroll: float, alpha: float) -> dict
         cur_shoe_net["tie"] += ret_t - 1.0
         for k in BAC_THEORY:
             cur_shoe_wager[k] += 1.0
-    close_bac_shoe_block()
+    close_bac_shoe_block(truncated=True)   # 模拟结束时的最后一靴未达切牌点 → 截断 Block
 
     bet_fin = {}
     bet_findings = []
@@ -825,7 +846,8 @@ def sim_baccarat(q: ByteFeed, hands: int, bankroll: float, alpha: float) -> dict
         fin, fnd = summarize_financial(nets, [1.0] * hands, bankroll,
                                        BAC_THEORY[side], alpha, f"BAC-{side}",
                                        shoe_nets=shoe_nets[side],
-                                       shoe_wagers=shoe_wagers[side])
+                                       shoe_wagers=shoe_wagers[side],
+                                       shoe_trunc=shoe_trunc)
         fnd = _rename_finding(fnd, f"FAIR-BAC-RTP-{side.upper()}", "RTP一致性")
         fnd["name"] = f"百家乐 {bet_labels[side]} RTP vs 理论"
         bet_fin[side] = fin
@@ -1312,7 +1334,7 @@ def render_markdown(rep: dict) -> str:
                  "verdict 与 severity 分开：PASS 但 α≤p<0.1 的检验保留 **LOW** 弱提示（如本报告总览的"
                  "「最严重」列），LOW 不触发失败，仅提示该检验的统计信号处于临界区间。")
     lines.append("- SE 口径：21 点/百家乐以**完整牌靴为 Block**（靴内无放回抽样，逐手独立假设不成立），"
-                 "SE=靴级 RTP 标准差/√B（B=靴数，B<30 时回退每手口径并标注）；骰宝/老虎机为逐局独立，"
+                 "SE=聚类稳健比率标准误 √(B/(B−1)·ΣU_b²)/ΣW_b（U_b=靴内残差，B=靴数，B<30 时回退每手口径并标注）；骰宝/老虎机为逐局独立，"
                  "沿用每手标准差/√n。每手方差与资金曲线最大回撤为描述性口径，不参与判级。")
     lines.append("- RTP/方差/回撤基于同一批随机流逐手记账；回撤为玩家资金曲线（起始资金 + 累计净收益，"
                  "不设破产截断）从历史峰值到随后谷值的最大跌幅，同时给出绝对注单位与占起始/占峰值百分比。")

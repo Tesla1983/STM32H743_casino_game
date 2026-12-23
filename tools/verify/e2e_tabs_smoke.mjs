@@ -903,10 +903,16 @@ try {
      记载的既有竞态形态）。100×120ms=12s 后 run #80 仍偶发（credits=9100 即最后一笔
      扣款视图晚到超过 12s）。改为事件驱动收敛：每轮从两个页面同时触发 storage 跨页
      同步重读（dispatchEvent storage），并把窗口放大到 200×120ms=24s。真实数据丢失
-     不会收敛（链守恒断言兜底）。 */
+     不会收敛（链守恒断言兜底）。审计要求：单独记录同步耗时与钱包路径模式，
+     以观察收敛是否只靠加长等待掩盖。 */
+  const t66_start = Date.now();
+  let sync66_ms = -1;
   for (let i66 = 0; i66 < 200; i66++) {
     st66 = await page.evaluate(read66);
-    if (st66 && st66.credits === 9000 && st66.n === 10 && st66.bal === 9000 && st66.chainOk) break;
+    if (st66 && st66.credits === 9000 && st66.n === 10 && st66.bal === 9000 && st66.chainOk) {
+      sync66_ms = Date.now() - t66_start;
+      break;
+    }
     if (i66 % 10 === 5) {
       /* 从另一页写一个无关 storage 事件，促使本页 legacy 合并视图重新拉取 */
       await tabB66.evaluate(`(function(){ localStorage.setItem("slot_fi66_poke", String(Date.now())); return true; })()`).catch(() => {});
@@ -920,6 +926,8 @@ try {
     new Set(all66).size === 10 &&
     st66 && st66.credits === 9000 && st66.n === 10 && st66.uniq === 10 && st66.bal === 9000 && st66.chainOk,
     JSON.stringify({ bA: bA66, bB: bB66, ids: all66.length, st: st66 }));
+  /* 审计观察项：legacy 跨页同步耗时 + 收敛轮次（供趋势记录，不作断言） */
+  log(`FI-66 legacy 跨页同步耗时 ${sync66_ms} ms（收敛轮次 ${sync66_ms < 0 ? -1 : Math.round(sync66_ms / 120)}，backend=A/B=${bA66}/${bB66}）`);
   await fetch(`http://127.0.0.1:${DBG}/json/close/${t66.id}`).catch(() => {});
   try { tabB66.ws.close(); } catch {}
   await sleep(300);
