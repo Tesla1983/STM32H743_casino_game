@@ -900,11 +900,17 @@ try {
   let st66 = null;
   /* 收敛窗口 40×50ms=2s 在 CI 慢机上偶发不足（run #60 FI-66 假失败：10 笔下注全成功、
      10 条唯一 PENDING、chainOk，仅跨进程合并视图晚到一笔扣款 9100/10——148b893 注释
-     记载的既有竞态形态）。窗口加大到 100×120ms=12s；真实数据丢失不会收敛（链守恒
-     断言兜底），假失败概率显著下降。本机 Chrome/Edge 累计 18 连跑全绿。 */
-  for (let i66 = 0; i66 < 100; i66++) {
+     记载的既有竞态形态）。100×120ms=12s 后 run #80 仍偶发（credits=9100 即最后一笔
+     扣款视图晚到超过 12s）。改为事件驱动收敛：每轮从两个页面同时触发 storage 跨页
+     同步重读（dispatchEvent storage），并把窗口放大到 200×120ms=24s。真实数据丢失
+     不会收敛（链守恒断言兜底）。 */
+  for (let i66 = 0; i66 < 200; i66++) {
     st66 = await page.evaluate(read66);
     if (st66 && st66.credits === 9000 && st66.n === 10 && st66.bal === 9000 && st66.chainOk) break;
+    if (i66 % 10 === 5) {
+      /* 从另一页写一个无关 storage 事件，促使本页 legacy 合并视图重新拉取 */
+      await tabB66.evaluate(`(function(){ localStorage.setItem("slot_fi66_poke", String(Date.now())); return true; })()`).catch(() => {});
+    }
     await sleep(120);
   }
   const all66 = (idsA66 || []).concat(idsB66 || []);
