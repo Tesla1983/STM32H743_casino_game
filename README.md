@@ -210,4 +210,9 @@ py -3.12 fairness_pipeline.py --hands 20000 --source h743 --games dice
 - **实体 H743 五游戏复验（2026-12-24）**：再次 SWD 复位后五游戏各 10 万手（共享同一顺序真机流，协议 1.1）41 项全 PASS（消费 5,675,510 B / 拉取 5,685,248 B / 1,388 请求），STAT 512 + 5,685,248 = 5,685,760 B 精确闭合，err=0 / bad=0 / latch=1；报告 `reports/fairness_h743_100k.*`（德州扑克 `FAIR-HOLDEM-CAT` p=0.045 为 LOW 弱提示，不触发失败）。
 - **已知 CI 维护提醒（非阻塞）**：GitHub 已用 Node 24 强制运行旧版 Action（`checkout@v4` / `setup-node@v4` / `setup-python@v5`）并给出 Node 20 弃用警告，列入后续统一升级事项，不影响本交付基线。
 
+## 九、许可证与第三方组件
+
+- **项目主体**：本项目自研代码、脚本与文档采用 **Apache-2.0**，全文见根目录 [`LICENSE`](LICENSE)。
+- **第三方组件**：`firmware/rng_dongle/vendor/` 下的 STM32 HAL、CMSIS、ST 厂商代码及其他第三方素材**以其各自文件头版权声明与许可证为准**，不受根目录 Apache-2.0 自动覆盖（例如 CMSIS 部分文件标注 `SPDX-License-Identifier: Apache-2.0`，ST HAL 文件头声明以本组件自带 LICENSE 为准，未附带则 AS-IS）。再分发或修改时**不得删除第三方许可证文件与版权声明**。
+
 > 本项目为硬件熵源工程演示，不构成任何博彩监管认证、SP 800-90B 认证或第三方安全认证。16 KB 采样熵/卡方统计仅说明供数链路与健康门闩工作正常，**不等于最小熵评估**。
