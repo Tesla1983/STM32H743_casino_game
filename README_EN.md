@@ -218,6 +218,6 @@ py -3.12 fairness_pipeline.py --hands 20000 --source h743 --games dice
   2. The source contains an explicit grant of rights → comply with the stated terms.
   3. Only a copyright notice is present (no grant), or the grant cannot be confirmed → treat as "authorization unconfirmed"; do not assume free redistribution; verify the upstream license first.
 
-  **Do not remove third-party license files or copyright notices** when redistributing or modifying. Verified component sources, versions and license texts, plus the `sfx/` audio assets whose authorization is still unconfirmed, are listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+  **Do not remove third-party license files or copyright notices** when redistributing or modifying. Verified component sources, versions and license texts, plus the authorization classification of `sfx/` audio and `assets/` image resources, are listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 > This project is a hardware entropy-source engineering demo. It does not constitute any gambling regulatory certification, SP 800-90B certification, or third-party security certification. 16 KB sample entropy/chi-square statistics only show that the supply chain and health latch work; they **do not prove min-entropy**.

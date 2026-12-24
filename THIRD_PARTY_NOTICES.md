@@ -22,28 +22,50 @@
 
 `firmware/rng_dongle/vendor/` 下其余文件（`src/startup_gcc.s`、`src/syscalls.c`、`src/rng_service.*`、`cmake/arm-none-eabi.cmake`）为本项目自研代码，随项目主体采用 Apache-2.0。
 
-## 3. 待核实项：音效素材（授权未确认）
+## 3. 音效素材（`sfx/`，公开分发前需收尾）
 
-`sfx/` 下 10 个 MP3 为第三方音效素材，文件名与 ID3 信息指向 Freesound 等社区来源，仓库内**未附带逐项许可证文本**：
+`sfx/` 下 10 个 MP3 按核实程度分为两类。**仓库内未附带逐项许可证文本**，且文件名中的 `freesound_community` 是 Pixabay 上的素材发布账户线索，实际作者见下表。
 
-| 文件 | 来源线索 |
+### 3.1 来源与许可已识别，独立文件再分发限制待确认（7 项）
+
+以下 7 个文件均可对应到 Pixabay 具体素材页，适用 [Pixabay Content License](https://pixabay.com/service/license-summary/)（免费使用、复制、修改，无需署名；但**禁止以独立素材形式销售或分发**）：
+
+> "You cannot sell or distribute Content (either in digital or physical form) on a Standalone basis. Standalone means where no creative effort has been applied to the Content and it remains in substantially the same form as it exists on our website."
+> 完整条款见 [Pixabay Content License / Terms](https://pixabay.com/service/terms/)。
+
+| 本地文件 | Pixabay 素材页 | 实际作者 | 发布日期 |
+|---|---|---|---|
+| `sfx/cash-register-kaching-sound-effect-125042.mp3` | [Cash Register (Kaching) – 125042](https://pixabay.com/sound-effects/cash-register-kaching-sound-effect-125042/) | Modestas123123 | 2022-11-05 |
+| `sfx/freesound_community-dj-airhorn-sound-39405.mp3` | [DJ airhorn sound – 39405](https://pixabay.com/sound-effects/dj-airhorn-sound-39405/) | pfranzen (Freesound) | 2022-06-09 |
+| `sfx/freesound_community-rolling-dice-2-102706.mp3` | [Rolling dice 2 – 102706](https://pixabay.com/sound-effects/rolling-dice-2-102706/) | nettimato (Freesound) | 2022-09-05 |
+| `sfx/mfcc-party-celebration-event-620910.mp3` | [Party Celebration Event – 620910](https://pixabay.com/sound-effects/party-celebration-event-620910/) | MFCC | 2026-10-19 |
+| `sfx/oxidvideos-placing-poker-chips-522515.mp3` | [Placing poker chips – 522515](https://pixabay.com/sound-effects/placing-poker-chips-522515/) | OxidVideos | 2026-04-21 |
+| `sfx/oxidvideos-shuffling-deck-of-cards-522518.mp3` | [Shuffling Deck of Cards – 522518](https://pixabay.com/sound-effects/shuffling-deck-of-cards-522518/) | OxidVideos | 2026-04-21 |
+| `sfx/oxidvideos-taking-playing-card-3-522513.mp3` | [Taking playing card 3 – 522513](https://pixabay.com/sound-effects/taking-playing-card-3-522513/) | OxidVideos | 2026-04-21 |
+
+**状态：独立文件再分发限制待确认。** 这些 MP3 当前以原始单文件形式直接放在公开仓库的 `sfx/` 目录，由游戏页面单独加载；仅凭页面 "Free for use" 不能推定允许作为独立文件随源码再分发。正式公开分发前须核实该使用方式是否符合 Pixabay 条款，或替换为明确允许随软件再分发（如 CC0）的音效、或取得相应授权。
+
+### 3.2 来源与许可仍未确认（3 项）
+
+| 本地文件 | 现有线索 |
 |---|---|
-| `sfx/cash-register-kaching-sound-effect-125042.mp3` | 文件名含来源素材 ID `125042` |
-| `sfx/freesound_community-dj-airhorn-sound-39405.mp3` | Freesound community，素材 ID `39405` |
-| `sfx/freesound_community-rolling-dice-2-102706.mp3` | Freesound community，素材 ID `102706` |
-| `sfx/mfcc-party-celebration-event-620910.mp3` | 文件名含来源素材 ID `620910` |
-| `sfx/oxidvideos-placing-poker-chips-522515.mp3` | 作者 `oxidvideos`，素材 ID `522515` |
-| `sfx/oxidvideos-shuffling-deck-of-cards-522518.mp3` | 作者 `oxidvideos`，素材 ID `522518` |
-| `sfx/oxidvideos-taking-playing-card-3-522513.mp3` | 作者 `oxidvideos`，素材 ID `522513` |
-| `sfx/spin.mp3` | ID3：2020，Copyright 2020，无明确许可声明 |
-| `sfx/win.mp3` | 无许可声明 |
-| `sfx/free.mp3` | 无许可声明 |
+| `sfx/spin.mp3` | ID3 标注 2020、Copyright 2020，描述为 "Video game slots - progressive slots and classic fruit machine slot game - symbol accent - bright melodic clang - with short descending cinematic drop"；该描述与商业音效库 SoundSnap 目录条目一致，未发现可自由再分发授权记录 |
+| `sfx/win.mp3` | 无 ID3 许可/作者声明 |
+| `sfx/free.mp3` | 无 ID3 许可/作者声明 |
 
-**状态：授权未确认。** 不得默认这些素材为 CC0 或可自由再分发。正式公开分发源码/二进制前，须按素材 ID 向上游核实具体许可（CC0 / CC-BY / CC-BY-NC 等），按许可要求补齐署名与许可证文本，或在无法确认时替换为已授权素材。
+**状态：授权未确认。** 不得默认可自由再分发。优先查找原始来源与下载时的授权凭证；确实无法确认时，替换为项目自制或明确允许随软件再分发的音效。
 
-## 4. 分发约定
+## 4. 图片资源来源清单
+
+| 资源 | 来源 / 授权 | 状态 |
+|---|---|---|
+| `assets/cards/*.webp`（56 张：52 点数 + 2 王牌 + 2 牌背） | 源自 [`AustinGabriel/Public-Domain-and-CC0-Playing-Cards`](https://github.com/AustinGabriel/Public-Domain-and-CC0-Playing-Cards)（**CC0-1.0**），经缩放至 330 px 宽、WebP q86 转换；处理记录见 [`docs/DERIVED_RANDOM_HTML_GAME_GUIDE.md`](docs/DERIVED_RANDOM_HTML_GAME_GUIDE.md) §7 | **已核实**：CC0-1.0 允许使用、修改与再分发；原始 PNG 未入库 |
+| `assets/hand-ranks.jpg` | 德州扑克牌型等级图示，引入提交 `b7cd056` 未记录来源/作者/许可，文件内无许可声明 | **来源未记录、待核实**：需确认是否自制或改编第三方图片；若无法确认，应替换为自制图示或已授权素材 |
+| `assets/ui.css` | 项目自研样式表 | 项目自有（Apache-2.0） |
+
+## 5. 分发约定
 
 1. 再分发或修改时**不得删除**上述许可证文件、原文件头版权声明与 SPDX 标记。
 2. 根目录 Apache-2.0（[`LICENSE`](LICENSE)）仅覆盖本项目自研代码、脚本与文档，不自动覆盖第三方组件与素材。
 3. BSD-3-Clause 要求源代码分发保留版权声明、条件与免责声明，且未经 ST 书面许可不得使用其名称背书或推广衍生产品；Apache-2.0 要求保留版权/专利/归属声明，并对修改过的文件标注变更。
-4. 若某组件的再分发许可未确认（如第 3 节素材），应先核实上游许可再决定是否随仓库公开分发；`THIRD_PARTY_NOTICES.md` 仅作记录，不能替代许可证授权。
+4. 第 3 节音效与 `assets/hand-ranks.jpg` 属于公开分发前须收尾的授权事项；`THIRD_PARTY_NOTICES.md` 仅作记录，不能替代许可证授权。
