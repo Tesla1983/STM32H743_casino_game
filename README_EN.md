@@ -210,4 +210,9 @@ py -3.12 fairness_pipeline.py --hands 20000 --source h743 --games dice
 - **Physical H743 five-game re-verification (2026-12-24)**: after another SWD reset, 100k hands per game across all five games (one shared sequential real-device stream, protocol 1.1) passed all 41 checks (5,675,510 B consumed / 5,685,248 B fetched / 1,388 requests), with `$?STAT` closing exactly at 512 + 5,685,248 = 5,685,760 B and err=0 / bad=0 / latch=1; report `reports/fairness_h743_100k.*` (Hold'em `FAIR-HOLDEM-CAT` p=0.045 is a LOW advisory, non-failing).
 - **Known CI maintenance note (non-blocking)**: GitHub now runs legacy actions (`checkout@v4` / `setup-node@v4` / `setup-python@v5`) on Node 24 by force, emitting Node 20 deprecation warnings; tracked for a future unified upgrade and does not affect this delivery baseline.
 
+## 9. License & Third-Party Components
+
+- **Project code**: the project's own source code, scripts and documentation are licensed under **Apache-2.0**; see [`LICENSE`](LICENSE) at the repository root.
+- **Third-party components**: STM32 HAL, CMSIS, ST vendor code under `firmware/rng_dongle/vendor/` and other third-party assets **remain governed by their own copyright headers and license terms** and are not automatically relicensed under the root Apache-2.0 (e.g. some CMSIS headers carry `SPDX-License-Identifier: Apache-2.0`, while ST HAL headers defer to the license file of that component or AS-IS if none is supplied). **Do not remove third-party license files or copyright notices** when redistributing or modifying.
+
 > This project is a hardware entropy-source engineering demo. It does not constitute any gambling regulatory certification, SP 800-90B certification, or third-party security certification. 16 KB sample entropy/chi-square statistics only show that the supply chain and health latch work; they **do not prove min-entropy**.
