@@ -215,9 +215,9 @@ py -3.12 fairness_pipeline.py --hands 20000 --source h743 --games dice
 - **Project code**: the project's own source code, scripts and documentation are licensed under **Apache-2.0**; see [`LICENSE`](LICENSE) at the repository root. This license covers only the project's own work and does not automatically extend to third-party components.
 - **Third-party components**: STM32 HAL, CMSIS, ST vendor code under `firmware/rng_dongle/vendor/` and other third-party assets **remain governed by their own copyright headers and license terms** and are not automatically relicensed under the root Apache-2.0. For example, some CMSIS headers carry `SPDX-License-Identifier: Apache-2.0`, while ST HAL headers defer to that component's bundled LICENSE file or state "AS-IS" if none is supplied. "AS-IS" is a warranty disclaimer, **not** a grant of rights to freely use, modify or redistribute. Verify authorization in this order:
   1. A license file is bundled → follow that license.
-  2. Only a copyright/grant notice is present → comply with the conditions explicitly stated there.
-  3. The grant cannot be confirmed → do not assume free redistribution; verify the upstream license first.
+  2. The source contains an explicit grant of rights → comply with the stated terms.
+  3. Only a copyright notice is present (no grant), or the grant cannot be confirmed → treat as "authorization unconfirmed"; do not assume free redistribution; verify the upstream license first.
 
-  **Do not remove third-party license files or copyright notices** when redistributing or modifying.
+  **Do not remove third-party license files or copyright notices** when redistributing or modifying. Verified component sources, versions and license texts, plus the `sfx/` audio assets whose authorization is still unconfirmed, are listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 > This project is a hardware entropy-source engineering demo. It does not constitute any gambling regulatory certification, SP 800-90B certification, or third-party security certification. 16 KB sample entropy/chi-square statistics only show that the supply chain and health latch work; they **do not prove min-entropy**.
